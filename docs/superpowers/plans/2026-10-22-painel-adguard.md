@@ -51,7 +51,8 @@ O projeto ainda não tem Git nem código; iniciar repositório em branch própri
 - [x] Implementar `src/api.js`, `src/App.jsx`, componentes e CSS segundo `docs/api.md` e os tokens visuais da spec.
 - [x] Entregar setup/login; visão geral com filtros e gráfico; lista de domínios paginada; bloqueados com autoria e histórico; usuários com criação, edição e remoção.
 - [x] Implementar confirmação de alcance dos bloqueios, erros acionáveis, loading, vazio, status desatualizado e permissões visuais. Usar autorização do backend como fonte de segurança.
-- [x] Executar `npm run build`; abrir a aplicação e verificar interações reais, desktop e celular, foco/teclado e ausência de overflow geral.
+- [x] Executar `npm run build` e os testes automatizados de interface.
+- [ ] Abrir a aplicação em navegador real e verificar interações, desktop e celular, foco/teclado e ausência de overflow geral.
 
 ## Task 5: Entrega e revisão
 
@@ -59,7 +60,7 @@ O projeto ainda não tem Git nem código; iniciar repositório em branch própri
 - [x] Fazer revisão da conformidade com spec e depois revisão de segurança/qualidade; corrigir problemas reais encontrados.
 - [x] Executar `npm test` e `npm run build` após as correções; executar o app contra o AdGuard real e verificar status, dados, login e bloqueio/desbloqueio pelo sistema.
 - [x] Verificar nenhum segredo rastreado ou presente no bundle; atualizar docs de evidências, plano e status da spec.
-- [ ] Entregar URL local funcionando e instruções para o servidor. Não alegar implantação remota sem acesso ao host; não alterar o AR280.
+- [x] Entregar URL local funcionando e instruções para o servidor. Não alegar implantação remota sem acesso ao host; não alterar o AR280.
 
 ## Evidência de aceite
 
@@ -67,4 +68,6 @@ Testes de backend devem provar efeitos observáveis, não espelhar implementaç�
 
 ## Estado em 22/10/2026
 
-33 testes passando, build e Compose/imagem/volume verificados, ciclo real de bloqueio/desbloqueio e usu?rios conclu?do com limpeza. A revis?o visual em navegador real est? pendente porque o controle do navegador est? desconectado; foi solicitada reconex?o ou uso expl?cito de Playwright. N?o declarar esse gate conclu?do. Evid?ncias em `docs/VERIFICACAO.md`.
+33 testes passando, build e Compose/imagem/volume verificados, ciclo real de bloqueio/desbloqueio e usuários concluído com limpeza. A revisão visual em navegador real está pendente porque o controle do navegador está desconectado; foi solicitada reconexão ou uso explícito de Playwright. Não declarar esse gate concluído. Evidências em `docs/VERIFICACAO.md`.
+
+Na continuação, o painel e `/api/session` responderam HTTP 200. O inventário do controle de navegador continuou vazio. O checklist foi corrigido para separar o build já verificado da revisão visual ainda pendente; a URL e as instruções já foram entregues.
