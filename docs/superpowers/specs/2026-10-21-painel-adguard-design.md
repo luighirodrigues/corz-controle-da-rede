@@ -1,6 +1,6 @@
 # Painel Corz: proposta para implementação
 
-Status: implementação autorizada pelo usuário em 22/10/2026 e presente no diretório; backend e testes verificados. Revisão visual em navegador real ainda pendente. Evidências em `docs/VERIFICACAO.md`.
+Status: implementação, testes e revisão visual concluídos. Em 22/10/2026 o usuário pediu uma interface mais sucinta e autorizou Playwright; a navegação final usa Ranking, Bloqueados e Usuários, preservando as funções previstas. Evidências em `docs/VERIFICACAO.md`.
 
 ## Objetivo e evidências
 
@@ -96,4 +96,4 @@ O painel estará pronto quando as cinco telas funcionarem, dados e usuários per
 
 ## Estado atual
 
-O aplicativo foi construído conforme o plano de 22/10, com conta local, dados reais importados, testes e configuração Docker. A paginação final usa âncora `older_than` fixa um nanossegundo após o registro mais recente com `offset` dentro desse limite; a combinação foi validada na versão instalada. Staging e checkpoint duráveis permitem retomar backfill; após a primeira importação, watermark e sobreposição de cinco minutos limitam as próximas coletas. Consultas retroativas fora dessa sobreposição podem ser perdidas, porque a origem não oferece snapshot/IDs estáveis. Ver `README.md` e `docs/VERIFICACAO.md` para evidências e a revisão visual ainda pendente.
+O aplicativo foi construído conforme o plano de 22/10, com conta local, dados reais importados, testes e configuração Docker. O feedback posterior do usuário consolidou visão geral/domínios em Ranking; informações secundárias ficam recolhidas. Playwright verificou desktop, celular, bloqueios, usuários e teclado. A paginação final usa âncora `older_than` fixa um nanossegundo após o registro mais recente com `offset` dentro desse limite; a combinação foi validada na versão instalada. Staging e checkpoint duráveis permitem retomar backfill; após a primeira importação, watermark e sobreposição de cinco minutos limitam as próximas coletas. Consultas retroativas fora dessa sobreposição podem ser perdidas, porque a origem não oferece snapshot/IDs estáveis. Ver `README.md` e `docs/VERIFICACAO.md` para evidências.

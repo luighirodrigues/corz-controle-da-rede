@@ -52,7 +52,7 @@ O projeto ainda não tem Git nem código; iniciar repositório em branch própri
 - [x] Entregar setup/login; visão geral com filtros e gráfico; lista de domínios paginada; bloqueados com autoria e histórico; usuários com criação, edição e remoção.
 - [x] Implementar confirmação de alcance dos bloqueios, erros acionáveis, loading, vazio, status desatualizado e permissões visuais. Usar autorização do backend como fonte de segurança.
 - [x] Executar `npm run build` e os testes automatizados de interface.
-- [ ] Abrir a aplicação em navegador real e verificar interações, desktop e celular, foco/teclado e ausência de overflow geral.
+- [x] Abrir a aplicação em navegador real e verificar interações, desktop e celular, foco/teclado e ausência de overflow geral.
 
 ## Task 5: Entrega e revisão
 
@@ -71,3 +71,5 @@ Testes de backend devem provar efeitos observáveis, não espelhar implementaç�
 33 testes passando, build e Compose/imagem/volume verificados, ciclo real de bloqueio/desbloqueio e usuários concluído com limpeza. A revisão visual em navegador real está pendente porque o controle do navegador está desconectado; foi solicitada reconexão ou uso explícito de Playwright. Não declarar esse gate concluído. Evidências em `docs/VERIFICACAO.md`.
 
 Na continuação, o painel e `/api/session` responderam HTTP 200. O inventário do controle de navegador continuou vazio. O checklist foi corrigido para separar o build já verificado da revisão visual ainda pendente; a URL e as instruções já foram entregues.
+
+Após autorização explícita de Playwright, a revisão visual foi concluída em desktop e celular. O feedback do usuário simplificou a navegação para Ranking, Bloqueados e Usuários. As verificações e correções finais estão registradas em `docs/VERIFICACAO.md` e no plano `2026-10-22-interface-sucinta.md`.

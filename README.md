@@ -8,6 +8,8 @@ Painel em português para acompanhar consultas DNS e bloquear domínios usando u
 - Lista de regras simples, desbloqueio exato e histórico de autoria/data/resultado.
 - SQLite persistente, importação periódica, retenção configurável e backup consistente.
 
+A navegação principal tem três telas: **Ranking**, **Bloqueados** e **Usuários**. O ranking reúne busca, período, dispositivo e botão de bloquear. Gráfico, histórico de alterações e detalhes dos dados ficam recolhidos para manter a interface direta.
+
 O aplicativo não altera DHCP, ACL ou NTP do roteador. Para aparecerem nas estatísticas, os dispositivos precisam usar o AdGuard como DNS. A contagem corresponde a consultas DNS, não a visitas ou páginas abertas.
 
 ## Executar localmente
@@ -117,5 +119,15 @@ npm run build
 ```
 
 Os testes usam SQLite temporário e AdGuard simulado; não alteram sua instância real. Cobrem autenticação, origem/CSRF, permissões, usuários, persistência, backup WAL, paginação/retomada, duplicatas/nanossegundos, filtros, retenção, regras exatas, atrasos de aplicação e falhas ambíguas. Testes de interface verificam estados vazios, troca de filtros e atualização após coleta em segundo plano.
+
+Os testes de navegador usam Playwright com Chromium, em 1440×1000 e 390×844. Para executá-los contra uma instalação de testes já aberta:
+
+```powershell
+npx playwright install chromium
+$env:E2E_LIVE='1'
+npm run test:e2e
+```
+
+O teste real bloqueia e desbloqueia temporariamente `example.com`, cria/edita/remove um usuário de leitura e confere as permissões. A limpeza restaura as regras e remove o usuário temporário. Por padrão ele é ignorado; exige `E2E_LIVE=1`. `E2E_BASE_URL` permite selecionar outra instância; `E2E_USERNAME` e `E2E_PASSWORD` permitem fornecer uma conta de administrador. Sem essas duas últimas variáveis, utiliza a conta local indicada em `.local-access.md`. Capturas ficam em `artifacts/`, sem traces com senhas. Para execuções repetidas, use uma instância de QA com banco separado; o limite de tentativas de login continua ativo.
 
 Veja `docs/adguard-api-validacao.md` para as verificações reais da API e `docs/api.md` para o contrato do aplicativo. A publicação no servidor remoto requer acesso de implantação; credenciais administrativas do AdGuard não dão acesso SSH/Docker ao host.

@@ -11,3 +11,7 @@ artifacts
 .local-access.md
 docs
 tests
+e2e
+test-results
+playwright-report
+playwright.config.js

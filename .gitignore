@@ -9,3 +9,5 @@ artifacts/
 .worktrees/
 coverage/
 .local-access.md
+test-results/
+playwright-report/

@@ -19,7 +19,7 @@ export function ErrorBox({ error, onRetry }) {
 }
 
 export function Empty({ title = 'Nenhum domínio encontrado', children, icon: Icon = Globe }) {
-  return <div className="empty-state"><span className="empty-icon"><Icon size={25}/></span><h3>{title}</h3><p>{children || 'Experimente outro período ou ajuste os filtros da busca.'}</p></div>;
+  return <div className="empty-state"><span className="empty-icon"><Icon size={25}/></span><h3>{title}</h3>{children ? <p>{children}</p> : null}</div>;
 }
 
 export function Modal({ title, children, onClose, busy = false, wide = false }) {
@@ -47,7 +47,6 @@ export function Filters({ filters, onChange, clients = [] }) {
     <div className="filter-control"><label htmlFor={`${id}-range`}>Período</label><select id={`${id}-range`} value={filters.range} onChange={(event) => onChange({ ...filters, range: event.target.value })}><option value="24h">Últimas 24 horas</option><option value="7d">Últimos 7 dias</option><option value="30d">Últimos 30 dias</option><option value="custom">Personalizado</option></select></div>
     {filters.range === 'custom' ? <><div className="filter-control"><label htmlFor={`${id}-from`}>De</label><input id={`${id}-from`} type="date" value={filters.from} onChange={(event) => onChange({ ...filters, from: event.target.value })}/></div><div className="filter-control"><label htmlFor={`${id}-to`}>Até</label><input id={`${id}-to`} type="date" value={filters.to} onChange={(event) => onChange({ ...filters, to: event.target.value })}/></div></> : null}
     <div className="filter-control filter-client"><label htmlFor={`${id}-client`}>Dispositivo</label><select id={`${id}-client`} value={filters.client} onChange={(event) => onChange({ ...filters, client: event.target.value })}><option value="">Todos os dispositivos</option>{clients.map((client) => <option key={client.id} value={client.id}>{client.name && client.name !== client.id ? `${client.name} (${client.id})` : client.id}</option>)}</select></div>
-    <span className="filter-timezone">Horário de Brasília</span>
   </div>;
 }
 
@@ -61,9 +60,8 @@ export function BlockDialog({ item, onClose, onConfirm, busy, error }) {
   return <Modal title={unblock ? 'Desbloquear domínio' : 'Bloquear domínio'} onClose={onClose} busy={busy}>
     <div className={`confirmation-icon ${unblock ? 'confirmation-allow' : ''}`}><ShieldCheck size={26}/></div>
     <p className="confirmation-domain">{item.domain}</p>
-    <p className="modal-description">{unblock ? 'A regra selecionada será removida. Outras listas ou regras ainda podem bloquear este domínio.' : 'Este domínio e todos os seus subdomínios serão bloqueados para os dispositivos que usam este AdGuard como DNS.'}</p>
-    {!unblock ? <p className="hint">O cache DNS dos dispositivos pode levar alguns minutos para refletir a alteração.</p> : null}
+    <p className="modal-description">{unblock ? 'Remover este bloqueio?' : 'Inclui todos os subdomínios.'}</p>
     <ErrorBox error={error}/>
-    <div className="modal-actions"><button className="button button-secondary" disabled={busy} onClick={onClose}>Cancelar</button><button className={`button ${unblock ? 'button-primary' : 'button-danger'}`} disabled={busy} onClick={onConfirm}>{busy ? <><LoaderCircle className="spin" size={16}/>Confirmando no AdGuard…</> : unblock ? 'Desbloquear domínio' : 'Bloquear domínio'}</button></div>
+    <div className="modal-actions"><button className="button button-secondary" disabled={busy} onClick={onClose}>Cancelar</button><button className={`button ${unblock ? 'button-primary' : 'button-danger'}`} disabled={busy} onClick={() => onConfirm()}>{busy ? <><LoaderCircle className="spin" size={16}/>Aplicando…</> : unblock ? 'Desbloquear' : 'Bloquear'}</button></div>
   </Modal>;
 }
