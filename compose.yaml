@@ -1,0 +1,18 @@
+services:
+  painel:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 3080
+      DB_PATH: /app/data/corz.sqlite
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${PANEL_PORT:-3080}:3080"
+    volumes:
+      - corz-data:/app/data
+    stop_grace_period: 30s
+
+volumes:
+  corz-data:

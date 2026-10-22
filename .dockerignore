@@ -1,0 +1,14 @@
+node_modules
+dist
+data
+.git
+.env
+.env.*
+!.env.example
+*.log
+artifacts
+.worktrees
+.local-access.md
+docs
+tests
+
