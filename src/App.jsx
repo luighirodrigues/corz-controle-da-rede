@@ -1,15 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
-import { Activity, Check, Info, LayoutDashboard, LogOut, Menu, Plus, RefreshCw, ShieldBan, UsersRound, X } from 'lucide-react';
+import { Activity, Check, Info, LayoutDashboard, LogOut, Menu, Monitor, Plus, RefreshCw, ShieldBan, UsersRound, X } from 'lucide-react';
 import { api, dateTime, roleLabel, setSession } from './api';
 import { useResource } from './hooks';
 import Auth from './Auth';
+import ThemeToggle from './ThemeToggle';
 import { BlockDialog, ErrorBox, Loading, Logo, Modal } from './components';
 import Overview from './pages/Overview';
+import Clients from './pages/Clients';
 import Blocks from './pages/Blocks';
 import Users from './pages/Users';
+import SecuritySettings from './SecuritySettings';
 
 const pages = {
   overview: { title: 'Ranking', icon: LayoutDashboard },
+  clients: { title: 'Por usuário', icon: Monitor },
   blocks: { title: 'Bloqueados', icon: ShieldBan },
   users: { title: 'Usuários', icon: UsersRound },
 };
@@ -24,10 +28,12 @@ function initialFilters() {
   return { range: '24h', client: '', from: today, to: today };
 }
 
-function Shell({ session, onLoggedOut }) {
+function Shell({ session, onLoggedOut, onAuthenticated }) {
+  const [security,setSecurity]=useState(false);
   const [page, setPage] = useState(currentPage);
   const [menuOpen, setMenuOpen] = useState(false);
   const [filters, setFilters] = useState(initialFilters);
+  const [clientFilters, setClientFilters] = useState(initialFilters);
   const [revision, setRevision] = useState(0);
   const [block, setBlock] = useState(null);
   const [manual, setManual] = useState(false);
@@ -48,6 +54,8 @@ function Shell({ session, onLoggedOut }) {
   const connected = status?.adguard.connected;
   const blocked = new Set((blocksResource.data?.items ?? []).map((item) => item.domain));
   const changed = () => setRevision((value) => value + 1);
+
+  useEffect(()=>{let last=0;const activity=()=>{if(Date.now()-last<60000)return;last=Date.now();api('/auth/activity',{method:'POST',body:{}}).catch(()=>{});};window.addEventListener('pointerdown',activity);window.addEventListener('keydown',activity);return()=>{window.removeEventListener('pointerdown',activity);window.removeEventListener('keydown',activity);};},[]);
 
   useEffect(() => {
     if (status?.sync.lastSuccess && status.sync.lastSuccess !== lastObservedSuccess.current) {
@@ -118,20 +126,21 @@ function Shell({ session, onLoggedOut }) {
       <div className="sidebar-bottom"><div className="sidebar-user"><span className="profile-avatar">{session.user.name.slice(0, 2).toUpperCase()}</span><div><strong>{session.user.name}</strong><span>{roleLabel(session.user.role)}</span></div><button className="icon-button" onClick={logout} aria-label="Sair do painel" title="Sair"><LogOut size={18}/></button></div></div>
     </aside>
     <div className="workspace">
-      <header className="topbar"><button ref={menuButton} className="icon-button mobile-menu-button" aria-label="Abrir menu" aria-expanded={menuOpen} aria-controls="main-navigation" onClick={() => setMenuOpen(true)}><Menu size={22}/></button><span className="workspace-name">Minha rede</span><div className="topbar-end"><span className="topbar-protection"><span className={`status-dot ${connected && status?.adguard.protectionEnabled ? 'status-green' : 'status-amber'}`}/>{!status ? 'Conectando…' : connected ? status.adguard.protectionEnabled ? 'Proteção ligada' : 'Proteção desligada' : 'Sem conexão'}</span><span className="topbar-avatar" title={session.user.name}>{session.user.name.slice(0, 1).toUpperCase()}</span></div></header>
+      <header className="topbar"><button ref={menuButton} className="icon-button mobile-menu-button" aria-label="Abrir menu" aria-expanded={menuOpen} aria-controls="main-navigation" onClick={() => setMenuOpen(true)}><Menu size={22}/></button><span className="workspace-name">Minha rede</span><div className="topbar-end"><button className="button button-secondary" onClick={()=>setSecurity(true)}>Segurança</button><ThemeToggle/><span className="topbar-protection"><span className={`status-dot ${connected && status?.adguard.protectionEnabled ? 'status-green' : 'status-amber'}`}/>{!status ? 'Conectando…' : connected ? status.adguard.protectionEnabled ? 'Proteção ligada' : 'Proteção desligada' : 'Sem conexão'}</span><span className="topbar-avatar" title={session.user.name}>{session.user.name.slice(0, 1).toUpperCase()}</span></div></header>
       <main id="main-content" className="main-content" tabIndex={-1}>
         <div className="page-heading"><h1>{pages[activePage].title}</h1><button className="button button-secondary refresh-button" onClick={refresh} disabled={syncing || status?.sync.running}><RefreshCw size={16} className={syncing || status?.sync.running ? 'spin' : undefined}/>{syncing || status?.sync.running ? 'Atualizando…' : 'Atualizar'}</button></div>
         <ErrorBox error={actionError}/><ErrorBox error={statusResource.error} onRetry={statusResource.retry}/>
-        {activePage === 'overview' ? <ErrorBox error={clientsResource.error ? 'Não foi possível carregar os dispositivos.' : null} onRetry={clientsResource.retry}/> : null}
+        {['overview', 'clients'].includes(activePage) ? <ErrorBox error={clientsResource.error ? 'Não foi possível carregar os dispositivos.' : null} onRetry={clientsResource.retry}/> : null}
         {status && (!connected || status.sync.lastError) ? <div className="alert alert-warning" role="status"><Info size={18}/><span>{!connected ? 'AdGuard indisponível. Exibindo histórico.' : 'Falha ao atualizar. Tente novamente.'}</span></div> : null}
         {status && !status.sync.complete ? <div className="sync-notice" role="status"><Activity size={17}/><span>{status.sync.running ? 'Atualizando consultas…' : 'Atualização pendente.'}</span></div> : null}
-        {activePage === 'overview' ? <Overview {...pageProps}/> : activePage === 'blocks' ? <Blocks {...pageProps} blocksResource={blocksResource}/> : <Users currentUser={session.user} revision={revision} onChanged={changed} notify={setToast}/>}
+        {activePage === 'overview' ? <Overview {...pageProps}/> : activePage === 'clients' ? <Clients {...pageProps} filters={clientFilters} onFilters={setClientFilters} clientsLoading={clientsResource.loading}/> : activePage === 'blocks' ? <Blocks {...pageProps} blocksResource={blocksResource}/> : <Users currentUser={session.user} revision={revision} onChanged={changed} notify={setToast}/>}
         <footer className="workspace-footer"><details className="data-details"><summary><Info size={13}/>{status?.sync.running ? 'Atualizando…' : status?.sync.lastSuccess ? `Atualizado ${dateTime(status.sync.lastSuccess)}` : 'Sobre os dados'}</summary><div><p>Consultas DNS, não visitas a páginas. Horários de Brasília.</p><p>{status?.sync.oldestQuery ? `Histórico desde ${dateTime(status.sync.oldestQuery)}. ` : ''}Retenção: {status?.retentionDays ?? 90} dias.</p>{status?.sync.gaps?.map((gap) => <p key={gap}>{gap}</p>)}{status?.sync.lastError || status?.adguard.error ? <p>{status.sync.lastError || status.adguard.error}</p> : null}</div></details></footer>
       </main>
     </div>
+    {security?<SecuritySettings onAuthenticated={onAuthenticated} currentUser={session.user} onClose={()=>setSecurity(false)} onLoggedOut={onLoggedOut}/>:null}
     {toast ? <div className="toast" role="status"><Check size={18}/><span>{toast}</span><button className="icon-button" aria-label="Fechar aviso" onClick={() => setToast(null)}><X size={16}/></button></div> : null}
     {block ? <BlockDialog item={block} onClose={() => setBlock(null)} onConfirm={applyBlock} busy={busy} error={blockError}/> : null}
-    {manual ? <Modal title="Bloquear domínio" onClose={() => setManual(false)} busy={busy}><form className="form-stack" onSubmit={(event) => { event.preventDefault(); const domain = new FormData(event.currentTarget).get('domain').trim().toLowerCase(); applyBlock({ domain, action: 'block' }); }}><label>Domínio<input name="domain" placeholder="exemplo.com.br" required maxLength={253} autoComplete="off" autoCapitalize="none" spellCheck="false" disabled={busy} aria-describedby="manual-domain-hint"/></label><span className="standalone-hint" id="manual-domain-hint">Inclui subdomínios.</span><ErrorBox error={blockError}/><div className="modal-actions"><button type="button" className="button button-secondary" onClick={() => setManual(false)} disabled={busy}>Cancelar</button><button className="button button-primary" disabled={busy}><Plus size={16}/>{busy ? 'Aplicando…' : 'Bloquear'}</button></div></form></Modal> : null}
+    {manual ? <Modal title="Bloquear domínio" onClose={() => setManual(false)} busy={busy}><form className="form-stack" onSubmit={(event) => { event.preventDefault(); const domain = new FormData(event.currentTarget).get('domain').trim().toLowerCase(); setManual(false); openBlock({ domain, action: 'block' }); }}><label>Domínio<input name="domain" placeholder="exemplo.com.br" required maxLength={253} autoComplete="off" autoCapitalize="none" spellCheck="false" disabled={busy} aria-describedby="manual-domain-hint"/></label><span className="standalone-hint" id="manual-domain-hint">Inclui subdomínios.</span><ErrorBox error={blockError}/><div className="modal-actions"><button type="button" className="button button-secondary" onClick={() => setManual(false)} disabled={busy}>Cancelar</button><button className="button button-primary" disabled={busy}>Continuar</button></div></form></Modal> : null}
   </div>;
 }
 
@@ -148,5 +157,5 @@ export default function App() {
   useEffect(() => { load(); const expired = () => { setSession(null); updateSession({ user: null, setupRequired: false }); }; window.addEventListener('session-expired', expired); return () => window.removeEventListener('session-expired', expired); }, []);
   if (loading) return <div className="boot-screen"><Logo/><Loading label="Carregando…"/></div>;
   if (error) return <div className="boot-screen"><Logo/><ErrorBox error={error} onRetry={load}/></div>;
-  return session?.user ? <Shell session={session} onLoggedOut={() => accept({ user: null, setupRequired: false })}/> : <Auth setup={session?.setupRequired} onAuthenticated={accept}/>;
+  return session?.user ? <Shell session={session} onAuthenticated={accept} onLoggedOut={() => accept({ user: null, setupRequired: false })}/> : <Auth setup={session?.setupRequired} onAuthenticated={accept}/>;
 }

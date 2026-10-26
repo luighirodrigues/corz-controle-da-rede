@@ -1,24 +1,57 @@
 # Contrato do painel
 
-JSON, mesma origem, prefixo `/api`. Erros: `{ "error": "mensagem em português" }`. Papéis: `admin`, `viewer`. ID de usuário numérico. Mutações autenticadas exigem cabeçalho `X-CSRF-Token` recebido na sessão; todas as mutações validam Origin. Setup/login validam Origin e formato JSON, mas não exigem sessão anterior.
+JSON, mesma origem, prefixo `/api`. Mutações exigem Origin exata e JSON; autenticadas exigem `X-CSRF-Token` da sessão. Erros `{error}`; credenciais/desafios inválidos incluem `code: AUTH_CREDENTIALS_INVALID` (401), distinto de sessão ausente/expirada. API usa Cache-Control:no-store. Segredos nunca devem ir para URL/localStorage/logs.
 
-- `GET /session`: `{user, csrfToken, setupRequired}`. Usuário `{id,name,username,role}` ou null.
-- `POST /setup`: `{token,name,username,password}` → mesma resposta de sessão; grava cookie.
-- `POST /login`: `{username,password}` → sessão; grava cookie.
-- `POST /logout`: `{}` → `{ok:true}`.
-- `GET /status`: `{adguard:{connected,version,protectionEnabled,error},sync:{running,lastSuccess,lastError,importedCount,oldestQuery,latestQuery,complete,gaps},retentionDays}`.
-- `GET /clients`: `{items:[{id,name,queries}]}`. `id` é IP/client ID.
-- `GET /overview`: `{totals:{queries,blocked,domains,clients},series:[{time,queries,blocked}],topDomains:[{domain,queries,blocked,lastSeen}],topBlocked:[{domain,queries,blocked,lastSeen}],period:{from,to}}`.
-- `GET /domains`: `{items:[{domain,queries,blocked,lastSeen,isBlocked}],total,page,pageSize}`.
-- Filtros de overview/domains: `range=24h|7d|30d|custom`, `from=YYYY-MM-DD`, `to=YYYY-MM-DD` (ambas datas inclusivas de São Paulo), `client`. Domínios também `search`, `page`, `pageSize` (padrão 20, máximo 100). `lastSeen`, `time`, datas de auditoria em ISO UTC.
-- `POST /sync`: `{}` → `{ok:true}`; admin, dispara ou aguarda sincronização. Status consultável separadamente.
-- `GET /blocks`: `{items:[{domain,rule,managed,createdAt,createdBy}],otherRulesCount,stale,error}`. Apenas regras globais simples são removíveis; `managed` indica autoria conhecida do painel. Origem externa: autor/data null. Resposta indisponível pode usar cache com stale=true.
-- `POST /blocks`: `{domain}` → `{message,confirmed,domain,stillBlocked}`; admin.
-- `DELETE /blocks`: `{domain,rule}` → mesma resposta; admin. `rule` deve corresponder exatamente a uma regra global simples retornada na listagem e ao domínio informado. Remove somente uma ocorrência dessa regra, preservando variantes e regras alheias.
-- `GET /audit`: `{items:[{id,action,domain,actor,status,createdAt,detail}]}`; últimas 50 operações. Ação `block` ou `unblock`; status `pending`, `confirmed`, `failed`.
-- `GET /users`: `{items:[{id,name,username,role,createdAt}]}`; admin.
-- `POST /users`: `{name,username,password,role}` → `{user}`; admin.
-- `PATCH /users/:id`: `{name,username,role,password?}` → `{user}`; senha vazia não altera. Admin. Alteração de senha/perfil revoga sessões.
-- `DELETE /users/:id`: sem payload → `{ok:true}`; admin. Não permite excluir a própria conta nem eliminar/rebaixar o último admin.
+## Identidade e MFA opcional
 
-As respostas de histórico local continuam disponíveis quando o AdGuard falha. Campos numéricos em JSON são números. Nunca enviar credenciais de serviço para o frontend.
+- `GET /session` → `{user,csrfToken,setupRequired}`; user `{id,name,username,role,mfaEnabled}` ou null. O booleano público nunca expõe segredo.
+- `POST /setup` `{token,name,username,password}` → sessão sem MFA; somente desenvolvimento/teste, 404 em produção.
+- `POST /login` `{username,password}` → sessão quando MFA desativado; `{challengeToken,mfaRequired:true}` sem sessão quando ativado. Pending/disabled e MFA enabled sem seed falham.
+- `POST /auth/verify` `{challengeToken,code}` → sessão com novo CSRF/cookie após TOTP válido. Replay recusado atomicamente.
+- `POST /auth/activate` `{token,password}` → sessão sem MFA para convite novo. Recuperação operacional permanece pending até novo convite; preserva MFA (matrícula obrigatória se anteriormente enabled). Token invite de uso único, 30min.
+- `POST /auth/enroll` `{challengeToken,code}` → sessão + dez `recoveryCodes`, exclusivamente recuperação/troca de MFA pending. Desafio 5min, cinco erros; limites persistentes por conta.
+- `POST /auth/mfa/enable` `{password}` → `{challengeToken,secret,uri,mfaRequired:true}`; titular autenticado sem MFA confirma senha atual explícita. Novo início invalida o anterior. Finalidade mfa-enable vinculada à conta/versão, 5min; não altera login atual.
+- `POST /auth/mfa/confirm` `{challengeToken,code}` → sessão nova + dez `recoveryCodes`; titular autenticado, finalidade mfa-enable. TOTP válido ativa MFA, incrementa auth_version e revoga sessões/desafios anteriores.
+- `POST /auth/mfa/cancel` `{}` → `{ok:true}`; titular invalida matrícula opcional sem alterar proteção.
+- `POST /auth/mfa/disable` `{password,code}` → `{ok:true}`; titular confirma senha atual + TOTP novo mesmo com reauth recente. Limpa seed/replay/códigos/desafios, incrementa versão e encerra todas as sessões. Próximo login usa senha.
+- `POST /auth/recover` `{username,password,code}` → matrícula limitada de novo fator, somente MFA enabled. Consome código, invalida fator/sessões/códigos imediatamente. Não autentica antes de novo fator confirmado.
+- `POST /auth/reset` `{token,password}` → `{ok:true}`; só muda senha, revoga sessões/desafios, preserva MFA e nunca autentica.
+- `POST /logout` `{}` → `{ok:true}`, encerra sessão atual.
+- `POST /auth/reauth` `{password,code?}` → `{ok:true}`; cinco minutos. Com MFA exige também TOTP ainda não utilizado; sem MFA exige senha.
+- `POST /auth/activity` `{}` → `{ok:true}`, renova idle por interação, limitado. GET não renova.
+- `POST /auth/logout-all` `{}` → `{ok:true}`; exige reauth recente, revoga sessões/desafios e incrementa versão.
+- `POST /auth/change-password` `{password}` → `{ok:true}`, exige reauth e revoga sessões.
+- `POST /auth/change-mfa` `{}` → matrícula limitada para conta MFA enabled; exige reauth, revoga fator/sessões e deixa pending.
+- `POST /auth/recovery-codes` `{}` → `{recoveryCodes}`; exige MFA enabled e reauth, substitui conjunto.
+- `GET /auth/sessions` → `{items:[{user_id,created_at,activity_at,expires_at}]}`; admin, sem tokens.
+- `GET /security-audit` → últimas 100 operações de segurança, admin.
+
+Sessão absoluta oito horas, idle trinta minutos. Produção usa `__Host-corz_session;Secure;HttpOnly;SameSite=Strict;Path=/`, sem Domain. Convites/códigos/tokens são bearer de alta entropia com hashes armazenados. Seed cifrado com chave externa vinculado à conta. Migração v2 preserva proteção de contas legadas; pending nunca é liberado pela ausência de seed.
+
+## Rede
+
+Admin e leitor ativo consultam toda a rede, sem isolamento por dispositivo:
+
+- `GET /status` → `{adguard:{connected,version,protectionEnabled,error},sync:{running,lastSuccess,lastError,importedCount,oldestQuery,latestQuery,complete,gaps},retentionDays}`.
+- `GET /clients` → `{items:[{id,name,queries}]}`; id IP/client ID.
+- `GET /overview` → `{totals:{queries,blocked,domains,clients},series:[{time,queries,blocked}],topDomains:[{domain,queries,blocked,lastSeen}],topBlocked:[{domain,queries,blocked,lastSeen}],period:{from,to}}`.
+- `GET /domains` → `{items:[{domain,queries,blocked,lastSeen,isBlocked}],total,page,pageSize}`.
+- Filtros overview/domains: `range=24h|7d|30d|custom`, `from=YYYY-MM-DD`, `to=YYYY-MM-DD` inclusivas São Paulo, `client`; domains também search/page/pageSize (20 padrão, 100 máximo). Datas ISO UTC.
+- `POST /sync` `{}` → `{ok:true}`, admin.
+- `GET /blocks` → `{items:[{domain,rule,managed,createdAt,createdBy}],otherRulesCount,stale,error}`. Origem externa autor/data null; indisponibilidade pode usar cache stale.
+- `POST /blocks` `{domain}` → `{message,confirmed,domain,stillBlocked}`, admin.
+- `DELETE /blocks` `{domain,rule}` → mesma resposta, admin. Regra global simples exata; remove uma ocorrência preservando variantes/regras alheias.
+- `GET /audit` → `{items:[{id,action,domain,actor,status,createdAt,detail}]}`; últimas 50, admin. block/unblock; pending/confirmed/failed.
+
+## Contas
+
+Admin e autenticação forte recente para mutações:
+
+- `GET /users` → `{items:[{id,name,username,role,status,createdAt}]}`, admin.
+- `POST /users` `{name,username,role}` → `{user,token}`; convite, sem senha definida pelo admin.
+- `POST /users/:id/invite` → `{token}` para conta pending; `POST /users/:id/reset` → `{token}` de reset.
+- `POST /users/:id/revoke` → `{ok:true}`; revoga sessões/desafios.
+- `PATCH /users/:id` `{name,username,role,status?}` → `{user}`; admin/viewer e pending/active/disabled. Não promove pending para active. Rejeita senha e campos mfaEnabled/mfa_enabled. Mudança de papel/estado revoga sessões/desafios.
+- `DELETE /users/:id` → `{ok:true}`; não exclui própria conta ou último administrador ativo.
+
+Histórico local segue disponível se AdGuard falhar. Campos numéricos são números. Credenciais de serviço nunca vão ao frontend.

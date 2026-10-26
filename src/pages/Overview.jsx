@@ -17,7 +17,7 @@ export default function Overview(props) {
   const resource = useResource(`/overview${queryString(filters)}`, revision);
   const data = resource.data;
   return <>
-    <Filters filters={filters} onChange={onFilters} clients={clients}/>
+    {props.showFilters !== false ? <Filters filters={filters} onChange={onFilters} clients={clients}/> : null}
     <ErrorBox error={resource.error} onRetry={resource.retry}/>
     {data ? <div className="metrics metrics-compact">{metrics.map(({ key, label, icon: Icon, className }) => <section className="metric" key={key}><span className={`metric-icon ${className}`}><Icon size={18}/></span><div><span className="metric-label">{label}</span><strong className="metric-value">{number(data.totals[key])}</strong></div></section>)}</div> : null}
     <Domains {...props} showFilters={false}/>

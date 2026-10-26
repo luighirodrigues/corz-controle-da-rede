@@ -1,0 +1,18 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {loadConfig} from '../server/config.mjs';
+import {startServer} from '../server/index.mjs';
+import {mkdtempSync,mkdirSync,writeFileSync,rmSync} from 'node:fs';import {tmpdir} from 'node:os';import {join} from 'node:path';import {createServer} from 'node:http';
+const env={ADGUARD_URL:'https://dns.internal',ADGUARD_USERNAME:'fixture',ADGUARD_PASSWORD:'fixture',SETUP_TOKEN:'fixture-install-token-long',MFA_KEY:Buffer.alloc(32,1).toString('base64')};
+test('production rejects insecure browser and AdGuard transport',()=>{
+  assert.throws(()=>loadConfig({...env,NODE_ENV:'production'}),/HTTPS/);
+  assert.throws(()=>loadConfig({...env,NODE_ENV:'production',APP_ORIGIN:'https://panel.internal',ADGUARD_URL:'http://192.0.2.1'}),/AdGuard/);
+});
+test('production refuses dev before opening any database',async()=>{
+  await assert.rejects(startServer({dev:true,config:{nodeEnv:'production',dbPath:'invalid\0fixture'}}),/dev/);
+});
+for(const dev of [false,true])test(`synthetic private fixtures are never served (${dev?'dev':'dist'})`,async()=>{
+ const root=mkdtempSync(join(tmpdir(),'corz-static-'));mkdirSync(join(root,'data'));mkdirSync(join(root,'dist'));for(const name of ['data/test.sqlite','data/test.sqlite-wal','data/test.sqlite-shm','backup.bak','.env.fixture','.local-access.md'])writeFileSync(join(root,name),'PRIVATE FIXTURE');writeFileSync(join(root,'index.html'),'<html>fixture</html>');writeFileSync(join(root,'dist/index.html'),'<html>fixture</html>');
+ const source=createServer((_req,res)=>{res.setHeader('content-type','application/json');res.end('{"data":[],"oldest":"","user_rules":[],"version":"fixture","protection_enabled":true}');});source.listen(0,'127.0.0.1');await new Promise(r=>source.once('listening',r));let running;
+ try{running=await startServer({dev,sourceRoot:root,logger:{info(){},error(){}},config:{nodeEnv:'test',port:0,host:'127.0.0.1',appOrigin:'http://localhost:3080',cookieSecure:false,mfaKey:env.MFA_KEY,setupToken:env.SETUP_TOKEN,dbPath:join(root,'private.sqlite'),adguardUrl:`http://127.0.0.1:${source.address().port}`,adguardUsername:'fixture',adguardPassword:'fixture',syncIntervalSeconds:30,retentionDays:90,requestTimeoutMs:200}});const base=`http://127.0.0.1:${running.server.address().port}`;for(const path of ['/data/test.sqlite','/data/test.sqlite-wal','/data/test.sqlite-shm','/backup.bak','/.env.fixture','/.local-access.md','/%2elocal-access.md','/%2564ata/test.sqlite','/@fs/'+join(root,'data/test.sqlite').replaceAll('\\','/')]){const res=await fetch(base+path);assert.ok([403,404].includes(res.status),`${path}: ${res.status}`);assert.ok(!(await res.text()).includes('PRIVATE FIXTURE'));}}finally{await running?.close();await new Promise(r=>source.close(r));rmSync(root,{recursive:true,force:true});}
+});

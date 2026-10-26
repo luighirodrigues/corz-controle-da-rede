@@ -1,0 +1,47 @@
+> Política atual: MFA opcional por conta. A migração v2 preserva fatores confirmados. Recuperação operacional preserva a política MFA e exige novo convite após verificar identidade. Restauração de snapshot força novo fator confirmado, pois o backup não prova a política mais recente.
+
+# Operação, identidade e incidentes
+
+## Primeiro acesso e administração
+
+Produção: `node --env-file-if-exists=.env scripts/bootstrap-admin.mjs` em terminal local privado com DB_PATH explícito e banco vazio. Convite expira em 30 minutos e é mostrado uma vez. Entrega manual por canal verificado, nunca em URL/chat público. Pessoa usa **Ativar convite**, escolhe senha 15–128 caracteres e recebe sessão sem MFA. Pode ativar MFA em Segurança da conta; confirme a chave no autenticador e guarde os dez códigos em cofre separado do celular.
+
+Em **Segurança da conta**, senha reautentica por cinco minutos; com MFA ativado também é exigido código novo. Código TOTP aceito não pode ser reutilizado, inclusive no mesmo intervalo de 30 segundos: aguarde novo código ao reautenticar após login. Sessão dura até oito horas ou trinta minutos sem interação; polling não renova atividade. Endpoint de atividade não comprova presença humana se token já foi roubado.
+
+Administrador cria convite, reedita perfil/estado, reemite convite pendente, emite reset e revoga sessões em **Usuários**. Todas essas mutações exigem autenticação forte recente; último administrador ativo é preservado. Leitor consulta toda a rede, sem contas, auditoria ou mutações. Token de reset apenas define nova senha, revoga sessões/desafios e exige novo login e preserva a política MFA existente. Não remove o fator.
+
+Perda do celular: na tela inicial use **Perdi meu autenticador**, senha e um código de recuperação. Fator antigo/sessões/códigos são invalidados imediatamente; fluxo limitado exige cadastrar/confirmar novo fator para liberar painel. Guarde novo conjunto. Troca planejada usa esse mesmo fluxo.
+
+Perda de senha: administrador reautenticado confirma identidade por canal organizacional e emite reset. Perda de senha e de todos os fatores: operador privilegiado verifica identidade fora do painel e executa `node --env-file-if-exists=.env scripts/recover-admin.mjs` em terminal privado. Registra motivo/referência, revoga tudo e emite convite limitado; não dá sessão irrestrita. Não registre documentos pessoais nem segredos no motivo. Não há bypass de MFA. Chave MFA perdida/corrompida falha fechada: restaurar cópia controlada da chave ou recuperação verificada por identidade.
+
+## Backup, restauração e chaves
+
+Agende `npm run backup` diariamente sob conta privada, com DB_PATH, BACKUP_DIR externo ao servidor e BACKUP_KEY_FILE independente. Formato CORZBK01 usa AES-256-GCM e snapshot SQLite consistente incluindo WAL. Retenção inicial 30 dias; responsável valida cópia externa e exclusão, sem apagar último backup válido. Não copiar somente arquivo SQLite enquanto aberto.
+
+Ensaio: `node --env-file-if-exists=.env scripts/restore-check.mjs backup.enc /ambiente-isolado/corz.sqlite`. Destino deve ser novo; script valida integridade e apaga sessões/desafios/convites/códigos/limites, invalida senha/fator e coloca TODAS contas pendentes. Não basta recuperar seed antigo. Compare contas, revogações e perfis com registro externo confiável posterior ao backup. Reconfirme identidade e emita novos convites, mantendo desativadas as contas revogadas; administrador é recuperado pelo comando local e demais contas pelo administrador verificado. Sem registro confiável, mantenha quarentena até verificar cada identidade. Use mesmo schema/chaves/versão compatível, rede isolada e AdGuard falso no ensaio. Para trocar banco real, pare processo e mantenha cópia do estado anterior; nunca substitua com processo aberto.
+
+MFA usa envelope autenticado v1 vinculado ao ID. Rotação de chave exige recuperar identidades/fatores ou procedimento de recifragem validado; não apenas sobrescrever chave. Guarde chave MFA/backup e recuperação administrativa separadas do backup. Revalide acesso de recuperação após qualquer rotação.
+
+## Auditoria e alertas
+
+Auditoria de segurança separada do histórico de regras, retenção local 90 dias; acesso API somente admin. Não contém senha/seed/token/cookie/código. Cópia externa deve ser privada e append-only no destino aprovado. Adaptador local somente leitura:
+
+```sh
+node --env-file-if-exists=.env scripts/security-operations.mjs export 0
+node --env-file-if-exists=.env scripts/security-operations.mjs check
+```
+
+Export emite NDJSON (até 10 mil eventos por execução); scheduler guarda último ID entregue somente após confirmação do destino e repete até esvaziar lote. Deduplicar por ID+identidade do banco; restauração inicia novo cursor/identidade operacional. Não enviar stdout a logs públicos. Check retorna JSON e exit 2 quando há cinco falhas em 15 minutos, alteração/criação de conta ou recuperação, sincronização ausente/falha/atrasada >5 minutos, ou backup .enc ausente/atrasado >26h. Isso é adaptador local, não alerta já entregue; scheduler/ingest/retenção externa/destino devem ser configurados e testados no host. Deduplicar eventos para evitar notificações repetidas. Alterações de conta são alertadas conservadoramente, incluindo promoção admin. Falha de execução retorna exit 1 e também deve alertar.
+
+Operador verifica diariamente backup/sync/disco e eventos; monitora NTP e deriva de relógio (TOTP ±1 passo), renovação de certificados e falhas TLS, uso de CPU/memória e atualizações de runtime/dependências/imagem. Faça simulação de alerta e registre recebimento real antes de liberar.
+
+## Senhas e capacidade
+
+Hash versionado nos parâmetros: scrypt N32768 r8 p3; leitura dos hashes legados p1. Com MFA ativado, o rehash é preparado criptografado no desafio, sem persistir senha, e só gravado após MFA válido. Com MFA desativado, é gravado depois da senha válida e da revalidação do estado da conta. Até quatro cálculos simultâneos, cerca de 32 MiB por cálculo; políticas de recursos exigem benchmark no host. Execute `node scripts/benchmark-passwords.mjs` com dados sintéticos. Não aumente paralelismo sem medir memória/latência. Cinco falhas por conta+IP/15min, com espera assíncrona progressiva100/200/400/800/1000ms nas falhas, limites MFA por conta persistem entre desafios e reinícios; limite amplo por IP deve ser calibrado para NAT/VPN. Não há bloqueio permanente; tente novamente após janela. Desafios opacos limitados são bearer mantidos em memória da UI e vinculados a conta/finalidade/versão; Origin protege transições. Não há segundo cookie de binding ao navegador: trate roubo de desafio como incidente e valide risco no gate de homologação.
+
+## Incidente e gate de liberação
+
+Restrinja acesso no proxy/firewall, preserve evidência privada e exporte auditoria; identifique contas/sessões e revogue com administrador forte. Se credenciais/fatores comprometidos, recupere identidades e rode reset/recadastro coordenado. Host/chaves comprometidos exigem reconstrução limpa e rotação; não confie somente em apagar sessões. Verifique AdGuard/regras e convergência. Não exponha segredos na evidência. Responsável aprova retorno após restauração/reconciliação e testes.
+
+Ainda dependem do host: responsáveis/RPO/RTO/carga, HTTPS válido dos dois caminhos, ACLs e leitura por conta comum, proxy real e spoofing, evidência firewall interno/externo, relógio/certificados/disco, scheduler de backup/destino fora do servidor, cópia externa de auditoria/alerta recebido e ensaio operacional. Nenhum deploy, credencial real, ACL, banco real ou firewall foi alterado por esta implementação. Aprovação operacional é obrigatória; código/testes locais não equivalem a produção liberada.
+

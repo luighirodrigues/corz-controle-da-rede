@@ -8,14 +8,17 @@ import {createAdGuard} from './adguard.mjs';
 import {createSync} from './sync.mjs';
 import {createBlocks} from './blocks.mjs';
 import {createApp} from './app.mjs';
+import {publicAssetPath} from './static-security.mjs';
 
-export async function startServer({config=loadConfig(),dev=process.argv.includes('--dev'),logger=console}={}){
+export async function startServer({config=loadConfig(),dev=process.argv.includes('--dev'),logger=console,sourceRoot=process.cwd()}={}){
+  if(dev&&config.nodeEnv==='production')throw new Error('production + --dev é proibido.');
   const db=openDatabase(config.dbPath),adguard=createAdGuard(config);
   const sync=createSync({db,adguard,retentionDays:config.retentionDays}),blocks=createBlocks({db,adguard});
   const app=createApp({config,db,adguard,sync,blocks});let vite=null,server=null,interval=null,closing=null;
   try{
-    if(dev){const {createServer}=await import('vite');vite=await createServer({server:{middlewareMode:true},appType:'spa'});app.use(vite.middlewares);}
-    else{const dist=resolve('dist');app.use(express.static(dist,{index:false}));app.get(/^(?!\/api(?:\/|$)).*/,(req,res)=>{if(!existsSync(resolve(dist,'index.html')))return res.status(503).send('Interface não compilada. Execute npm run build.');res.sendFile(resolve(dist,'index.html'));});}
+    app.use((req,res,next)=>publicAssetPath(req.path,{dev})?next():res.sendStatus(404));
+    if(dev){const {createServer}=await import('vite');vite=await createServer({root:sourceRoot,server:{middlewareMode:true},appType:'spa'});app.use(vite.middlewares);}
+    else{const dist=resolve(sourceRoot,'dist');app.use(express.static(dist,{index:false}));app.get(/^(?!\/api(?:\/|$)).*/,(req,res)=>{if(!existsSync(resolve(dist,'index.html')))return res.status(503).send('Interface não compilada. Execute npm run build.');res.sendFile(resolve(dist,'index.html'));});}
     server=app.listen(config.port,config.host);await new Promise((resolve,reject)=>{server.once('listening',resolve);server.once('error',reject);});
     const run=()=>sync.run().catch(()=>logger.error('Falha na sincronização. Consulte o estado no painel.'));
     run();interval=setInterval(run,config.syncIntervalSeconds*1000);interval.unref();

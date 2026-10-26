@@ -1,7 +1,8 @@
 import {DatabaseSync} from 'node:sqlite';
-import {mkdirSync} from 'node:fs';
+import {mkdirSync,existsSync,chmodSync} from 'node:fs';
 import {dirname} from 'node:path';
 import {badRequest} from './errors.mjs';
+import {migrateSecurity} from './migrations/security.mjs';
 
 const saoPauloDate=new Intl.DateTimeFormat('en-CA',{timeZone:'America/Sao_Paulo',year:'numeric',month:'2-digit',day:'2-digit'});
 function localDate(ms){const parts=Object.fromEntries(saoPauloDate.formatToParts(ms).map(part=>[part.type,part.value]));return `${parts.year.padStart(4,'0')}-${parts.month}-${parts.day}`;}
@@ -18,8 +19,11 @@ export function period(filters={},now=new Date()) {
   return {from,to};
 }
 export function openDatabase(path) {
-  if(path!==':memory:')mkdirSync(dirname(path),{recursive:true});
-  const sql=new DatabaseSync(path);sql.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
+  const fresh=path!==':memory:'&&!existsSync(path);
+  if(path!==':memory:')mkdirSync(dirname(path),{recursive:true,mode:0o700});
+  const sql=new DatabaseSync(path);
+  if(fresh)chmodSync(path,0o600);
+  sql.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
   sql.exec(`CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,name TEXT NOT NULL,username TEXT NOT NULL UNIQUE COLLATE NOCASE,password_hash TEXT NOT NULL,role TEXT NOT NULL CHECK(role IN ('admin','viewer')),created_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,csrf TEXT NOT NULL,expires_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS queries(identity TEXT NOT NULL,occurrence INTEGER NOT NULL,precise_time TEXT NOT NULL,time_ms INTEGER NOT NULL,domain TEXT,hostname TEXT NOT NULL,client TEXT NOT NULL,client_name TEXT,blocked INTEGER NOT NULL,reason TEXT NOT NULL,PRIMARY KEY(identity,occurrence));
@@ -30,23 +34,25 @@ export function openDatabase(path) {
     CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,action TEXT NOT NULL,domain TEXT NOT NULL,rule TEXT NOT NULL,actor TEXT NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL,detail TEXT NOT NULL,baseline_count INTEGER NOT NULL DEFAULT 0,expected_count INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS managed_rules(rule TEXT PRIMARY KEY,domain TEXT NOT NULL,created_at TEXT NOT NULL,created_by TEXT NOT NULL);`);
   if(!sql.prepare('PRAGMA table_info(audit)').all().some(column=>column.name==='expected_count'))sql.exec('ALTER TABLE audit ADD COLUMN expected_count INTEGER NOT NULL DEFAULT 0');
+  migrateSecurity(sql);
   const tx=fn=>{sql.exec('BEGIN IMMEDIATE');try{const result=fn();sql.exec('COMMIT');return result;}catch(error){sql.exec('ROLLBACK');throw error;}};
   const getState=(key,fallback=null)=>{const row=sql.prepare('SELECT value FROM state WHERE key=?').get(key);return row?JSON.parse(row.value):fallback;};
   const setState=(key,value)=>sql.prepare('INSERT INTO state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,JSON.stringify(value));
   const filter=(filters,now)=>{const bounds=period(filters,now);const args=[bounds.from,bounds.to];let where='time_ms>=? AND time_ms<?';if(filters.client){if(typeof filters.client!=='string'||filters.client.length>256)throw badRequest('Cliente inválido.');where+=' AND client=?';args.push(filters.client);}return {...bounds,args,where};};
-  const groupRows=(where,args)=>sql.prepare(`SELECT domain,COUNT(*) queries,SUM(blocked) blocked,MAX(time_ms) lastMs FROM queries WHERE ${where} AND domain IS NOT NULL GROUP BY domain ORDER BY queries DESC,domain ASC`).all(...args).map(row=>({domain:row.domain,queries:row.queries,blocked:row.blocked,lastSeen:new Date(row.lastMs).toISOString()}));
+  const groupRows=(where,args,order='queries DESC,domain ASC',suffix='')=>sql.prepare(`SELECT domain,COUNT(*) queries,SUM(blocked) blocked,MAX(time_ms) lastMs FROM queries WHERE ${where} AND domain IS NOT NULL GROUP BY domain ORDER BY ${order} ${suffix}`).all(...args).map(row=>({domain:row.domain,queries:row.queries,blocked:row.blocked,lastSeen:new Date(row.lastMs).toISOString()}));
   const overview=(filters={},now=new Date())=>{
     const {where,args,from,to}=filter(filters,now);
     const totals=sql.prepare(`SELECT COUNT(*) queries,COALESCE(SUM(blocked),0) blocked,COUNT(DISTINCT domain) domains,COUNT(DISTINCT client) clients FROM queries WHERE ${where}`).get(...args);
     const interval=to-from<=2*86400000?3600000:86400000;
     const buckets=sql.prepare(`SELECT CAST((time_ms-?)/? AS INTEGER) bucket,COUNT(*) queries,SUM(blocked) blocked FROM queries WHERE ${where} GROUP BY bucket ORDER BY bucket`).all(from,interval,...args);
     const byBucket=new Map(buckets.map(row=>[row.bucket,row]));const series=[];for(let index=0;from+index*interval<to;index++){const row=byBucket.get(index);series.push({time:new Date(from+index*interval).toISOString(),queries:row?.queries??0,blocked:row?.blocked??0});}
-    const all=groupRows(where,args);return {totals,series,topDomains:all.slice(0,10),topBlocked:all.filter(row=>row.blocked>0).sort((a,b)=>b.blocked-a.blocked||b.queries-a.queries).slice(0,10),period:{from:new Date(from).toISOString(),to:new Date(to).toISOString()}};
+    return {totals,series,topDomains:groupRows(where,args,'queries DESC,domain ASC','LIMIT 10'),topBlocked:groupRows(`${where} AND domain IN (SELECT domain FROM queries WHERE ${where} AND blocked=1)`,[...args,...args],'blocked DESC,queries DESC,domain ASC','LIMIT 10'),period:{from:new Date(from).toISOString(),to:new Date(to).toISOString()}};
   };
   const domains=(filters={},now=new Date())=>{
     const {where,args}=filter(filters,now);const number=(value,fallback,max)=>{const n=Number(value??fallback);if(!Number.isInteger(n)||n<1||n>max)throw badRequest('Paginação inválida.');return n;};const page=number(filters.page,1,1000000),pageSize=number(filters.pageSize,20,100);
-    const search=filters.search??'';if(typeof search!=='string'||search.length>253)throw badRequest('Busca inválida.');const all=groupRows(where,args).filter(row=>row.domain.includes(search.toLowerCase()));
-    return {items:all.slice((page-1)*pageSize,page*pageSize).map(row=>({...row,isBlocked:false})),total:all.length,page,pageSize};
+    const search=filters.search??'';if(typeof search!=='string'||search.length>253)throw badRequest('Busca inválida.');const clause=`${where} AND instr(domain,?)>0`,values=[...args,search.toLowerCase()];
+    const total=sql.prepare(`SELECT COUNT(DISTINCT domain) n FROM queries WHERE ${clause}`).get(...values).n;
+    return {items:groupRows(clause,values,'queries DESC,domain ASC',`LIMIT ${pageSize} OFFSET ${(page-1)*pageSize}`).map(row=>({...row,isBlocked:false})),total,page,pageSize};
   };
   const insert=sql.prepare('INSERT OR IGNORE INTO queries(identity,occurrence,precise_time,time_ms,domain,hostname,client,client_name,blocked,reason) VALUES(?,?,?,?,?,?,?,?,?,?)');
   return {sql,tx,getState,setState,overview,domains,

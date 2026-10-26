@@ -38,7 +38,7 @@ test('ranking, bloqueios e usuários em uma interface direta', async ({ page, br
   expect(original.stale).toBe(false);
   expect(original.items.some((item) => item.domain === 'example.com')).toBe(false);
   try {
-    await expect(page.locator('nav a')).toHaveText(['Ranking', 'Bloqueados', 'Usuários']);
+    await expect(page.locator('nav a')).toHaveText(['Ranking', 'Por usuário', 'Bloqueados', 'Usuários']);
     await page.getByLabel('Período', { exact: true }).selectOption('30d');
     await expect(page.locator('.ranking-list tbody tr').first()).toBeVisible();
     await screenshot('ranking');
@@ -80,6 +80,8 @@ test('ranking, bloqueios e usuários em uma interface direta', async ({ page, br
     await page.getByText('Atividade', { exact: true }).click();
     await page.getByRole('button', { name: 'Bloquear domínio', exact: true }).click();
     await page.getByRole('dialog').getByLabel('Domínio', { exact: true }).fill('example.com');
+    await page.getByRole('dialog').getByRole('button', { name: 'Continuar', exact: true }).click();
+    await expect(page.getByRole('dialog')).toContainText('example.com');
     await page.getByRole('dialog').getByRole('button', { name: 'Bloquear', exact: true }).click();
     ruleCreated = true;
     await expect(page.getByRole('dialog')).not.toBeVisible();
@@ -121,7 +123,7 @@ test('ranking, bloqueios e usuários em uma interface direta', async ({ page, br
     try {
       const reader = await readerContext.newPage();
       await login(reader, qaUser, qaPassword);
-      await expect(reader.locator('nav a')).toHaveText(['Ranking', 'Bloqueados']);
+      await expect(reader.locator('nav a')).toHaveText(['Ranking', 'Por usuário', 'Bloqueados']);
       await expect(reader.getByRole('button', { name: 'Bloquear domínio', exact: true })).toHaveCount(0);
       await expect(reader.locator('.ranking-list tbody button')).toHaveCount(0);
     } finally { await readerContext.close(); }

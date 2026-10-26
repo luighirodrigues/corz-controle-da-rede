@@ -21,7 +21,7 @@ export async function api(path, options = {}) {
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    if (response.status === 401 && path !== '/login') window.dispatchEvent(new Event('session-expired'));
+    if (response.status === 401 && data.code !== 'AUTH_CREDENTIALS_INVALID' && path !== '/login') window.dispatchEvent(new Event('session-expired'));
     const error = new Error(data.error || 'Não foi possível concluir a solicitação. Tente novamente.');
     error.status = response.status;
     throw error;
@@ -42,4 +42,4 @@ export const dateTime = (value) => value ? new Intl.DateTimeFormat('pt-BR', {
   dateStyle: 'short', timeStyle: 'short', timeZone: 'America/Sao_Paulo',
 }).format(new Date(value)) : '—';
 
-export function roleLabel(role) { return role === 'admin' ? 'Administrador' : 'Somente leitura'; }
+export function roleLabel(role) { return role === 'admin' ? 'Administrador' : 'Leitor da rede'; }
