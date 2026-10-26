@@ -3,6 +3,21 @@ import { isIP } from "node:net";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 
+// Literal private IPs only (RFC 1918, CGNAT/VPN overlay, IPv6 ULA); hostnames could resolve anywhere.
+function privateAddress(host) {
+  const ip = host.replace(/^\[|\]$/g, "");
+  if (isIP(ip) === 4) {
+    const [a, b] = ip.split(".").map(Number);
+    return (
+      a === 10 ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
+    );
+  }
+  return isIP(ip) === 6 && /^f[cd]/i.test(ip);
+}
+
 export function loadConfig(env = process.env) {
   env = { ...env };
   for (const name of ["MFA_KEY", "ADGUARD_PASSWORD", "SETUP_TOKEN"])
@@ -81,10 +96,11 @@ export function loadConfig(env = process.env) {
     !(
       env.ADGUARD_LOOPBACK_TUNNEL === "true" &&
       ["127.0.0.1", "[::1]"].includes(adguardHost)
-    )
+    ) &&
+    !(env.ADGUARD_PRIVATE_HTTP === "true" && privateAddress(adguardHost))
   )
     throw new Error(
-      "AdGuard exige HTTPS ou túnel autenticado estritamente loopback.",
+      "ADGUARD_URL exige HTTPS, túnel loopback ou ADGUARD_PRIVATE_HTTP=true com IP privado.",
     );
   const mfaKey = env.MFA_KEY;
   if (!mfaKey || Buffer.from(mfaKey, "base64").length !== 32)

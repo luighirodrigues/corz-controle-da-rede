@@ -6,7 +6,15 @@ import {mkdtempSync,mkdirSync,writeFileSync,rmSync} from 'node:fs';import {tmpdi
 const env={ADGUARD_URL:'https://dns.internal',ADGUARD_USERNAME:'fixture',ADGUARD_PASSWORD:'fixture',SETUP_TOKEN:'fixture-install-token-long',MFA_KEY:Buffer.alloc(32,1).toString('base64')};
 test('production rejects insecure browser and AdGuard transport',()=>{
   assert.throws(()=>loadConfig({...env,NODE_ENV:'production'}),/HTTPS/);
-  assert.throws(()=>loadConfig({...env,NODE_ENV:'production',APP_ORIGIN:'https://panel.internal',ADGUARD_URL:'http://192.0.2.1'}),/AdGuard/);
+  assert.throws(()=>loadConfig({...env,NODE_ENV:'production',APP_ORIGIN:'https://panel.internal',ADGUARD_URL:'http://192.0.2.1'}),/ADGUARD_URL/);
+});
+test('production accepts HTTP AdGuard only with explicit opt-in and a literal private IP',()=>{
+  const prod={...env,NODE_ENV:'production',APP_ORIGIN:'https://panel.internal'};
+  for(const url of ['http://10.3.9.12:3000','http://172.16.0.1','http://192.168.1.2','http://100.64.0.7','http://[fd00::1]'])
+    assert.equal(loadConfig({...prod,ADGUARD_URL:url,ADGUARD_PRIVATE_HTTP:'true'}).adguardUrl,url.replace(/\/$/,''));
+  assert.throws(()=>loadConfig({...prod,ADGUARD_URL:'http://10.3.9.12:3000'}),/ADGUARD_URL/);
+  for(const url of ['http://192.0.2.1','http://8.8.8.8','http://172.32.0.1','http://dns.internal','http://10.3.9.12.nip.io','http://[2001:db8::1]'])
+    assert.throws(()=>loadConfig({...prod,ADGUARD_URL:url,ADGUARD_PRIVATE_HTTP:'true'}),/ADGUARD_URL/,url);
 });
 test('production refuses dev before opening any database',async()=>{
   await assert.rejects(startServer({dev:true,config:{nodeEnv:'production',dbPath:'invalid\0fixture'}}),/dev/);

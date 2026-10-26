@@ -35,6 +35,7 @@ Desenvolvimento isolado: `NODE_ENV=development`, `APP_ORIGIN=http://localhost:30
 | `COOKIE_SECURE` | Deve corresponder ao HTTPS da origem. |
 | `TRUSTED_PROXIES` | IPs explícitos separados por vírgula; vazio não confia em headers encaminhados. |
 | `ADGUARD_URL` | URL sem `/control`, certificado válido e redirects proibidos. |
+| `ADGUARD_PRIVATE_HTTP` | `true` aceita HTTP em produção somente com IP privado literal (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7) alcançado por VPN. Senha AdGuard e consultas trafegam sem TLS nos trechos de rede local. |
 | `ADGUARD_USERNAME`, `ADGUARD_PASSWORD_FILE` | Conta dedicada e arquivo privado da senha; variável direta também é aceita. |
 | `MFA_KEY_FILE` | Chave base64 de 32 bytes, separada do SQLite/backups; `MFA_KEY` também é aceita. |
 | `DB_PATH` | Caminho privado, padrão `~/.corz-private/corz.sqlite`. |
