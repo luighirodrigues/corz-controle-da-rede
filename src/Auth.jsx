@@ -13,9 +13,24 @@ export default function Auth({ setup, onAuthenticated }) {
   const [challenge, setChallenge] = useState(null);
   const [codes, setCodes] = useState(null);
   const [completed, setCompleted] = useState(null);
+  const [username, setUsername] = useState("");
+  const tokenFlow = ["activate", "reset"].includes(flow);
+  const intro = {
+    activate: "Cole o convite que você recebeu e defina sua senha.",
+    reset: "Cole o token enviado pelo administrador e defina uma nova senha.",
+    recover:
+      "Sem acesso ao autenticador? Use um dos códigos de recuperação. Cada código funciona uma vez.",
+  }[flow];
+  function go(next) {
+    setFlow(next);
+    setChallenge(null);
+    setError(null);
+    setNotice("");
+  }
   async function submit(event) {
     event.preventDefault();
     const form = Object.fromEntries(new FormData(event.currentTarget));
+    if (form.username) setUsername(form.username);
     setBusy(true);
     setError(null);
     try {
@@ -78,8 +93,15 @@ export default function Auth({ setup, onAuthenticated }) {
                 ? "Verificação em duas etapas"
                 : setup
                   ? "Criar administrador"
-                  : "Entrar"}
+                  : ({
+                      activate: "Ativar convite",
+                      reset: "Redefinir senha",
+                      recover: "Código de recuperação",
+                    }[flow] ?? "Entrar")}
           </h1>
+          {!codes && !challenge && !setup && intro ? (
+            <p className="auth-intro">{intro}</p>
+          ) : null}
           {codes ? (
             <>
               <p>
@@ -151,9 +173,9 @@ export default function Auth({ setup, onAuthenticated }) {
                         </label>
                       </>
                     ) : null}
-                    {["activate", "reset"].includes(flow) ? (
+                    {tokenFlow ? (
                       <label>
-                        Token recebido
+                        {flow === "activate" ? "Convite" : "Token recebido"}
                         <input
                           name="token"
                           type="password"
@@ -162,12 +184,13 @@ export default function Auth({ setup, onAuthenticated }) {
                         />
                       </label>
                     ) : null}
-                    {!["activate", "reset"].includes(flow) ? (
+                    {!tokenFlow ? (
                       <>
                         <label>
                           Usuário
                           <input
                             name="username"
+                            defaultValue={username}
                             autoComplete="username"
                             required
                             minLength={3}
@@ -187,19 +210,15 @@ export default function Auth({ setup, onAuthenticated }) {
                           name="password"
                           type={visible ? "text" : "password"}
                           autoComplete={
-                            setup || ["activate", "reset"].includes(flow)
+                            setup || tokenFlow
                               ? "new-password"
                               : "current-password"
                           }
                           required
-                          minLength={
-                            setup || ["activate", "reset"].includes(flow)
-                              ? 15
-                              : undefined
-                          }
+                          minLength={setup || tokenFlow ? 15 : undefined}
                           maxLength={128}
                           placeholder={
-                            setup || ["activate", "reset"].includes(flow)
+                            setup || tokenFlow
                               ? "Pelo menos 15 caracteres"
                               : "Sua senha"
                           }
@@ -237,7 +256,13 @@ export default function Auth({ setup, onAuthenticated }) {
                     </>
                   ) : (
                     <>
-                      {setup && !challenge ? "Criar conta" : "Entrar"}
+                      {setup && !challenge
+                        ? "Criar conta"
+                        : challenge
+                          ? "Entrar"
+                          : ({ activate: "Ativar conta", reset: "Redefinir senha" }[
+                              flow
+                            ] ?? "Entrar")}
                       <ArrowRight size={17} />
                     </>
                   )}
@@ -246,38 +271,43 @@ export default function Auth({ setup, onAuthenticated }) {
               {setup ? (
                 <p className="auth-note">Use o token definido no servidor.</p>
               ) : (
-                <div className="form-stack">
-                  {challenge ? (
+                <nav className="auth-links" aria-label="Outras opções de acesso">
+                  {challenge && !challenge.secret ? (
                     <button
-                      className="button button-secondary"
-                      onClick={() => setChallenge(null)}
+                      type="button"
+                      className="text-button"
+                      onClick={() => go("recover")}
                     >
-                      Cancelar
+                      Usar código de recuperação
+                    </button>
+                  ) : null}
+                  {challenge || flow !== "login" ? (
+                    <button
+                      type="button"
+                      className="text-button"
+                      onClick={() => go("login")}
+                    >
+                      Voltar para o login
                     </button>
                   ) : (
                     <>
-                      {[
-                        ["login", "Entrar com senha"],
-                        ["activate", "Ativar convite"],
-                        ["recover", "Perdi meu autenticador"],
-                        ["reset", "Redefinir senha com token"],
-                      ]
-                        .filter(([key]) => key !== flow)
-                        .map(([key, label]) => (
-                          <button
-                            key={key}
-                            className="button button-secondary"
-                            onClick={() => {
-                              setFlow(key);
-                              setError(null);
-                            }}
-                          >
-                            {label}
-                          </button>
-                        ))}
+                      <button
+                        type="button"
+                        className="text-button"
+                        onClick={() => go("activate")}
+                      >
+                        Tenho um convite
+                      </button>
+                      <button
+                        type="button"
+                        className="text-button"
+                        onClick={() => go("reset")}
+                      >
+                        Redefinir senha
+                      </button>
                     </>
                   )}
-                </div>
+                </nav>
               )}
             </>
           )}

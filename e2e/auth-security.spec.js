@@ -101,8 +101,7 @@ test("isolated browser enrollment, password challenge, recovery and invitation",
   await page.getByRole("button", { name: "Entrar", exact: true }).click();
   await expect(page.getByLabel("Código do autenticador")).toBeVisible();
   expect((await page.request.get("/api/clients")).status()).toBe(401);
-  await page.getByRole("button", { name: "Cancelar", exact: true }).click();
-  await page.getByRole("button", { name: "Perdi meu autenticador" }).click();
+  await page.getByRole("button", { name: "Usar código de recuperação" }).click();
   await page.getByLabel("Usuário", { exact: true }).fill("admin");
   await page.getByLabel("Senha", { exact: true }).fill(password);
   await page.getByLabel("Código de recuperação").fill(recovery[0]);
