@@ -13,7 +13,7 @@ test('ranking, bloqueios e usuários em uma interface direta', async ({ page, br
     await target.getByLabel('Usuário', { exact: true }).fill(loginName);
     await target.getByLabel('Senha', { exact: true }).fill(loginPassword);
     await target.getByRole('button', { name: /^Entrar(?: no painel)?$/ }).click();
-    await expect(target.getByRole('heading', { name: 'Ranking', exact: true })).toBeVisible();
+    await expect(target.getByRole('heading', { name: 'Dashboard', exact: true })).toBeVisible();
   }
   async function navigate(name) {
     const open = page.getByRole('button', { name: 'Abrir menu', exact: true });
@@ -38,7 +38,8 @@ test('ranking, bloqueios e usuários em uma interface direta', async ({ page, br
   expect(original.stale).toBe(false);
   expect(original.items.some((item) => item.domain === 'example.com')).toBe(false);
   try {
-    await expect(page.locator('nav a')).toHaveText(['Ranking', 'Por usuário', 'Bloqueados', 'Usuários']);
+    await expect(page.locator('nav a')).toHaveText(['Dashboard', 'Ranking', 'Por usuário', 'Por site', 'Bloqueados', 'Usuários']);
+    await navigate('Ranking');
     await page.getByLabel('Período', { exact: true }).selectOption('30d');
     await expect(page.locator('.ranking-list tbody tr').first()).toBeVisible();
     await screenshot('ranking');
@@ -123,7 +124,8 @@ test('ranking, bloqueios e usuários em uma interface direta', async ({ page, br
     try {
       const reader = await readerContext.newPage();
       await login(reader, qaUser, qaPassword);
-      await expect(reader.locator('nav a')).toHaveText(['Ranking', 'Por usuário', 'Bloqueados']);
+      await expect(reader.locator('nav a')).toHaveText(['Dashboard', 'Ranking', 'Por usuário', 'Por site', 'Bloqueados']);
+      await reader.goto('/#overview');
       await expect(reader.getByRole('button', { name: 'Bloquear domínio', exact: true })).toHaveCount(0);
       await expect(reader.locator('.ranking-list tbody button')).toHaveCount(0);
     } finally { await readerContext.close(); }

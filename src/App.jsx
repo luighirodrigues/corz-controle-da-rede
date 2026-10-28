@@ -1,31 +1,61 @@
 import { useEffect, useRef, useState } from 'react';
-import { Activity, Check, Info, LayoutDashboard, LogOut, Menu, Monitor, Plus, RefreshCw, ShieldBan, UsersRound, X } from 'lucide-react';
-import { api, dateTime, roleLabel, setSession } from './api';
+import { Activity, Check, Globe, Info, LayoutDashboard, LayoutGrid, LogOut, Menu, Monitor, Plus, RefreshCw, ShieldBan, UsersRound, X } from 'lucide-react';
+import { api, dateTime, queryString, roleLabel, setSession } from './api';
 import { useResource } from './hooks';
 import Auth from './Auth';
 import ThemeToggle from './ThemeToggle';
 import { BlockDialog, ErrorBox, Loading, Logo, Modal } from './components';
+import Dashboard from './pages/Dashboard';
 import Overview from './pages/Overview';
 import Clients from './pages/Clients';
+import Sites from './pages/Sites';
 import Blocks from './pages/Blocks';
 import Users from './pages/Users';
 import SecuritySettings from './SecuritySettings';
 
 const pages = {
+  dashboard: { title: 'Dashboard', icon: LayoutGrid },
   overview: { title: 'Ranking', icon: LayoutDashboard },
   clients: { title: 'Por usuário', icon: Monitor },
+  site: { title: 'Por site', icon: Globe },
   blocks: { title: 'Bloqueados', icon: ShieldBan },
   users: { title: 'Usuários', icon: UsersRound },
 };
 
+function parseHash() {
+  const raw = location.hash.slice(1);
+  const split = raw.indexOf('?');
+  return { key: split < 0 ? raw : raw.slice(0, split), params: new URLSearchParams(split < 0 ? '' : raw.slice(split + 1)) };
+}
+
 function currentPage() {
-  const key = location.hash.slice(1);
-  return Object.hasOwn(pages, key) ? key : 'overview';
+  const { key } = parseHash();
+  return Object.hasOwn(pages, key) ? key : 'dashboard';
+}
+
+const ranges = ['24h', '7d', '30d', 'custom'];
+const isDate = (value) => /^\d{4}-\d{2}-\d{2}$/.test(value ?? '');
+
+function siteFiltersFromHash(base) {
+  const { key, params } = parseHash();
+  if (key !== 'site' || !params.size) return base;
+  const range = params.get('range');
+  return {
+    ...base,
+    range: ranges.includes(range) ? range : base.range,
+    from: isDate(params.get('from')) ? params.get('from') : base.from,
+    to: isDate(params.get('to')) ? params.get('to') : base.to,
+    site: (params.get('domain') ?? '').trim().toLowerCase().slice(0, 253),
+  };
+}
+
+function siteHash({ site, range, from, to }) {
+  return `#site${queryString({ domain: site, range, ...(range === 'custom' ? { from, to } : {}) })}`.replace(/\?$/, '');
 }
 
 function initialFilters() {
   const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
-  return { range: '24h', client: '', from: today, to: today };
+  return { range: '24h', client: '', site: '', from: today, to: today };
 }
 
 function Shell({ session, onLoggedOut, onAuthenticated }) {
@@ -34,6 +64,8 @@ function Shell({ session, onLoggedOut, onAuthenticated }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [filters, setFilters] = useState(initialFilters);
   const [clientFilters, setClientFilters] = useState(initialFilters);
+  const [dashboardFilters, setDashboardFilters] = useState(initialFilters);
+  const [siteFilters, setSiteFilters] = useState(() => siteFiltersFromHash(initialFilters()));
   const [revision, setRevision] = useState(0);
   const [block, setBlock] = useState(null);
   const [manual, setManual] = useState(false);
@@ -46,7 +78,7 @@ function Shell({ session, onLoggedOut, onAuthenticated }) {
   const sidebar = useRef(null);
   const lastObservedSuccess = useRef(null);
   const admin = session.user.role === 'admin';
-  const activePage = page === 'users' && !admin ? 'overview' : page;
+  const activePage = page === 'users' && !admin ? 'dashboard' : page;
   const statusResource = useResource('/status', revision, 15000);
   const clientsResource = useResource('/clients', revision, 30000);
   const blocksResource = useResource('/blocks', revision, 30000);
@@ -64,7 +96,7 @@ function Shell({ session, onLoggedOut, onAuthenticated }) {
     }
   }, [status?.sync.lastSuccess]);
   useEffect(() => {
-    const onHash = () => { setPage(currentPage()); setMenuOpen(false); };
+    const onHash = () => { setPage(currentPage()); setSiteFilters(siteFiltersFromHash); setMenuOpen(false); };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
@@ -91,6 +123,7 @@ function Shell({ session, onLoggedOut, onAuthenticated }) {
     return () => { document.body.style.overflow = oldOverflow; document.removeEventListener('keydown', onKey); };
   }, [menuOpen]);
 
+  function changeSiteFilters(next) { setSiteFilters(next); history.replaceState(null, '', siteHash(next)); }
   function closeMenu() { setMenuOpen(false); menuButton.current?.focus(); }
   function onNavigate() { setMenuOpen(false); requestAnimationFrame(() => document.getElementById('main-content')?.focus()); }
   function openBlock(item) { setBlockError(null); setBlock(item); }
@@ -133,7 +166,7 @@ function Shell({ session, onLoggedOut, onAuthenticated }) {
         {['overview', 'clients'].includes(activePage) ? <ErrorBox error={clientsResource.error ? 'Não foi possível carregar os dispositivos.' : null} onRetry={clientsResource.retry}/> : null}
         {status && (!connected || status.sync.lastError) ? <div className="alert alert-warning" role="status"><Info size={18}/><span>{!connected ? 'AdGuard indisponível. Exibindo histórico.' : 'Falha ao atualizar. Tente novamente.'}</span></div> : null}
         {status && !status.sync.complete ? <div className="sync-notice" role="status"><Activity size={17}/><span>{status.sync.running ? 'Atualizando consultas…' : 'Atualização pendente.'}</span></div> : null}
-        {activePage === 'overview' ? <Overview {...pageProps}/> : activePage === 'clients' ? <Clients {...pageProps} filters={clientFilters} onFilters={setClientFilters} clientsLoading={clientsResource.loading}/> : activePage === 'blocks' ? <Blocks {...pageProps} blocksResource={blocksResource}/> : <Users currentUser={session.user} revision={revision} onChanged={changed} notify={setToast}/>}
+        {activePage === 'dashboard' ? <Dashboard {...pageProps} filters={dashboardFilters} onFilters={setDashboardFilters}/> : activePage === 'overview' ? <Overview {...pageProps}/> : activePage === 'site' ? <Sites {...pageProps} filters={siteFilters} onFilters={changeSiteFilters}/> : activePage === 'clients' ? <Clients {...pageProps} filters={clientFilters} onFilters={setClientFilters} clientsLoading={clientsResource.loading}/> : activePage === 'blocks' ? <Blocks {...pageProps} blocksResource={blocksResource}/> : <Users currentUser={session.user} revision={revision} onChanged={changed} notify={setToast}/>}
         <footer className="workspace-footer"><details className="data-details"><summary><Info size={13}/>{status?.sync.running ? 'Atualizando…' : status?.sync.lastSuccess ? `Atualizado ${dateTime(status.sync.lastSuccess)}` : 'Sobre os dados'}</summary><div><p>Consultas DNS, não visitas a páginas. Horários de Brasília.</p><p>{status?.sync.oldestQuery ? `Histórico desde ${dateTime(status.sync.oldestQuery)}. ` : ''}Retenção: {status?.retentionDays ?? 90} dias.</p>{status?.sync.gaps?.map((gap) => <p key={gap}>{gap}</p>)}{status?.sync.lastError || status?.adguard.error ? <p>{status.sync.lastError || status.adguard.error}</p> : null}</div></details></footer>
       </main>
     </div>

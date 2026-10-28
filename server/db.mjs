@@ -54,8 +54,15 @@ export function openDatabase(path) {
     const total=sql.prepare(`SELECT COUNT(DISTINCT domain) n FROM queries WHERE ${clause}`).get(...values).n;
     return {items:groupRows(clause,values,'queries DESC,domain ASC',`LIMIT ${pageSize} OFFSET ${(page-1)*pageSize}`).map(row=>({...row,isBlocked:false})),total,page,pageSize};
   };
+  const siteClients=(filters={},now=new Date())=>{
+    const domain=filters.domain;if(typeof domain!=='string'||domain.length<1||domain.length>253||domain!==domain.toLowerCase())throw badRequest('Site inválido.');
+    const {where,args,from,to}=filter({...filters,client:undefined},now);const directory=getState('clientDirectory',{});
+    const items=sql.prepare(`SELECT client,MAX(client_name) name,COUNT(*) queries,SUM(blocked) blocked,MAX(time_ms) lastMs FROM queries WHERE ${where} AND domain=? GROUP BY client ORDER BY queries DESC,client ASC LIMIT 500`).all(...args,domain).map(row=>({id:row.client,name:directory[row.client]||row.name||row.client,queries:row.queries,blocked:row.blocked,lastSeen:new Date(row.lastMs).toISOString()}));
+    const totals=sql.prepare(`SELECT COUNT(*) queries,COALESCE(SUM(blocked),0) blocked,COUNT(DISTINCT client) clients FROM queries WHERE ${where} AND domain=?`).get(...args,domain);
+    return {domain,items,totals,period:{from:new Date(from).toISOString(),to:new Date(to).toISOString()}};
+  };
   const insert=sql.prepare('INSERT OR IGNORE INTO queries(identity,occurrence,precise_time,time_ms,domain,hostname,client,client_name,blocked,reason) VALUES(?,?,?,?,?,?,?,?,?,?)');
-  return {sql,tx,getState,setState,overview,domains,
+  return {sql,tx,getState,setState,overview,domains,siteClients,
     importPage(rows,checkpoint){return tx(()=>{let count=0;for(const row of rows)count+=Number(insert.run(row.identity,row.occurrence,row.preciseTime,row.timeMs,row.domain,row.hostname,row.client,row.clientName,row.blocked?1:0,row.reason).changes);setState('syncCheckpoint',checkpoint);return count;});},
     beginStage(){tx(()=>{sql.prepare('DELETE FROM sync_staging').run();setState('syncCheckpoint',{offset:0,completed:false});});},
     stageOccurrences(identity){return sql.prepare("SELECT COUNT(*) n FROM sync_staging WHERE json_extract(payload,'$.identity')=?").get(identity).n;},

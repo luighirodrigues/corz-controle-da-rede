@@ -17,7 +17,7 @@ test("isolated browser enrollment, password challenge, recovery and invitation",
   await page.getByLabel("Senha", { exact: true }).fill(password);
   await page.getByRole("button", { name: "Criar conta" }).click();
   await expect(
-    page.getByRole("heading", { name: "Ranking", exact: true }),
+    page.getByRole("heading", { name: "Dashboard", exact: true }),
   ).toBeVisible();
   await page.getByRole("button", { name: "Segurança", exact: true }).click();
   await expect(page.getByText(/MFA desativado/)).toBeVisible();
@@ -46,7 +46,7 @@ test("isolated browser enrollment, password challenge, recovery and invitation",
     .getByRole("button", { name: "Fechar janela", exact: true })
     .click();
   await expect(
-    page.getByRole("heading", { name: "Ranking", exact: true }),
+    page.getByRole("heading", { name: "Dashboard", exact: true }),
   ).toBeVisible();
   await page.getByRole("button", { name: "Segurança", exact: true }).click();
   await page

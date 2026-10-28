@@ -36,7 +36,8 @@ Admin e leitor ativo consultam toda a rede, sem isolamento por dispositivo:
 - `GET /clients` → `{items:[{id,name,queries}]}`; id IP/client ID.
 - `GET /overview` → `{totals:{queries,blocked,domains,clients},series:[{time,queries,blocked}],topDomains:[{domain,queries,blocked,lastSeen}],topBlocked:[{domain,queries,blocked,lastSeen}],period:{from,to}}`.
 - `GET /domains` → `{items:[{domain,queries,blocked,lastSeen,isBlocked}],total,page,pageSize}`.
-- Filtros overview/domains: `range=24h|7d|30d|custom`, `from=YYYY-MM-DD`, `to=YYYY-MM-DD` inclusivas São Paulo, `client`; domains também search/page/pageSize (20 padrão, 100 máximo). Datas ISO UTC.
+- `GET /site-clients` → `{domain,items:[{id,name,queries,blocked,lastSeen}],totals:{queries,blocked,clients},isBlocked,period:{from,to}}`; dispositivos que consultaram o site, por consultas decrescentes (até 500). `domain` obrigatório, minúsculo, 1–253 caracteres (400 `Site inválido.`); `range`, `from`, `to` como abaixo; ignora `client`. `name` vem do diretório de dispositivos, depois do log, depois do id.
+- Filtros overview/domains/site-clients: `range=24h|7d|30d|custom`, `from=YYYY-MM-DD`, `to=YYYY-MM-DD` inclusivas São Paulo, `client`; domains também search/page/pageSize (20 padrão, 100 máximo). Datas ISO UTC.
 - `POST /sync` `{}` → `{ok:true}`, admin.
 - `GET /blocks` → `{items:[{domain,rule,managed,createdAt,createdBy}],otherRulesCount,stale,error}`. Origem externa autor/data null; indisponibilidade pode usar cache stale.
 - `POST /blocks` `{domain}` → `{message,confirmed,domain,stillBlocked}`, admin.

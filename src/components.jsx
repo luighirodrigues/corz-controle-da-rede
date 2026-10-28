@@ -38,12 +38,13 @@ export function SearchField({ value, onChange, placeholder = 'Buscar domínio…
   return <div className="search-field"><label className="sr-only" htmlFor={id}>{label}</label><Search size={17}/><input id={id} value={value} onChange={(event) => onChange(event.target.value)} placeholder={placeholder} type="search" autoComplete="off"/></div>;
 }
 
-export function Filters({ filters, onChange, clients = [], individual = false }) {
+export function Filters({ filters, onChange, clients = [], individual = false, showClient = true, children = null }) {
   const id = useId();
   return <div className="filter-bar">
     <div className="filter-control"><label htmlFor={`${id}-range`}>Período</label><select id={`${id}-range`} value={filters.range} onChange={(event) => onChange({ ...filters, range: event.target.value })}><option value="24h">Últimas 24 horas</option><option value="7d">Últimos 7 dias</option><option value="30d">Últimos 30 dias</option><option value="custom">Personalizado</option></select></div>
     {filters.range === 'custom' ? <><div className="filter-control"><label htmlFor={`${id}-from`}>De</label><input id={`${id}-from`} type="date" value={filters.from} onChange={(event) => onChange({ ...filters, from: event.target.value })}/></div><div className="filter-control"><label htmlFor={`${id}-to`}>Até</label><input id={`${id}-to`} type="date" value={filters.to} onChange={(event) => onChange({ ...filters, to: event.target.value })}/></div></> : null}
-    <div className="filter-control filter-client"><label htmlFor={`${id}-client`}>{individual ? 'Usuário / dispositivo' : 'Dispositivo'}</label><select id={`${id}-client`} value={filters.client} onChange={(event) => onChange({ ...filters, client: event.target.value })}><option value="">{individual ? 'Selecione um dispositivo' : 'Todos os dispositivos'}</option>{clients.map((client) => <option key={client.id} value={client.id}>{client.name && client.name !== client.id ? `${client.name} (${client.id})` : client.id}</option>)}</select></div>
+    {showClient ? <div className="filter-control filter-client"><label htmlFor={`${id}-client`}>{individual ? 'Usuário / dispositivo' : 'Dispositivo'}</label><select id={`${id}-client`} value={filters.client} onChange={(event) => onChange({ ...filters, client: event.target.value })}><option value="">{individual ? 'Selecione um dispositivo' : 'Todos os dispositivos'}</option>{clients.map((client) => <option key={client.id} value={client.id}>{client.name && client.name !== client.id ? `${client.name} (${client.id})` : client.id}</option>)}</select></div> : null}
+    {children}
   </div>;
 }
 

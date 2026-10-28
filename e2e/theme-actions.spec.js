@@ -17,7 +17,7 @@ test('tema persiste e bloqueios exigem confirmação antes de enviar', async ({ 
     };
     await route.fulfill({ json: payloads[path] || { items: [] } });
   });
-  await page.goto('/');
+  await page.goto('/#overview');
   await page.getByRole('button', { name: 'Ativar tema escuro' }).click();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   await page.reload();

@@ -109,6 +109,18 @@ export function createApp({ config, db, adguard, sync, blocks }) {
     }));
     res.json(result);
   });
+  api.get("/site-clients", (req, res) => {
+    const result = db.siteClients(req.query);
+    const rules = db.getState("rulesCache", []);
+    const simple = blocks.cachedDomains?.(rules) ?? new Set();
+    res.json({
+      ...result,
+      isBlocked: [...simple].some(
+        (domain) =>
+          result.domain === domain || result.domain.endsWith(`.${domain}`),
+      ),
+    });
+  });
   api.post("/sync", auth.requireAdmin, async (_req, res) => {
     await sync.run();
     res.json({ ok: true });
