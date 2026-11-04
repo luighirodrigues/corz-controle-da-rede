@@ -1,0 +1,308 @@
+{
+  "version": 1,
+  "historyId": "fb74cc47-9d1d-4c53-afd3-eb53b9948483",
+  "currentRevision": "12c115c8-56f9-417a-bace-df00ec270d38",
+  "pendingChanges": false,
+  "files": {
+    "assets/corz.avif": {
+      "hash": "f8857b250fa4ac06b00eea14acb059248eb4b3f8f9f04acb3ab7c434274daeb3",
+      "content": "C:\\Users\\luigh\\.cache\\hyperframes\\history\\fb74cc47-9d1d-4c53-afd3-eb53b9948483\\blobs\\f8\\f8857b250fa4ac06b00eea14acb059248eb4b3f8f9f04acb3ab7c434274daeb3"
+    },
+    "assets/music/audio-data.js": {
+      "hash": "fe0338c89fd24a77d5c19a6d3afde859abb2b2c8f41448225264d454dfa514e1",
+      "content": "C:\\Users\\luigh\\.cache\\hyperframes\\history\\fb74cc47-9d1d-4c53-afd3-eb53b9948483\\blobs\\fe\\fe0338c89fd24a77d5c19a6d3afde859abb2b2c8f41448225264d454dfa514e1"
+    },
+    "assets/music/audio-data.json": {
+      "hash": "febd8cd1e19a189f00a5c6148c489a1cc3079655af903c4c41f5d70ff6f85b31",
+      "content": "C:\\Users\\luigh\\.cache\\hyperframes\\history\\fb74cc47-9d1d-4c53-afd3-eb53b9948483\\blobs\\fe\\febd8cd1e19a189f00a5c6148c489a1cc3079655af903c4c41f5d70ff6f85b31"
+    },
+    "assets/screens/bloqueado.png": {
+      "hash": "39ee9612cd9c3d31d2053ea002703d858f0cd0566a92ad374da8c45cd1a4301c",
+      "content": "C:\\Users\\luigh\\.cache\\hyperframes\\history\\fb74cc47-9d1d-4c53-afd3-eb53b9948483\\blobs\\39\\39ee9612cd9c3d31d2053ea002703d858f0cd0566a92ad374da8c45cd1a4301c"
+    },
+    "assets/screens/confirmar.png": {
+      "hash": "c1b44be8bd1ce7b00c34442a023b75a27bc1ed925bce78402870b4fc3e76d65e",
+      "content": "C:\\Users\\luigh\\.cache\\hyperframes\\history\\fb74cc47-9d1d-4c53-afd3-eb53b9948483\\blobs\\c1\\c1b44be8bd1ce7b00c34442a023b75a27bc1ed925bce78402870b4fc3e76d65e"
+    },
+    "assets/screens/dashboard.png": {
+      "hash": "d986d0cfe9b22bda516e8a0a176e86a9936ef96574c10f536c3b1b02a7dd442d",
+      "content": "C:\\Users\\luigh\\.cache\\hyperframes\\history\\fb74cc47-9d1d-4c53-afd3-eb53b9948483\\blobs\\d9\\d986d0cfe9b22bda516e8a0a176e86a9936ef96574c10f536c3b1b02a7dd442d"
+    },
+    "assets/screens/ranking.png": {
+      "hash": "e0dd8c857e9cd51cae3c84675a67b23dcd70d9303a55954f41abdfee29ae5660",
+      "content": "C:\\Users\\luigh\\.cache\\hyperframes\\history\\fb74cc47-9d1d-4c53-afd3-eb53b9948483\\blobs\\e0\\e0dd8c857e9cd51cae3c84675a67b23dcd70d9303a55954f41abdfee29ae5660"
+    },
+    "assets/screens/site.png": {
+      "hash": "dd8b1fd051551f887918b3722dee0d3de09e3684720389a730fc49e16ce1c7f3",
+      "content": "C:\\Users\\luigh\\.cache\\hyperframes\\history\\fb74cc47-9d1d-4c53-afd3-eb53b9948483\\blobs\\dd\\dd8b1fd051551f887918b3722dee0d3de09e3684720389a730fc49e16ce1c7f3"
+    },
+    "assets/sfx/click.ogg": {
+      "hash": "c394b46bc6737f7f7edfbfa3031ce621b7a43d498d456d6198364eee9cd3e306",
+      "content": "C:\\Users\\luigh\\.cache\\hyperframes\\history\\fb74cc47-9d1d-4c53-afd3-eb53b9948483\\blobs\\c3\\c394b46bc6737f7f7edfbfa3031ce621b7a43d498d456d6198364eee9cd3e306"
+    },
+    "assets/sfx/impact.ogg": {
+      "hash": "7642a4fd43e547afe4f7adfadb3dabb681c0ff512f52c1674bae30a726841faf",
+      "content": "C:\\Users\\luigh\\.cache\\hyperframes\\history\\fb74cc47-9d1d-4c53-afd3-eb53b9948483\\blobs\\76\\7642a4fd43e547afe4f7adfadb3dabb681c0ff512f52c1674bae30a726841faf"
+    },
+    "assets/vendor/gsap.min.js": {
+      "hash": "92bb9a96476f983d212a2bc4f54c889039c1696dd4461d40a736860938570fbb",
+      "content": "C:\\Users\\luigh\\.cache\\hyperframes\\history\\fb74cc47-9d1d-4c53-afd3-eb53b9948483\\blobs\\92\\92bb9a96476f983d212a2bc4f54c889039c1696dd4461d40a736860938570fbb"
+    },
+    "index.html": {
+      "hash": "e0fce92c97c5ccb2aed9a0e37a7de48dd4d362aa7e420c584549549e46f51933",
+      "content": "C:\\Users\\luigh\\.cache\\hyperframes\\history\\fb74cc47-9d1d-4c53-afd3-eb53b9948483\\blobs\\e0\\e0fce92c97c5ccb2aed9a0e37a7de48dd4d362aa7e420c584549549e46f51933"
+    },
+    "assets/music/bed.mp3": {
+      "hash": "5888d4bd2ba0119b87a94e502ae2cc401c08192945cc5e5c2f8e8a33aa47a0a1",
+      "content": "C:\\Users\\luigh\\.cache\\hyperframes\\history\\fb74cc47-9d1d-4c53-afd3-eb53b9948483\\blobs\\58\\5888d4bd2ba0119b87a94e502ae2cc401c08192945cc5e5c2f8e8a33aa47a0a1"
+    }
+  },
+  "revisions": {
+    "f4cf9173-b4da-42e1-a018-34f4dbd227cc": {
+      "actor": {
+        "kind": "outside",
+        "name": "Outside"
+      },
+      "label": "Changed outside the app",
+      "startedAt": 1793404961661,
+      "endedAt": 1793404961662,
+      "files": {
+        "index.html": {
+          "before": "C:\\Users\\luigh\\.cache\\hyperframes\\history\\fb74cc47-9d1d-4c53-afd3-eb53b9948483\\blobs\\d4\\d439f824e0939365b802f0b81e2286478106352076ef6ef8f5a7c5e25955aeb3",
+          "after": "C:\\Users\\luigh\\.cache\\hyperframes\\history\\fb74cc47-9d1d-4c53-afd3-eb53b9948483\\blobs\\e8\\e807cc379e37c2c4d89a2c2d99758d8201b53bf256449d999f2b3fe376d609c4"
+        }
+      }
+    },
+    "61daed8a-3096-4995-86bc-9adb947baf58": {
+      "actor": {
+        "kind": "outside",
+        "name": "Outside"
+      },
+      "label": "Changed outside the app",
+      "startedAt": 1793404963912,
+      "endedAt": 1793404963915,
+      "files": {
+        "index.html": {
+          "before": "C:\\Users\\luigh\\.cache\\hyperframes\\history\\fb74cc47-9d1d-4c53-afd3-eb53b9948483\\blobs\\e8\\e807cc379e37c2c4d89a2c2d99758d8201b53bf256449d999f2b3fe376d609c4",
+          "after": "C:\\Users\\luigh\\.cache\\hyperframes\\history\\fb74cc47-9d1d-4c53-afd3-eb53b9948483\\blobs\\39\\396c4c9202c02bb0c40f3fbc3d463acc615104cb28aaee9e064fba2b1528d4ee"
+        }
+      }
+    },
+    "12c115c8-56f9-417a-bace-df00ec270d38": {
+      "actor": {
+        "kind": "outside",
+        "name": "Outside"
+      },
+      "label": "Changed outside the app",
+      "startedAt": 1793405023787,
+      "endedAt": 1793405025794,
+      "files": {
+        "index.html": {
+          "before": "C:\\Users\\luigh\\.cache\\hyperframes\\history\\fb74cc47-9d1d-4c53-afd3-eb53b9948483\\blobs\\39\\396c4c9202c02bb0c40f3fbc3d463acc615104cb28aaee9e064fba2b1528d4ee",
+          "after": "C:\\Users\\luigh\\.cache\\hyperframes\\history\\fb74cc47-9d1d-4c53-afd3-eb53b9948483\\blobs\\e0\\e0fce92c97c5ccb2aed9a0e37a7de48dd4d362aa7e420c584549549e46f51933"
+        }
+      }
+    }
+  },
+  "checks": {
+    "latest": {
+      "revision": "12c115c8-56f9-417a-bace-df00ec270d38",
+      "id": "24d0eec7-dc46-4a15-ada5-de88b5215b85"
+    },
+    "revisions": {
+      "12c115c8-56f9-417a-bace-df00ec270d38": [
+        {
+          "id": "24d0eec7-dc46-4a15-ada5-de88b5215b85",
+          "scope": "project",
+          "report": "D:\\Projetos\\corz ekit huawei\\brag-output\\composition\\.hyperframes\\artifacts\\checks\\24d0eec7-dc46-4a15-ada5-de88b5215b85.json",
+          "metadata": {
+            "ok": true,
+            "browserSkipped": false,
+            "options": {
+              "samples": 9,
+              "atTransitions": false,
+              "maxIssues": 80,
+              "collapseStatic": true,
+              "tolerance": 2,
+              "timeout": 10000,
+              "contrast": true,
+              "strict": false,
+              "snapshots": false,
+              "browserGpuMode": "auto"
+            }
+          },
+          "createdAt": 1793405038456,
+          "contentHash": "bb58e0e94a23ef57c4cef28961d81a8b772b85d393c4cd670ef08adad2e5ce70",
+          "revision": "12c115c8-56f9-417a-bace-df00ec270d38",
+          "inputFingerprint": "4f3c2645c49a56b91183b76a9be647b26d600f442d8dcfbb0050455aae8eca04",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision"
+        }
+      ]
+    },
+    "unversioned": [
+      {
+        "id": "e6979ded-f74e-4da4-b425-c6ff4304185f",
+        "scope": "project",
+        "report": "D:\\Projetos\\corz ekit huawei\\brag-output\\composition\\.hyperframes\\artifacts\\checks\\e6979ded-f74e-4da4-b425-c6ff4304185f.json",
+        "metadata": {
+          "ok": true,
+          "browserSkipped": false,
+          "options": {
+            "samples": 9,
+            "atTransitions": false,
+            "maxIssues": 80,
+            "collapseStatic": true,
+            "tolerance": 2,
+            "timeout": 10000,
+            "contrast": true,
+            "strict": false,
+            "snapshots": true,
+            "browserGpuMode": "auto"
+          }
+        },
+        "createdAt": 1793404929349,
+        "contentHash": "41ffa6478cba46a9b7f018285a52710200f0a817f9951c6fb0c7af2b3461a297",
+        "revision": null,
+        "inputFingerprint": "5e70fdbefa267068fad77c22ca8f5787908f00373807a1f76432c0c5f531bcd9",
+        "inputScope": "local-project-files",
+        "attribution": "unversioned"
+      },
+      {
+        "id": "2e2966b8-3682-40a0-aeda-c86ecacbb527",
+        "scope": "project",
+        "report": "D:\\Projetos\\corz ekit huawei\\brag-output\\composition\\.hyperframes\\artifacts\\checks\\2e2966b8-3682-40a0-aeda-c86ecacbb527.json",
+        "metadata": {
+          "ok": true,
+          "browserSkipped": false,
+          "options": {
+            "samples": 9,
+            "atTransitions": false,
+            "maxIssues": 80,
+            "collapseStatic": true,
+            "tolerance": 2,
+            "timeout": 10000,
+            "contrast": true,
+            "strict": false,
+            "snapshots": false,
+            "browserGpuMode": "auto"
+          }
+        },
+        "createdAt": 1793404967916,
+        "contentHash": "bb58e0e94a23ef57c4cef28961d81a8b772b85d393c4cd670ef08adad2e5ce70",
+        "revision": null,
+        "inputFingerprint": "3daaff77669434f41e1a433db419e3cfb75b98a8a361c3986a7ccdde2561e2c4",
+        "inputScope": "local-project-files",
+        "attribution": "unversioned"
+      }
+    ]
+  },
+  "snapshots": {
+    "latest": {
+      "revision": null,
+      "id": "e6979ded-f74e-4da4-b425-c6ff4304185f-4"
+    },
+    "revisions": {},
+    "unversioned": [
+      {
+        "id": "e6979ded-f74e-4da4-b425-c6ff4304185f-0",
+        "scope": "full",
+        "image": "D:\\Projetos\\corz ekit huawei\\brag-output\\composition\\.hyperframes\\artifacts\\snapshots\\3b998198-cbfa-4468-868e-af8f360e2802\\frame-00-at-1.2s.png",
+        "time": 1.222,
+        "metadata": {
+          "checkId": "e6979ded-f74e-4da4-b425-c6ff4304185f",
+          "width": 1920,
+          "height": 1080
+        },
+        "createdAt": 1793404929349,
+        "contentHash": "71fcd2b07f74a0fcd5305c138807058f86549d5cf4fba86faf542cf449a5669b",
+        "revision": null,
+        "inputFingerprint": "5e70fdbefa267068fad77c22ca8f5787908f00373807a1f76432c0c5f531bcd9",
+        "inputScope": "local-project-files",
+        "attribution": "unversioned"
+      },
+      {
+        "id": "e6979ded-f74e-4da4-b425-c6ff4304185f-1",
+        "scope": "full",
+        "image": "D:\\Projetos\\corz ekit huawei\\brag-output\\composition\\.hyperframes\\artifacts\\snapshots\\3b998198-cbfa-4468-868e-af8f360e2802\\frame-01-at-6.1s.png",
+        "time": 6.111,
+        "metadata": {
+          "checkId": "e6979ded-f74e-4da4-b425-c6ff4304185f",
+          "width": 1920,
+          "height": 1080
+        },
+        "createdAt": 1793404929349,
+        "contentHash": "b63841fbfd4dcbb6dcb8ebbb8dcb126211bf81ecc535542d302c1a6e9a2784c5",
+        "revision": null,
+        "inputFingerprint": "5e70fdbefa267068fad77c22ca8f5787908f00373807a1f76432c0c5f531bcd9",
+        "inputScope": "local-project-files",
+        "attribution": "unversioned"
+      },
+      {
+        "id": "e6979ded-f74e-4da4-b425-c6ff4304185f-2",
+        "scope": "full",
+        "image": "D:\\Projetos\\corz ekit huawei\\brag-output\\composition\\.hyperframes\\artifacts\\snapshots\\3b998198-cbfa-4468-868e-af8f360e2802\\frame-02-at-11.0s.png",
+        "time": 11,
+        "metadata": {
+          "checkId": "e6979ded-f74e-4da4-b425-c6ff4304185f",
+          "width": 1920,
+          "height": 1080
+        },
+        "createdAt": 1793404929349,
+        "contentHash": "3e9f103521fa8161df5d04c369dbe61bba4ee4a47e15d9113a87951facefe6ed",
+        "revision": null,
+        "inputFingerprint": "5e70fdbefa267068fad77c22ca8f5787908f00373807a1f76432c0c5f531bcd9",
+        "inputScope": "local-project-files",
+        "attribution": "unversioned"
+      },
+      {
+        "id": "e6979ded-f74e-4da4-b425-c6ff4304185f-3",
+        "scope": "full",
+        "image": "D:\\Projetos\\corz ekit huawei\\brag-output\\composition\\.hyperframes\\artifacts\\snapshots\\3b998198-cbfa-4468-868e-af8f360e2802\\frame-03-at-15.9s.png",
+        "time": 15.889,
+        "metadata": {
+          "checkId": "e6979ded-f74e-4da4-b425-c6ff4304185f",
+          "width": 1920,
+          "height": 1080
+        },
+        "createdAt": 1793404929349,
+        "contentHash": "7abc6a89c5fad7fb0fc2a4a1caba2512f57d5b811ed247c49865e43f426f1ca2",
+        "revision": null,
+        "inputFingerprint": "5e70fdbefa267068fad77c22ca8f5787908f00373807a1f76432c0c5f531bcd9",
+        "inputScope": "local-project-files",
+        "attribution": "unversioned"
+      },
+      {
+        "id": "e6979ded-f74e-4da4-b425-c6ff4304185f-4",
+        "scope": "full",
+        "image": "D:\\Projetos\\corz ekit huawei\\brag-output\\composition\\.hyperframes\\artifacts\\snapshots\\3b998198-cbfa-4468-868e-af8f360e2802\\frame-04-at-20.8s.png",
+        "time": 20.778,
+        "metadata": {
+          "checkId": "e6979ded-f74e-4da4-b425-c6ff4304185f",
+          "width": 1920,
+          "height": 1080
+        },
+        "createdAt": 1793404929350,
+        "contentHash": "110d104054b728b1718dc8dacf372520e575159c6191f5c194c0d1cb0d5d834b",
+        "revision": null,
+        "inputFingerprint": "5e70fdbefa267068fad77c22ca8f5787908f00373807a1f76432c0c5f531bcd9",
+        "inputScope": "local-project-files",
+        "attribution": "unversioned"
+      }
+    ]
+  },
+  "renders": {
+    "latest": {
+      "id": "8d3a3a10-8239-4be4-954a-2862b03ece58",
+      "completedAt": 1793405066963,
+      "output": "D:\\Projetos\\corz ekit huawei\\brag-output\\brag-final-render.mp4",
+      "status": "completed",
+      "revision": "12c115c8-56f9-417a-bace-df00ec270d38"
+    },
+    "retainedRevisions": [
+      "12c115c8-56f9-417a-bace-df00ec270d38",
+      "61daed8a-3096-4995-86bc-9adb947baf58"
+    ]
+  },
+  "pendingArtifactCleanup": []
+}

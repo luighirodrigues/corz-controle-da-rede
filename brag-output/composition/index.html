@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=1920, height=1080">
+  <title>Corz — Produtividade começa com clareza</title>
+  <script src="assets/vendor/gsap.min.js"></script>
+  <script src="assets/music/audio-data.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; width: 100%; height: 100%; }
+    body { font-family: system-ui, sans-serif; color: #262626; background: #fafafa; }
+    #film { position: relative; width: 100%; height: 100%; overflow: hidden; }
+    .clip { position: absolute; inset: 0; overflow: hidden; }
+    .dark { background: #171717; color: #fafafa; }
+    .light { background: #fafafa; color: #262626; }
+    .overline { margin: 0; color: #a73544; font-size: 28px; font-weight: 700; letter-spacing: 3px; text-transform: uppercase; line-height: 1.3; }
+    .dark .overline { color: #efa0ac; }
+    .hook-copy { position: absolute; left: 130px; top: 170px; width: 1020px; }
+    .hook-title { margin: 49px 0 0; font-size: 118px; line-height: 1.12; letter-spacing: -5px; font-weight: 650; }
+    .hook-title span { display: block; }
+    .hook-title .highlight { color: #efa0ac; }
+    .hook-foot { position: absolute; left: 134px; bottom: 119px; color: #d4d4d4; font-size: 28px; font-weight: 600; letter-spacing: 2px; }
+    .hook-mark { position: absolute; right: 126px; top: 86px; width: 214px; }
+    .hook-visual { position: absolute; right: -235px; bottom: 115px; width: 940px; height: 588px; border-radius: 18px; border: 1px solid #545454; overflow: hidden; box-shadow: 0 34px 80px #00000060; }
+    .hook-visual img { width: 100%; height: 100%; object-fit: cover; }
+    .accent-rule { position: absolute; left: 132px; bottom: 83px; width: 190px; height: 4px; background: #efa0ac; transform-origin: left center; }
+    .copy { position: absolute; width: 505px; }
+    .copy-left { left: 112px; top: 252px; }
+    .copy-right { left: 1363px; top: 246px; width: 455px; }
+    .copy-title { margin: 34px 0 0; font-size: 66px; line-height: 1.12; letter-spacing: -2.3px; font-weight: 650; }
+    .copy-title span { display: block; }
+    .copy-sub { margin: 31px 0 0; color: #565656; font-size: 29px; line-height: 1.48; max-width: 490px; }
+    .data-note { position: absolute; left: 116px; bottom: 97px; color: #626262; font-size: 28px; font-weight: 600; letter-spacing: 1px; }
+    .right-note { left: 1367px; }
+    .screen { position: absolute; background: #ffffff; border: 1px solid #dedede; border-radius: 17px; overflow: hidden; box-shadow: 0 28px 70px #2626261c; }
+    .screen img { display: block; width: 100%; height: 100%; object-fit: cover; }
+    #dashboard-screen { left: 665px; top: 174px; width: 1175px; height: 734px; }
+    #site-screen { left: 78px; top: 174px; width: 1175px; height: 734px; }
+    .focus-outline { position: absolute; border: 3px solid #bc3545; border-radius: 10px; box-shadow: 0 0 0 6px #bc35451a; opacity: 0; }
+    #dashboard-focus { left: 216px; top: 200px; width: 178px; height: 110px; }
+    #site-focus { left: 217px; top: 259px; width: 930px; height: 245px; }
+    #dashboard-cursor { left: 438px; top: 338px; opacity: 0; }
+    #block-screen { left: 670px; top: 174px; width: 1170px; height: 734px; }
+    #block-screen img { position: absolute; left: -230px; top: -76px; width: 1440px; height: 900px; max-width: none; }
+    #confirm-shot, #done-shot { opacity: 0; }
+    .cursor { position: absolute; left: 1015px; top: 590px; width: 34px; height: 44px; filter: drop-shadow(0 3px 3px #0005); }
+    .cursor path { fill: #262626; stroke: #ffffff; stroke-width: 3; stroke-linejoin: round; }
+    .click-ring { position: absolute; left: 1078px; top: 544px; width: 56px; height: 56px; border: 3px solid #bc3545; border-radius: 50%; opacity: 0; }
+    .end-copy { position: absolute; left: 130px; top: 206px; width: 800px; }
+    .end-logo { width: 325px; display: block; }
+    .end-title { margin: 75px 0 0; font-size: 86px; line-height: 1.12; letter-spacing: -3px; font-weight: 650; }
+    .end-title span { display: block; }
+    .end-sub { margin: 30px 0 0; color: #d4d4d4; font-size: 31px; letter-spacing: .3px; }
+    #end-screen { left: 1030px; top: 253px; width: 790px; height: 494px; border-color: #505050; box-shadow: 0 32px 70px #0006; }
+    .end-note { position: absolute; left: 134px; bottom: 96px; color: #d4d4d4; font-size: 28px; letter-spacing: 1px; }
+  </style>
+</head>
+<body>
+<div data-hf-id="hf-yi4c" id="film" data-composition-id="corz-film" data-start="0" data-width="1920" data-height="1080" data-duration="22">
+  <section data-hf-id="hf-chgq" id="hook" class="clip dark" data-start="0" data-duration="3.27" data-track-index="1">
+    <div data-hf-id="hf-xc1l" class="hook-copy">
+      <p data-hf-id="hf-hgi1" class="overline" id="hook-kicker">A REDE DO SEU NEGÓCIO</p>
+      <h1 data-hf-id="hf-e5k2" class="hook-title"><span data-hf-id="hf-c3yz" class="hook-line">Produtividade</span><span data-hf-id="hf-099y" class="hook-line">começa com</span><span data-hf-id="hf-xwc7" class="hook-line highlight">clareza.</span></h1>
+    </div>
+    <div data-hf-id="hf-twlt" class="hook-visual" id="hook-visual" data-layout-allow-overflow><img data-hf-id="hf-zwtl" src="assets/screens/dashboard.png" alt="Painel Corz com dados de demonstração"></div>
+    <img data-hf-id="hf-1cu0" class="hook-mark" src="assets/corz.avif" alt="Corz">
+    <div data-hf-id="hf-vy2d" class="hook-foot">CONTROLE DA REDE</div><div data-hf-id="hf-adnj" class="accent-rule" id="accent-rule" data-layout-ignore></div>
+  </section>
+
+  <section data-hf-id="hf-bdm8" id="scene-dashboard" class="clip light" data-start="3.27" data-duration="5.47" data-track-index="1">
+    <div data-hf-id="hf-twvq" class="copy copy-left" id="copy-dashboard"><p data-hf-id="hf-xv2k" class="overline">01 / VISIBILIDADE</p><h2 data-hf-id="hf-ql15" class="copy-title"><span data-hf-id="hf-pxrq">Enxergue os</span><span data-hf-id="hf-7999">domínios</span><span data-hf-id="hf-n2ui">consultados.</span></h2><p data-hf-id="hf-ylyt" class="copy-sub">Consultas DNS organizadas em um painel claro.</p></div>
+    <div data-hf-id="hf-bidb" class="screen" id="dashboard-screen"><img data-hf-id="hf-2eod" src="assets/screens/dashboard.png" alt="Dashboard com domínios consultados"><div data-hf-id="hf-xcnp" class="focus-outline" id="dashboard-focus" data-layout-ignore></div><svg data-hf-id="hf-icjj" class="cursor" id="dashboard-cursor" viewBox="0 0 34 44" aria-hidden="true"><path data-hf-id="hf-0m07" d="M4 3 L4 31 L12 24 L18 39 L24 36 L18 21 L29 21 Z"></path></svg></div>
+    <div data-hf-id="hf-f599" class="data-note">DADOS FICTÍCIOS PARA DEMONSTRAÇÃO</div>
+  </section>
+
+  <section data-hf-id="hf-6q8w" id="scene-site" class="clip light" data-start="8.74" data-duration="4.37" data-track-index="1">
+    <div data-hf-id="hf-td2s" class="screen" id="site-screen"><img data-hf-id="hf-yk6o" src="assets/screens/site.png" alt="Detalhe dos dispositivos que consultaram um site"><div data-hf-id="hf-gi5c" class="focus-outline" id="site-focus" data-layout-ignore></div></div>
+    <div data-hf-id="hf-801y" class="copy copy-right" id="copy-site"><p data-hf-id="hf-7fec" class="overline">02 / CONTEXTO</p><h2 data-hf-id="hf-2si5" class="copy-title"><span data-hf-id="hf-ig0j">Entenda quais</span><span data-hf-id="hf-5pqr">dispositivos</span><span data-hf-id="hf-7vux">consultam</span><span data-hf-id="hf-1jel">cada site.</span></h2></div>
+    <div data-hf-id="hf-4ml8" class="data-note right-note">DADOS FICTÍCIOS</div>
+  </section>
+
+  <section data-hf-id="hf-la1w" id="scene-block" class="clip light" data-start="13.11" data-duration="4.36" data-track-index="1">
+    <div data-hf-id="hf-jyl1" class="copy copy-left" id="copy-block"><p data-hf-id="hf-ec8d" class="overline">03 / CONTROLE</p><h2 data-hf-id="hf-3zf8" class="copy-title"><span data-hf-id="hf-ugte">Defina</span><span data-hf-id="hf-426e">bloqueios</span><span data-hf-id="hf-gqen">com segurança.</span></h2><p data-hf-id="hf-38pt" class="copy-sub">Decisões claras, com confirmação.</p></div>
+    <div data-hf-id="hf-omu2" class="screen" id="block-screen">
+      <img data-hf-id="hf-cd69" src="assets/screens/ranking.png" alt="Ranking de domínios" data-layout-allow-overflow>
+      <img data-hf-id="hf-2chb" id="confirm-shot" src="assets/screens/confirmar.png" alt="Confirmação de bloqueio de domínio" data-layout-allow-overflow>
+      <img data-hf-id="hf-th34" id="done-shot" src="assets/screens/bloqueado.png" alt="Domínio bloqueado" data-layout-allow-overflow>
+      <svg data-hf-id="hf-1zf6" class="cursor" id="cursor" viewBox="0 0 34 44" aria-hidden="true"><path data-hf-id="hf-pl3b" d="M4 3 L4 31 L12 24 L18 39 L24 36 L18 21 L29 21 Z"></path></svg>
+      <div data-hf-id="hf-ue0z" class="click-ring" id="click-ring" data-layout-ignore></div>
+    </div>
+    <div data-hf-id="hf-hxtd" class="data-note">DADOS FICTÍCIOS PARA DEMONSTRAÇÃO</div>
+  </section>
+
+  <section data-hf-id="hf-8c5c" id="scene-end" class="clip dark" data-start="17.47" data-duration="4.53" data-track-index="1">
+    <div data-hf-id="hf-4fwy" class="end-copy" id="end-copy"><img data-hf-id="hf-98ls" class="end-logo" src="assets/corz.avif" alt="Corz"><h2 data-hf-id="hf-6h0b" class="end-title"><span data-hf-id="hf-eu1i">Mais visibilidade</span><span data-hf-id="hf-suy9">para decidir.</span></h2><p data-hf-id="hf-ctce" class="end-sub">Controle da rede.</p></div>
+    <div data-hf-id="hf-losy" class="screen" id="end-screen"><img data-hf-id="hf-73z6" src="assets/screens/dashboard.png" alt="Painel Corz"></div>
+    <div data-hf-id="hf-mt9i" class="end-note">DADOS FICTÍCIOS PARA DEMONSTRAÇÃO</div>
+  </section>
+
+  <audio data-hf-id="hf-xejg" id="music" src="assets/music/bed.mp3" data-start="0" data-duration="22" data-track-index="10" data-volume="0.45" data-automation='{"version":1,"lanes":[{"target":"volume","points":[{"t":0,"v":0},{"t":0.7,"v":1},{"t":20.3,"v":1},{"t":22,"v":0}]}]}'></audio>
+  <audio data-hf-id="hf-q5qm" id="reveal-sfx" src="assets/sfx/impact.ogg" data-start="3.27" data-duration="0.18" data-track-index="11" data-volume="0.28"></audio>
+  <audio data-hf-id="hf-axsh" id="site-sfx" src="assets/sfx/click.ogg" data-start="8.74" data-duration="0.06" data-track-index="12" data-volume="0.35"></audio>
+  <audio data-hf-id="hf-rktl" id="click-sfx" src="assets/sfx/click.ogg" data-start="14.15" data-duration="0.06" data-track-index="13" data-volume="0.42"></audio>
+  <audio data-hf-id="hf-j34z" id="confirm-sfx" src="assets/sfx/click.ogg" data-start="15.75" data-duration="0.06" data-track-index="14" data-volume="0.42"></audio>
+  <audio data-hf-id="hf-z8lv" id="end-sfx" src="assets/sfx/impact.ogg" data-start="17.47" data-duration="0.18" data-track-index="15" data-volume="0.26"></audio>
+</div>
+<script>
+  const tl = gsap.timeline({ paused: true });
+  const bass = (start, end) => {
+    const frames = window.AUDIO_DATA.frames.slice(Math.floor(start * 30), Math.floor(end * 30));
+    return Math.max(0, ...frames.map(frame => frame.bands[0] || 0));
+  };
+  tl.fromTo('#hook-kicker', { y: 18, opacity: 0 }, { y: 0, opacity: 1, duration: .5, ease: 'power2.out' }, 0.08);
+  tl.fromTo('.hook-line', { y: 40, opacity: 0 }, { y: 0, opacity: 1, duration: .55, stagger: .16, ease: 'power3.out' }, .2);
+  tl.fromTo('#hook-visual', { x: 90, opacity: 0 }, { x: 0, opacity: .26, duration: .8, ease: 'power2.out' }, .25);
+  tl.fromTo('#accent-rule', { scaleX: .1 }, { scaleX: 1, duration: .8, ease: 'power2.out' }, .5);
+  tl.fromTo('#copy-dashboard', { y: 34, opacity: 0 }, { y: 0, opacity: 1, duration: .55, ease: 'power2.out' }, 3.27);
+  tl.fromTo('#dashboard-screen', { x: 55, opacity: 0, scale: .985 }, { x: 0, opacity: 1, scale: 1 + bass(3.27, 3.8) * .003, duration: .65, ease: 'power3.out' }, 3.27);
+  tl.fromTo('#dashboard-cursor', { x: 0, y: 0, opacity: 0 }, { x: -115, y: -64, opacity: 1, duration: .6, ease: 'power2.out' }, 5.34);
+  tl.fromTo('#dashboard-focus', { opacity: 0, scale: .98 }, { opacity: 1, scale: 1, duration: .3, ease: 'power2.out' }, 6);
+  // beat-locked: site reveal at 8.74s; music energy subtly modulates screen presence.
+  tl.fromTo('#site-screen', { x: -45, opacity: 0, scale: .985 }, { x: 0, opacity: 1, scale: 1 + bass(8.74, 9.2) * .003, duration: .65, ease: 'power3.out' }, 8.74);
+  tl.fromTo('#copy-site', { y: 30, opacity: 0 }, { y: 0, opacity: 1, duration: .55, ease: 'power2.out' }, 8.82);
+  tl.fromTo('#site-focus', { opacity: 0, scale: .99 }, { opacity: .8, scale: 1, duration: .35, ease: 'power2.out' }, 10.93);
+  // beat-locked: rule screen reveal at 13.11s.
+  tl.fromTo('#copy-block', { y: 30, opacity: 0 }, { y: 0, opacity: 1, duration: .5, ease: 'power2.out' }, 13.11);
+  tl.fromTo('#block-screen', { x: 45, opacity: 0 }, { x: 0, opacity: 1, duration: .55, ease: 'power3.out' }, 13.11);
+  tl.fromTo('#cursor', { x: 0, y: 0, opacity: 0 }, { x: 62, y: -38, opacity: 1, duration: .5, ease: 'power2.out' }, 13.55);
+  tl.fromTo('#click-ring', { scale: .25, opacity: .75 }, { scale: 1.15, opacity: 0, duration: .45, ease: 'power2.out' }, 14.15);
+  tl.fromTo('#confirm-shot', { opacity: 0 }, { opacity: 1, duration: .16 }, 14.18);
+  tl.to('#cursor', { x: -377, y: -95, duration: .55, ease: 'power2.inOut' }, 14.64);
+  tl.fromTo('#done-shot', { opacity: 0 }, { opacity: 1, duration: .18 }, 15.75);
+  tl.to('#cursor', { opacity: 0, duration: .2 }, 16.03);
+  // beat-locked: closing identity at 17.47s.
+  tl.fromTo('#end-copy', { y: 32, opacity: 0 }, { y: 0, opacity: 1, duration: .65, ease: 'power2.out' }, 17.47);
+  tl.fromTo('#end-screen', { x: 60, opacity: 0, scale: .985 }, { x: 0, opacity: 1, scale: 1 + bass(17.47, 18) * .003, duration: .7, ease: 'power3.out' }, 17.47);
+  window.__timelines['corz-film'] = tl;
+</script>
+</body>
+</html>
