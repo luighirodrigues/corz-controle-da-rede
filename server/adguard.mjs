@@ -22,6 +22,7 @@ export function createAdGuard(config) {
     async rules(){const data=await request('filtering/status');const rules=array(data,'user_rules');if(rules.some(rule=>typeof rule!=='string'))throw new HttpError(502,'Regras inválidas do AdGuard.');return rules;},
     setRules(rules){return request('filtering/set_rules',{method:'POST',body:{rules}});},
     async checkHost(domain,options={}){const data=await request(`filtering/check_host?name=${encodeURIComponent(domain)}&qtype=A`,options);if(typeof data?.reason!=='string')throw new HttpError(502,'Verificação de filtro inválida.');return {blocked:data.reason.startsWith('Filtered'),reason:data.reason};},
+    async blockedServices(){const data=await request('blocked_services/all');const list=array(data,'blocked_services');if(list.some(item=>!item||typeof item.id!=='string'||typeof item.name!=='string'||!Array.isArray(item.rules)||item.rules.some(rule=>typeof rule!=='string')))throw new HttpError(502,'Catálogo de serviços inválido do AdGuard.');return list;},
     async clients(){const data=await request('clients');if(!data||!(data.clients===null||Array.isArray(data.clients))||!(data.auto_clients===undefined||Array.isArray(data.auto_clients)))throw new HttpError(502,'Clientes inválidos do AdGuard.');return data;}
   };
 }

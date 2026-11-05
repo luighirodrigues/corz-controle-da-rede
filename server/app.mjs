@@ -7,6 +7,7 @@ import {
 import { HttpError } from "./errors.mjs";
 import { installAuthRoutes } from "./auth/routes.mjs";
 import { randomUUID } from "node:crypto";
+import { validateHiddenDomains } from "./insights.mjs";
 
 export function createApp({ config, db, adguard, sync, blocks }) {
   const app = express();
@@ -97,6 +98,17 @@ export function createApp({ config, db, adguard, sync, blocks }) {
   });
   api.get("/clients", (_req, res) => res.json({ items: db.clients() }));
   api.get("/overview", (req, res) => res.json(db.overview(req.query)));
+  api.get("/insights", (req, res) => res.json(db.insights(req.query)));
+  api.get("/latency", (req, res) => res.json(db.latency(req.query)));
+  api.get("/hidden-domains", (_req, res) =>
+    res.json({ items: db.hiddenDomains() }),
+  );
+  api.put("/hidden-domains", auth.requireAdmin, (req, res) => {
+    const items = validateHiddenDomains(req.body?.items);
+    db.setHiddenDomains(items);
+    audit(req, "hidden.update");
+    res.json({ items });
+  });
   api.get("/domains", (req, res) => {
     const result = db.domains(req.query);
     const rules = db.getState("rulesCache", []);

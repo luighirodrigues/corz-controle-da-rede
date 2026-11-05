@@ -88,3 +88,68 @@ test('resumed stage cannot reinsert queries that expired while backfill was paus
   const {db,sync}=await fixture(t,(req,res)=>{const offset=Number(new URL(req.url,'http://a').searchParams.get('offset'));respond(res,{data:rows.slice(offset,offset+2),oldest:rows[offset+1]?.time??''});},{maxPages:1,retentionDays:1,now:()=>clock});
   await assert.rejects(sync.run());clock=new Date('2026-10-24T13:00:00Z');await sync.run();assert.equal(db.coverage().importedCount,0);
 });
+const latencyRows=db=>db.sql.prepare('SELECT hostname,elapsed_ms e,cached c,upstream u FROM queries ORDER BY hostname').all().map(row=>({...row}));
+test('stores elapsedMs, cached and upstream with strict validation',async t=>{
+  const rows=[
+    event('number.com','900000009',{elapsedMs:27.74,cached:false,upstream:'8.8.8.8:53'}),
+    event('text.com','900000008',{elapsedMs:'12.5',cached:true,upstream:''}),
+    event('missing.com','900000007'),
+    event('invalid.com','900000006',{elapsedMs:'abc',cached:'yes',upstream:'x'.repeat(257)}),
+    event('range.com','900000005',{elapsedMs:60001}),
+    event('negative.com','900000004',{elapsedMs:-1}),
+    event('blank.com','900000003',{elapsedMs:'  '})];
+  const {db,sync}=await fixture(t,(req,res)=>{const offset=Number(new URL(req.url,'http://a').searchParams.get('offset'));respond(res,{data:rows.slice(offset,offset+2),oldest:rows[offset+1]?.time??''});});
+  await sync.run();
+  const by=Object.fromEntries(latencyRows(db).map(row=>[row.hostname,row]));
+  assert.deepEqual(by['number.com'],{hostname:'number.com',e:27.74,c:0,u:'8.8.8.8:53'});
+  assert.deepEqual(by['text.com'],{hostname:'text.com',e:12.5,c:1,u:null});
+  for(const name of ['missing.com','invalid.com','range.com','negative.com','blank.com'])assert.deepEqual([by[name].e,by[name].c,by[name].u],[null,null,null],name);
+});
+test('legacy databases gain latency columns and flag a one-off backfill',async t=>{
+  const {DatabaseSync}=await import('node:sqlite');const {openDatabase}=await import('../server/db.mjs');
+  const dir=mkdtempSync(join(tmpdir(),'corz-legacy-'));const path=join(dir,'legacy.sqlite');let db=null;t.after(()=>{db?.close();rmSync(dir,{recursive:true,force:true});});
+  const legacy=new DatabaseSync(path);legacy.exec('CREATE TABLE queries(identity TEXT NOT NULL,occurrence INTEGER NOT NULL,precise_time TEXT NOT NULL,time_ms INTEGER NOT NULL,domain TEXT,hostname TEXT NOT NULL,client TEXT NOT NULL,client_name TEXT,blocked INTEGER NOT NULL,reason TEXT NOT NULL,PRIMARY KEY(identity,occurrence))');
+  legacy.prepare("INSERT INTO queries VALUES('a',1,'t',1,'a.com','a.com','c',NULL,0,'x')").run();legacy.close();
+  db=openDatabase(path);
+  assert.deepEqual(db.sql.prepare('PRAGMA table_info(queries)').all().map(c=>c.name).slice(-3),['elapsed_ms','cached','upstream']);
+  assert.deepEqual(db.getState('latencyBackfill'),{pending:true});assert.equal(db.sql.prepare('SELECT COUNT(*) n FROM queries').get().n,1);
+  db.setState('latencyBackfill',{pending:false});db.close();
+  db=openDatabase(path);assert.deepEqual(db.getState('latencyBackfill'),{pending:false},'migration does not re-arm the flag');
+});
+test('writes fill missing latency on existing rows without duplicating or overwriting',async t=>{
+  const {openDatabase}=await import('../server/db.mjs');const db=openDatabase(':memory:');t.after(()=>db.close());
+  const row=(extra={})=>({identity:'id1',occurrence:1,preciseTime:'t',timeMs:1,domain:'a.com',hostname:'a.com',client:'c',clientName:null,blocked:false,reason:'x',...extra});
+  assert.equal(db.importPage([row()],{}),1);
+  assert.equal(db.importPage([row({elapsedMs:30,cached:false,upstream:'8.8.8.8:53'})],{}),0,'existing row is not counted as new');
+  assert.deepEqual(latencyRows(db),[{hostname:'a.com',e:30,c:0,u:'8.8.8.8:53'}]);
+  assert.equal(db.importPage([row({elapsedMs:99,cached:true,upstream:'z'})],{}),0);
+  assert.deepEqual(latencyRows(db),[{hostname:'a.com',e:30,c:0,u:'8.8.8.8:53'}],'existing latency is kept');
+  assert.equal(db.sql.prepare('SELECT COUNT(*) n FROM queries').get().n,1);
+});
+test('latency backfill re-reads 7 days once, fills rows and clears the flag',async t=>{
+  const withLatency=(name,ns,extra={})=>event(name,ns,{elapsedMs:20,cached:false,upstream:'8.8.8.8:53',...extra});
+  let rows=[withLatency('now.com','123456789'),withLatency('old.com','800000001',{time:'2026-10-20T12:00:00Z'})];const seen=[];
+  const {db,sync}=await fixture(t,(req,res)=>{const offset=Number(new URL(req.url,'http://a').searchParams.get('offset'));seen.push(offset);respond(res,{data:rows.slice(offset,offset+2),oldest:rows[offset+1]?.time??''});});
+  await sync.run();assert.equal(db.getState('latencyBackfill'),null);
+  // Simulate rows stored before the columns existed, plus a pending migration flag.
+  db.sql.prepare('UPDATE queries SET elapsed_ms=NULL,cached=NULL,upstream=NULL').run();db.setState('latencyBackfill',{pending:true});
+  await sync.run();
+  assert.equal(db.coverage().importedCount,2,'no duplicates');assert.deepEqual(latencyRows(db).map(row=>row.e),[20,20],'old row beyond the 5 minute overlap was filled');
+  const done=db.getState('latencyBackfill');assert.equal(done.pending,false);assert.ok(done.completedAt);
+  db.sql.prepare('UPDATE queries SET elapsed_ms=NULL').run();await sync.run();
+  assert.equal(latencyRows(db).find(row=>row.hostname==='old.com').e,null,'second run is incremental again');
+  assert.equal(latencyRows(db).find(row=>row.hostname==='now.com').e,20);
+});
+test('app catalog is fetched with the client directory at most daily and survives failures',async t=>{
+  let clock=new Date('2026-10-22T13:00:00Z'),catalogRequests=0,catalogFails=false;
+  const services={blocked_services:[{id:'youtube',name:'YouTube',rules:['||youtube.com^','||x-*.com^','||a.com^$important']}]};
+  const {db,sync}=await fixture(t,(req,res)=>{
+    if(req.url.startsWith('/control/blocked_services/all')){catalogRequests++;return catalogFails?respond(res,{error:'x'},503):respond(res,services);}
+    const offset=Number(new URL(req.url,'http://a').searchParams.get('offset'));const rows=[event('a.com')];respond(res,{data:rows.slice(offset,offset+2),oldest:''});
+  },{now:()=>clock});
+  await sync.run();assert.equal(catalogRequests,1);
+  const stored=db.getState('serviceCatalog');assert.deepEqual(Object.keys(stored.domains),['youtube.com']);assert.equal(stored.catalogAt,clock.toISOString());
+  clock=new Date(clock.getTime()+3600000);await sync.run();assert.equal(catalogRequests,1,'within 24h no new request');
+  clock=new Date(clock.getTime()+86400000);catalogFails=true;await sync.run();assert.equal(catalogRequests,2);
+  assert.deepEqual(Object.keys(db.getState('serviceCatalog').domains),['youtube.com'],'previous catalog kept on failure');
+});

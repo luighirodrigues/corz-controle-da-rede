@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto';
 import {isIP} from 'node:net';
 import {parse} from 'tldts';
+import {buildServiceCatalog} from './insights.mjs';
 
 export function canonical(value){if(Array.isArray(value))return `[${value.map(canonical).join(',')}]`;if(value&&typeof value==='object')return `{${Object.keys(value).sort().map(key=>`${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`;return JSON.stringify(value??null);}
 export function timestampNs(value){
@@ -10,6 +11,11 @@ export function timestampNs(value){
   return BigInt(Date.parse(`${match[1]}${match[3]}`))*1000000n+BigInt((match[2]??'').padEnd(9,'0'));
 }
 export function formatNs(ns){const seconds=ns/1000000000n,fraction=ns%1000000000n;return `${new Date(Number(seconds)*1000).toISOString().slice(0,19)}.${String(fraction).padStart(9,'0')}Z`;}
+function latency(entry){
+  const raw=entry.elapsedMs,value=typeof raw==='number'?raw:typeof raw==='string'&&raw.trim()!==''?Number(raw):NaN;
+  const upstream=typeof entry.upstream==='string'&&entry.upstream.length>0&&entry.upstream.length<=256?entry.upstream:null;
+  return {elapsedMs:Number.isFinite(value)&&value>=0&&value<=60000?value:null,cached:typeof entry.cached==='boolean'?entry.cached:null,upstream};
+}
 function normalize(entry){
   if(!entry||typeof entry.question?.name!=='string'||typeof entry.client!=='string'||typeof entry.reason!=='string')throw new Error('Consulta inválida recebida do AdGuard.');
   const ns=timestampNs(entry.time),hostname=entry.question.name.toLowerCase().replace(/\.$/,'');
@@ -20,7 +26,7 @@ function normalize(entry){
   const immutable={time:formatNs(ns),question:entry.question,client:entry.client,client_id:entry.client_id??null};
   for(const field of ['reason','status','answer','original_answer','rules','service_name','upstream','elapsedMs','cached','dnssec'])if(entry[field]!==undefined)immutable[field]=entry[field];
   const identity=createHash('sha256').update(canonical(immutable)).digest('hex');
-  return {identity,preciseTime:entry.time,timeMs:Number(ns/1000000n),domain:domain??null,hostname,client:entry.client_id||entry.client,clientName:typeof entry.client_info?.name==='string'?entry.client_info.name:null,blocked:entry.reason.startsWith('Filtered'),reason:entry.reason};
+  return {identity,preciseTime:entry.time,timeMs:Number(ns/1000000n),domain:domain??null,hostname,client:entry.client_id||entry.client,clientName:typeof entry.client_info?.name==='string'?entry.client_info.name:null,blocked:entry.reason.startsWith('Filtered'),reason:entry.reason,...latency(entry)};
 }
 
 /**
@@ -35,7 +41,7 @@ function normalize(entry){
  * records can still change the remote set. Entries backdated beyond the overlap
  * can be missed. This is not a promise of exact-once import or a source snapshot.
  */
-export function createSync({db,adguard,retentionDays=90,pageSize=1000,maxPages=500,overlapMs=5*60000,now=()=>new Date()}){
+export function createSync({db,adguard,retentionDays=90,pageSize=1000,maxPages=500,overlapMs=5*60000,latencyBackfillDays=7,catalogRefreshMs=86400000,now=()=>new Date()}){
   let job=null;
   let state=db.getState('sync',{lastSuccess:null,lastError:null,complete:false,gaps:[]});
   const status=()=>{const coverage=db.coverage();return {running:!!job,lastSuccess:state.lastSuccess,lastError:state.lastError,importedCount:coverage.importedCount,oldestQuery:coverage.oldestMs===null?null:new Date(coverage.oldestMs).toISOString(),latestQuery:coverage.latestMs===null?null:new Date(coverage.latestMs).toISOString(),complete:state.complete,gaps:state.gaps};};
@@ -48,6 +54,9 @@ export function createSync({db,adguard,retentionDays=90,pageSize=1000,maxPages=5
       for(const client of data.clients??[])for(const id of client.ids??[])if(typeof id==='string'&&typeof client.name==='string')directory[id]=client.name;
       db.setState('clientDirectory',directory);
     }).catch(()=>{});
+    // App catalog changes rarely: refresh at most daily and keep the previous one on failure.
+    const catalogAt=db.getState('serviceCatalog')?.catalogAt;
+    const catalog=adguard.blockedServices&&(!catalogAt||now().getTime()-Date.parse(catalogAt)>=catalogRefreshMs)?adguard.blockedServices().then(list=>db.setState('serviceCatalog',buildServiceCatalog(list,now().toISOString()))).catch(()=>{}):null;
     try{
       // Status refresh runs independently so an unavailable auxiliary endpoint
       // cannot suppress readable query history.
@@ -69,8 +78,10 @@ export function createSync({db,adguard,retentionDays=90,pageSize=1000,maxPages=5
           const anchor=formatNs(head.data.map(row=>timestampNs(row.time)).reduce((a,b)=>a>b?a:b)+1n);
           first=await adguard.querylog({older_than:anchor,offset:0,limit:pageSize});
           const previousWatermark=state.retentionDays===retentionDays?(state.watermark??null):null;
-          const lowerBound=previousWatermark?Math.max(cutoff,Number(timestampNs(previousWatermark)/1000000n)-overlapMs):cutoff;
-          checkpoint={anchor,offset:0,pageSize,retentionDays,firstSignature:canonical(first.data.map(normalize)),lowerBound,oldest:null,previousWatermark,completed:false};
+          const backfill=db.getState('latencyBackfill',{pending:false}).pending===true;
+          // One-off re-read so rows imported before latency columns existed are filled by the upsert.
+          const lowerBound=previousWatermark?Math.max(cutoff,backfill?now().getTime()-latencyBackfillDays*86400000:Number(timestampNs(previousWatermark)/1000000n)-overlapMs):cutoff;
+          checkpoint={anchor,offset:0,pageSize,retentionDays,firstSignature:canonical(first.data.map(normalize)),lowerBound,oldest:null,previousWatermark,latencyBackfill:backfill,completed:false};
         }
         const {anchor,firstSignature}=checkpoint;
         let {offset,oldest}=checkpoint,done=false;
@@ -94,9 +105,9 @@ export function createSync({db,adguard,retentionDays=90,pageSize=1000,maxPages=5
         if(checkpoint.previousWatermark&&oldest!==null&&oldest>Number(timestampNs(checkpoint.previousWatermark)/1000000n))historyGaps.push(`O histórico remoto já não cobre o intervalo após ${checkpoint.previousWatermark}; pode haver consultas perdidas durante a interrupção.`);
         const gaps=[...new Set(historyGaps)].slice(-20);
         state={...state,lastSuccess:now().toISOString(),lastError:null,complete:true,gaps,historyGaps:gaps,retentionDays,watermark:formatNs(timestampNs(anchor)-1n)};
-        db.commitStage({...checkpoint,completed:true,updatedAt:now().toISOString()},state,cutoff);return;
+        db.commitStage({...checkpoint,completed:true,updatedAt:now().toISOString()},state,cutoff,checkpoint.latencyBackfill?{latencyBackfill:{pending:false,completedAt:now().toISOString()}}:{});return;
       }
-    }catch(error){state={...state,complete:false,lastError:error.message,gaps:[...new Set([...(state.historyGaps??[]),'A última coleta não foi concluída; pode haver consultas ainda não importadas.'])]};save();throw error;}finally{await metadata;}
+    }catch(error){state={...state,complete:false,lastError:error.message,gaps:[...new Set([...(state.historyGaps??[]),'A última coleta não foi concluída; pode haver consultas ainda não importadas.'])]};save();throw error;}finally{await metadata;await catalog;}
   }
   return {status,run(){if(job)return job;job=collect().finally(()=>{job=null;});return job;},async close(){await job?.catch(()=>{});}};
 }
