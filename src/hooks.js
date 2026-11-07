@@ -2,9 +2,10 @@ import { useEffect, useState } from 'react';
 import { api } from './api';
 
 export function useResource(path, revision = 0, interval = 0) {
-  const [state, setState] = useState({ path, data: null, loading: true, error: null });
+  const [state, setState] = useState({ path, data: null, loading: path !== null, error: null });
   const [retry, setRetry] = useState(0);
   useEffect(() => {
+    if (path === null) return undefined;
     const controller = new AbortController();
     let inFlight = false;
     async function load(background = false) {
@@ -22,6 +23,7 @@ export function useResource(path, revision = 0, interval = 0) {
     const timer = interval ? setInterval(() => load(true), interval) : null;
     return () => { controller.abort(); if (timer) clearInterval(timer); };
   }, [path, revision, retry, interval]);
+  if (path === null) return { data: null, loading: false, error: null, retry: () => {} };
   return { ...(state.path === path ? state : { data: null, loading: true, error: null }), retry: () => setRetry((value) => value + 1) };
 }
 

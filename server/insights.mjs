@@ -98,5 +98,85 @@ export function createInsights({sql,filter,getState}){
       summary:{avgMs:round(cold.avg),p95Ms:round(p95),cachedPct:all.n?round(all.cached*100/all.n,1):null,avgAllMs:round(all.avg),upstreamQueries:cold.n},
       series,upstreams,slowDomains};
   }
-  return {insights,latency,hiddenDomains};
+
+  // ---- Per-user activity: 5-minute buckets, Brasilia = fixed UTC-3 (no daylight saving since 2019) ----
+  const BUCKET_MS=300000,BUCKET_MINUTES=5,OFFSET_MS=10800000,DAY_MS=86400000,MAX_GAP_BUCKETS=3; // a pause of up to 2 empty buckets (10 min) keeps the session
+  const localDay=ms=>Math.floor((ms-OFFSET_MS)/DAY_MS);
+  const dayDate=index=>new Date(index*DAY_MS).toISOString().slice(0,10);
+  const clock=ms=>new Date(ms-OFFSET_MS).toISOString().slice(11,16);
+  const wantsHidden=value=>value==='1'||value==='true'||value===true;
+  const requireClient=value=>{if(typeof value!=='string'||value.length<1||value.length>256)throw badRequest('Cliente inválido.');return value;};
+  /** Splits sorted bucket numbers into sessions. */
+  const sessionsOf=buckets=>{const sessions=[];for(const bucket of buckets){const last=sessions.at(-1);if(last&&bucket-last.at(-1)<=MAX_GAP_BUCKETS)last.push(bucket);else sessions.push([bucket]);}return sessions;};
+
+  /** One grouped query; everything else (days, sites, sessions) is derived in JS. Hidden domains are skipped unless showHidden. */
+  function loadActivity(base,showHidden){
+    const rows=sql.prepare(`SELECT domain,time_ms/${BUCKET_MS} bucket,COUNT(*) queries,COALESCE(SUM(blocked),0) blocked,MIN(time_ms) firstMs,MAX(time_ms) lastMs FROM queries WHERE ${base.where} AND domain IS NOT NULL GROUP BY domain,bucket`).all(...base.args);
+    const hidden=showHidden?null:hiddenDomains(),memo=new Map();
+    const skip=domain=>{if(!hidden)return false;let value=memo.get(domain);if(value===undefined){value=isHidden(domain,hidden);memo.set(domain,value);}return value;};
+    const buckets=new Map(),domains=new Map();let queries=0,blocked=0;
+    for(const row of rows){
+      if(skip(row.domain))continue;
+      queries+=row.queries;blocked+=row.blocked;
+      const bucket=buckets.get(row.bucket)??{queries:0,firstMs:Infinity,lastMs:-Infinity,domains:new Map()};
+      bucket.queries+=row.queries;bucket.firstMs=Math.min(bucket.firstMs,row.firstMs);bucket.lastMs=Math.max(bucket.lastMs,row.lastMs);bucket.domains.set(row.domain,row.queries);buckets.set(row.bucket,bucket);
+      const domain=domains.get(row.domain)??{domain:row.domain,queries:0,blocked:0,buckets:new Map()};
+      domain.queries+=row.queries;domain.blocked+=row.blocked;domain.buckets.set(row.bucket,{queries:row.queries,firstMs:row.firstMs,lastMs:row.lastMs});domains.set(row.domain,domain);
+    }
+    return {buckets,domains,queries,blocked};
+  }
+  const bySize=(a,b)=>b.activeMinutes-a.activeMinutes||b.queries-a.queries||a.domain.localeCompare(b.domain);
+
+  /** Summary of a period plus one entry per calendar day (days without use included). Aggregated in SQL: a heavy user over 30 days has hundreds of thousands of rows. */
+  function clientActivity(filters={},now=new Date()){
+    const client=requireClient(filters.client);
+    const base=bounds({...filters,client},now);
+    const perDomain=sql.prepare(`SELECT domain,COUNT(*) queries,COALESCE(SUM(blocked),0) blocked,COUNT(DISTINCT time_ms/${BUCKET_MS}) buckets FROM queries WHERE ${base.where} AND domain IS NOT NULL GROUP BY domain`).all(...base.args);
+    const hiddenList=wantsHidden(filters.showHidden)?null:hiddenDomains();
+    const hiddenPresent=hiddenList?perDomain.filter(row=>isHidden(row.domain,hiddenList)).map(row=>row.domain):[];
+    const exclude=hiddenPresent.length?' AND domain NOT IN (SELECT value FROM json_each(?))':'';
+    const rows=sql.prepare(`SELECT time_ms/${BUCKET_MS} bucket,COUNT(*) queries,MIN(time_ms) firstMs,MAX(time_ms) lastMs FROM queries WHERE ${base.where} AND domain IS NOT NULL${exclude} GROUP BY bucket`).all(...base.args,...(exclude?[JSON.stringify(hiddenPresent)]:[]));
+    const hiddenSet=new Set(hiddenPresent),visible=perDomain.filter(row=>!hiddenSet.has(row.domain));
+    const perDay=new Map();let first=Infinity,last=-Infinity;
+    for(const row of rows){
+      const index=localDay(row.bucket*BUCKET_MS);
+      const day=perDay.get(index)??{count:0,queries:0,firstMs:Infinity,lastMs:-Infinity};
+      day.count++;day.queries+=row.queries;day.firstMs=Math.min(day.firstMs,row.firstMs);day.lastMs=Math.max(day.lastMs,row.lastMs);perDay.set(index,day);
+      first=Math.min(first,row.firstMs);last=Math.max(last,row.lastMs);
+    }
+    const days=[];
+    for(let index=localDay(base.from);index<=localDay(base.to-1);index++){
+      const day=perDay.get(index);
+      days.push({date:dayDate(index),first:day?clock(day.firstMs):null,last:day?clock(day.lastMs):null,activeMinutes:(day?.count??0)*BUCKET_MINUTES,queries:day?.queries??0});
+    }
+    const sites=visible.map(row=>({domain:row.domain,activeMinutes:row.buckets*BUCKET_MINUTES,queries:row.queries,blocked:row.blocked})).sort(bySize).slice(0,8);
+    return {
+      period:base.period,window:base.hours,
+      summary:{queries:visible.reduce((sum,row)=>sum+row.queries,0),blocked:visible.reduce((sum,row)=>sum+row.blocked,0),activeMinutes:rows.length*BUCKET_MINUTES,activeDays:perDay.size,totalDays:days.length,firstSeen:rows.length?iso(first):null,lastSeen:rows.length?iso(last):null},
+      days,sites
+    };
+  }
+
+  /** Timeline of one local day. Ignores the time-of-day window on purpose: the timeline always shows the whole day. */
+  function clientDay(filters={},now=new Date()){
+    const client=requireClient(filters.client);
+    const base=bounds({range:'custom',from:filters.date,to:filters.date,client},now);
+    const {buckets,domains,queries,blocked}=loadActivity(base,wantsHidden(filters.showHidden));
+    const general=sessionsOf([...buckets.keys()].sort((a,b)=>a-b)).map(session=>{
+      const merged=new Map();let total=0;
+      for(const bucket of session){const entry=buckets.get(bucket);total+=entry.queries;for(const [domain,count] of entry.domains)merged.set(domain,(merged.get(domain)??0)+count);}
+      const top=[...merged].sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0])).slice(0,3).map(([domain])=>domain);
+      return {start:clock(buckets.get(session[0]).firstMs),end:clock(buckets.get(session.at(-1)).lastMs),queries:total,top};
+    });
+    const ranked=[...domains.values()].map(item=>({...item,activeMinutes:item.buckets.size*BUCKET_MINUTES})).sort(bySize);
+    const sites=ranked.slice(0,5).map(item=>({domain:item.domain,activeMinutes:item.activeMinutes,queries:item.queries,sessions:sessionsOf([...item.buckets.keys()].sort((a,b)=>a-b)).map(session=>({start:clock(item.buckets.get(session[0]).firstMs),end:clock(item.buckets.get(session.at(-1)).lastMs),queries:session.reduce((sum,bucket)=>sum+item.buckets.get(bucket).queries,0)}))}));
+    const rest=new Set();for(const item of ranked.slice(5))for(const bucket of item.buckets.keys())rest.add(bucket);
+    let first=Infinity,last=-Infinity;for(const entry of buckets.values()){first=Math.min(first,entry.firstMs);last=Math.max(last,entry.lastMs);}
+    return {
+      date:filters.date,from:base.period.from,to:base.period.to,
+      summary:{first:buckets.size?clock(first):null,last:buckets.size?clock(last):null,activeMinutes:buckets.size*BUCKET_MINUTES,queries,blocked},
+      general,sites,others:{domains:Math.max(0,ranked.length-5),activeMinutes:rest.size*BUCKET_MINUTES}
+    };
+  }
+  return {insights,latency,hiddenDomains,clientActivity,clientDay};
 }

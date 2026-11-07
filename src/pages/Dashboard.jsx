@@ -2,20 +2,13 @@ import { useState } from 'react';
 import { Activity, EyeOff, ShieldBan } from 'lucide-react';
 import { useResource } from '../hooks';
 import { dateTime, number, queryString } from '../api';
-import { Empty, ErrorBox, Filters, Loading, hoursValid } from '../components';
+import { Card, Empty, ErrorBox, Filters, Loading, hoursValid } from '../components';
 import Donut from '../charts/Donut';
 import Heatmap from '../charts/Heatmap';
 import BarList from '../charts/BarList';
 import HiddenDomains from './HiddenDomains';
 
 const pad = (hour) => String(hour).padStart(2, '0');
-
-function Card({ title, subtitle, action, resource, empty, wide = false, children }) {
-  return <section className={`insight-card ${wide ? 'insight-card-wide' : ''}`} aria-busy={resource.loading}>
-    <div className="insight-heading"><div><h2>{title}</h2>{subtitle ? <p>{subtitle}</p> : null}</div>{action}</div>
-    {resource.error ? <ErrorBox error={resource.error} onRetry={resource.retry}/> : !resource.data ? <Loading/> : empty ? <div className="insight-empty">{empty}</div> : children}
-  </section>;
-}
 
 export default function Dashboard({ filters, onFilters, revision, blocked, admin }) {
   const [showHidden, setShowHidden] = useState(false);

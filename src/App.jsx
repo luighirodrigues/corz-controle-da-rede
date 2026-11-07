@@ -52,12 +52,13 @@ function filtersFromHash(page, base) {
     to: isDate(params.get('to')) ? params.get('to') : base.to,
   };
   if (page === 'site') next.site = (params.get('domain') ?? '').trim().toLowerCase().slice(0, 253);
-  if (page === 'dashboard') {
+  if (page === 'dashboard' || page === 'clients') {
     const both = isTime(params.get('hourFrom')) && isTime(params.get('hourTo'));
     next.hourFrom = both ? params.get('hourFrom') : '';
     next.hourTo = both ? params.get('hourTo') : '';
   }
   if (page === 'performance' || page === 'clients') next.client = (params.get('client') ?? '').slice(0, 256);
+  if (page === 'clients') next.day = isDate(params.get('day')) ? params.get('day') : '';
   return next;
 }
 const siteFiltersFromHash = (base) => filtersFromHash('site', base);
@@ -66,15 +67,15 @@ function siteHash({ site, range, from, to }) {
   return `#site${queryString({ domain: site, range, ...(range === 'custom' ? { from, to } : {}) })}`.replace(/\?$/, '');
 }
 
-function pageHash(page, { range, from, to, client, hourFrom, hourTo }) {
+function pageHash(page, { range, from, to, client, hourFrom, hourTo, day }) {
   const custom = range === 'custom' ? { from, to } : {};
-  const hours = page === 'dashboard' && isTime(hourFrom) && isTime(hourTo) && hourFrom !== hourTo ? { hourFrom, hourTo } : {};
-  return `#${page}${queryString({ range, ...custom, ...hours, ...(page === 'performance' ? { client } : {}) })}`;
+  const hours = (page === 'dashboard' || page === 'clients') && isTime(hourFrom) && isTime(hourTo) && hourFrom !== hourTo ? { hourFrom, hourTo } : {};
+  return `#${page}${queryString({ range, ...custom, ...hours, ...(page === 'performance' || page === 'clients' ? { client } : {}), ...(page === 'clients' && isDate(day) ? { day } : {}) })}`;
 }
 
 function initialFilters() {
   const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
-  return { range: '24h', client: '', site: '', from: today, to: today, hourFrom: '', hourTo: '' };
+  return { range: '24h', client: '', site: '', from: today, to: today, hourFrom: '', hourTo: '', day: '' };
 }
 
 function Shell({ session, onLoggedOut, onAuthenticated }) {
@@ -145,6 +146,7 @@ function Shell({ session, onLoggedOut, onAuthenticated }) {
 
   function changeSiteFilters(next) { setSiteFilters(next); history.replaceState(null, '', siteHash(next)); }
   function changeDashboardFilters(next) { setDashboardFilters(next); history.replaceState(null, '', pageHash('dashboard', next)); }
+  function changeClientFilters(next) { setClientFilters(next); history.replaceState(null, '', pageHash('clients', next)); }
   function changePerformanceFilters(next) { setPerformanceFilters(next); history.replaceState(null, '', pageHash('performance', next)); }
   function closeMenu() { setMenuOpen(false); menuButton.current?.focus(); }
   function onNavigate() { setMenuOpen(false); requestAnimationFrame(() => document.getElementById('main-content')?.focus()); }
@@ -171,7 +173,7 @@ function Shell({ session, onLoggedOut, onAuthenticated }) {
     try { await api('/logout', { method: 'POST', body: {} }); onLoggedOut(); }
     catch (failure) { setActionError(failure); }
   }
-  const pageProps = { filters, onFilters: setFilters, clients: clientsResource.data?.items ?? [], revision, admin, onBlock: openBlock, blocked, onManual: openManual };
+  const pageProps = { filters, onFilters: setFilters, clients: clientsResource.data?.items ?? [], revision, admin, onBlock: openBlock, blocked, onManual: openManual, syncedAt: status?.sync.lastSuccess ?? null };
   return <div className="app-layout">
     <a className="skip-link" href="#main-content" onClick={(event) => { event.preventDefault(); document.getElementById('main-content').focus(); }}>Pular para o conteúdo</a>
     {menuOpen ? <button className="sidebar-scrim" aria-label="Fechar menu" onClick={closeMenu}/> : null}
@@ -188,7 +190,7 @@ function Shell({ session, onLoggedOut, onAuthenticated }) {
         {['overview', 'clients', 'performance'].includes(activePage) ? <ErrorBox error={clientsResource.error ? 'Não foi possível carregar os dispositivos.' : null} onRetry={clientsResource.retry}/> : null}
         {status && (!connected || status.sync.lastError) ? <div className="alert alert-warning" role="status"><Info size={18}/><span>{!connected ? 'AdGuard indisponível. Exibindo histórico.' : 'Falha ao atualizar. Tente novamente.'}</span></div> : null}
         {status && !status.sync.complete ? <div className="sync-notice" role="status"><Activity size={17}/><span>{status.sync.running ? 'Atualizando consultas…' : 'Atualização pendente.'}</span></div> : null}
-        {activePage === 'dashboard' ? <Dashboard {...pageProps} filters={dashboardFilters} onFilters={changeDashboardFilters}/> : activePage === 'overview' ? <Overview {...pageProps}/> : activePage === 'site' ? <Sites {...pageProps} filters={siteFilters} onFilters={changeSiteFilters}/> : activePage === 'performance' ? <Performance {...pageProps} filters={performanceFilters} onFilters={changePerformanceFilters}/> : activePage === 'clients' ? <Clients {...pageProps} filters={clientFilters} onFilters={setClientFilters} clientsLoading={clientsResource.loading}/> : activePage === 'blocks' ? <Blocks {...pageProps} blocksResource={blocksResource}/> : <Users currentUser={session.user} revision={revision} onChanged={changed} notify={setToast}/>}
+        {activePage === 'dashboard' ? <Dashboard {...pageProps} filters={dashboardFilters} onFilters={changeDashboardFilters}/> : activePage === 'overview' ? <Overview {...pageProps}/> : activePage === 'site' ? <Sites {...pageProps} filters={siteFilters} onFilters={changeSiteFilters}/> : activePage === 'performance' ? <Performance {...pageProps} filters={performanceFilters} onFilters={changePerformanceFilters}/> : activePage === 'clients' ? <Clients {...pageProps} filters={clientFilters} onFilters={changeClientFilters} clientsLoading={clientsResource.loading}/> : activePage === 'blocks' ? <Blocks {...pageProps} blocksResource={blocksResource}/> : <Users currentUser={session.user} revision={revision} onChanged={changed} notify={setToast}/>}
         <footer className="workspace-footer"><details className="data-details"><summary><Info size={13}/>{status?.sync.running ? 'Atualizando…' : status?.sync.lastSuccess ? `Atualizado ${dateTime(status.sync.lastSuccess)}` : 'Sobre os dados'}</summary><div><p>Consultas DNS, não visitas a páginas. Horários de Brasília.</p><p>{status?.sync.oldestQuery ? `Histórico desde ${dateTime(status.sync.oldestQuery)}. ` : ''}Retenção: {status?.retentionDays ?? 90} dias.</p>{status?.sync.gaps?.map((gap) => <p key={gap}>{gap}</p>)}{status?.sync.lastError || status?.adguard.error ? <p>{status.sync.lastError || status.adguard.error}</p> : null}</div></details></footer>
       </main>
     </div>

@@ -92,8 +92,8 @@ export function openDatabase(path) {
     const result=insertRow.run(row.identity,row.occurrence,row.preciseTime,row.timeMs,row.domain,row.hostname,row.client,row.clientName,row.blocked?1:0,row.reason,elapsed,cached,upstream);
     if(Number(result.changes)===0&&(elapsed!==null||cached!==null||upstream!==null))fillRow.run(elapsed,cached,upstream,row.identity,row.occurrence);
     return result;}};
-  const {insights,latency,hiddenDomains}=createInsights({sql,filter,getState});
-  return {sql,tx,getState,setState,overview,domains,siteClients,insights,latency,hiddenDomains,
+  const {insights,latency,hiddenDomains,clientActivity,clientDay}=createInsights({sql,filter,getState});
+  return {sql,tx,getState,setState,overview,domains,siteClients,insights,latency,hiddenDomains,clientActivity,clientDay,
     setHiddenDomains(items){setState('hiddenDomains',items);return items;},
     importPage(rows,checkpoint){return tx(()=>{let count=0;for(const row of rows)count+=Number(insert.run(row).changes);setState('syncCheckpoint',checkpoint);return count;});},
     beginStage(){tx(()=>{sql.prepare('DELETE FROM sync_staging').run();setState('syncCheckpoint',{offset:0,completed:false});});},
@@ -101,7 +101,7 @@ export function openDatabase(path) {
     stagePage(rows,checkpoint){tx(()=>{const stage=sql.prepare('INSERT INTO sync_staging(payload) VALUES(?)');for(const row of rows)stage.run(JSON.stringify(row));setState('syncCheckpoint',checkpoint);});},
     commitStage(checkpoint,syncState,cutoff=-Infinity,extraState={}){return tx(()=>{let count=0;for(const {payload} of sql.prepare('SELECT payload FROM sync_staging ORDER BY position').iterate()){const row=JSON.parse(payload);if(row.timeMs>=cutoff)count+=Number(insert.run(row).changes);}sql.prepare('DELETE FROM sync_staging').run();setState('syncCheckpoint',checkpoint);setState('sync',syncState);for(const [key,value] of Object.entries(extraState))setState(key,value);return count;});},
     retain(cutoff){sql.prepare('DELETE FROM queries WHERE time_ms<?').run(cutoff);sql.prepare('DELETE FROM sessions WHERE expires_at<?').run(Date.now());},
-    clients(){const directory=getState('clientDirectory',{});const clients=new Map(Object.entries(directory).map(([id,name])=>[id,{id,name:name||id,queries:0}]));for(const row of sql.prepare('SELECT client AS id,MAX(client_name) AS name,COUNT(*) AS queries FROM queries GROUP BY client').all())clients.set(row.id,{...row,name:directory[row.id]||row.name||row.id});return [...clients.values()].sort((a,b)=>b.queries-a.queries||a.id.localeCompare(b.id));},
+    clients(){const directory=getState('clientDirectory',{});const clients=new Map(Object.entries(directory).map(([id,name])=>[id,{id,name:name||id,queries:0,lastSeen:null}]));for(const row of sql.prepare('SELECT client AS id,MAX(client_name) AS name,COUNT(*) AS queries,MAX(time_ms) AS lastMs FROM queries GROUP BY client').all())clients.set(row.id,{id:row.id,name:directory[row.id]||row.name||row.id,queries:row.queries,lastSeen:new Date(row.lastMs).toISOString()});return [...clients.values()].sort((a,b)=>b.queries-a.queries||a.id.localeCompare(b.id));},
     coverage(){return sql.prepare('SELECT COUNT(*) importedCount,MIN(time_ms) oldestMs,MAX(time_ms) latestMs FROM queries').get();},
     audit(){return sql.prepare('SELECT id,action,domain,actor,status,created_at AS createdAt,detail FROM audit ORDER BY id DESC LIMIT 50').all();},
     close(){sql.close();}};

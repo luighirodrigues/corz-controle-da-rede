@@ -33,6 +33,14 @@ export function Modal({ title, children, onClose, busy = false, wide = false }) 
   </dialog>;
 }
 
+/** Chart card shared by Dashboard and Por usuário. `resource` is a useResource result. */
+export function Card({ title, subtitle, action, resource, empty, wide = false, children }) {
+  return <section className={`insight-card ${wide ? 'insight-card-wide' : ''}`} aria-busy={resource.loading}>
+    <div className="insight-heading"><div><h2>{title}</h2>{subtitle ? <p>{subtitle}</p> : null}</div>{action}</div>
+    {resource.error ? <ErrorBox error={resource.error} onRetry={resource.retry}/> : !resource.data ? <Loading/> : empty ? <div className="insight-empty">{empty}</div> : children}
+  </section>;
+}
+
 export function SearchField({ value, onChange, placeholder = 'Buscar domínio…', label = 'Buscar domínio' }) {
   const id = useId();
   return <div className="search-field"><label className="sr-only" htmlFor={id}>{label}</label><Search size={17}/><input id={id} value={value} onChange={(event) => onChange(event.target.value)} placeholder={placeholder} type="search" autoComplete="off"/></div>;

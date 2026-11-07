@@ -100,6 +100,10 @@ export function createApp({ config, db, adguard, sync, blocks }) {
   api.get("/overview", (req, res) => res.json(db.overview(req.query)));
   api.get("/insights", (req, res) => res.json(db.insights(req.query)));
   api.get("/latency", (req, res) => res.json(db.latency(req.query)));
+  api.get("/client-activity", (req, res) =>
+    res.json(db.clientActivity(req.query)),
+  );
+  api.get("/client-day", (req, res) => res.json(db.clientDay(req.query)));
   api.get("/hidden-domains", (_req, res) =>
     res.json({ items: db.hiddenDomains() }),
   );
