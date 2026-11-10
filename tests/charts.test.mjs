@@ -64,7 +64,7 @@ async function mount(t, { role = 'admin', hash = '', route = {} }) {
     const base = url.split('?')[0];
     let data = { items: [] };
     if (base === '/session') data = { user: { id: 1, name: 'Fulano', username: 'f', role }, csrfToken: 't', setupRequired: false };
-    else if (base === '/status') data = { adguard: { connected: true, protectionEnabled: true }, sync: { running: false, complete: true, lastSuccess: '2026-10-28T12:00:00Z', gaps: [] }, retentionDays: 90 };
+    else if (base === '/status') data = { resolver: { connected: true, protectionEnabled: true }, sync: { running: false, complete: true, lastSuccess: '2026-10-28T12:00:00Z', gaps: [] }, retentionDays: 90 };
     else if (base === '/overview') data = overview;
     else if (base === '/insights') data = insights();
     else if (base === '/latency') data = latency;

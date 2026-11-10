@@ -2,9 +2,9 @@
 
 > **For agentic workers:** Use superpowers:subagent-driven-development or superpowers:executing-plans to implement task-by-task. Follow tests first for behavior and review spec compliance before code quality.
 
-**Goal:** Entregar o sistema do RESUMO.md e da proposta discutida, executável localmente e em Docker, integrado ao AdGuard existente.
+**Goal:** Entregar o sistema do RESUMO.md e da proposta discutida, executável localmente e em Docker, integrado ao resolvedor DNS existente.
 
-**Architecture:** API Node.js no mesmo domínio do frontend React. SQLite persistente para autenticação, consultas DNS e auditoria; coletor periódico e cliente AdGuard com verificação de convergência das regras.
+**Architecture:** API Node.js no mesmo domínio do frontend React. SQLite persistente para autenticação, consultas DNS e auditoria; coletor periódico e cliente resolvedor DNS com verificação de convergência das regras.
 
 **Tech Stack:** Node.js 24, Express, node:sqlite, tldts, React, Vite, node:test.
 
@@ -13,12 +13,12 @@
 - `server/config.mjs`: ambiente, limites e segredos.
 - `server/db.mjs`: schema SQLite, transações e consultas agregadas.
 - `server/auth.mjs`: hash de senha, sessão e autorização.
-- `server/adguard.mjs`: transporte e contratos do AdGuard.
+- `server/resolver.mjs`: transporte e contratos do resolvedor DNS.
 - `server/sync.mjs`: coleta e retomada sem duplicação.
 - `server/blocks.mjs`: preservação de regras, auditoria e confirmação.
 - `server/app.mjs`: rotas e proteção de origem/CSRF.
 - `server/index.mjs`: inicialização, agendamento e encerramento.
-- `tests/*.test.mjs`: testes reais com SQLite temporário e servidor AdGuard local simulado.
+- `tests/*.test.mjs`: testes reais com SQLite temporário e servidor resolvedor DNS local simulado.
 - `src/`: interface React, páginas, componentes e estilos.
 - `docs/api.md`: contrato compartilhado do frontend/backend.
 - `README.md`, `.env.example`, `Dockerfile`, `compose.yaml`: instalação e operação.
@@ -30,12 +30,12 @@ O projeto ainda não tem Git nem código; iniciar repositório em branch própri
 - [x] Escrever `tests/auth.test.mjs`: setup com token, login incorreto, sessão válida, CSRF, leitura sem escrita, último administrador, revogação de sessão e persistência após reabrir SQLite.
 - [x] Executar `node --test tests/auth.test.mjs` e confirmar falha por comportamento ausente.
 - [x] Implementar módulos de DB, auth, configuração e rotas mínimas. Scrypt com salt e parâmetros explícitos; sessão aleatória armazenada como hash; cookies HttpOnly/SameSite; rate limit e origem configurada.
-- [x] Executar o teste e corrigir até passar. Criar primeiro administrador somente com token de instalação; não reutilizar credencial do AdGuard no painel.
+- [x] Executar o teste e corrigir até passar. Criar primeiro administrador somente com token de instalação; não reutilizar credencial do resolvedor DNS no painel.
 
 ## Task 2: Coletor e agregações
 
 - [x] Escrever `tests/sync.test.mjs`: agrupamento `com.br`, nomes locais, timestamps nanosegundos, registros idênticos, paginação, novas consultas durante coleta, falha parcial/retomada e filtros por período/cliente.
-- [x] Executar o teste, confirmar falha e implementar `server/adguard.mjs`, `server/sync.mjs` e consultas do DB.
+- [x] Executar o teste, confirmar falha e implementar `server/resolver.mjs`, `server/sync.mjs` e consultas do DB.
 - [x] Inspecionar o contrato real de querylog/paginação antes de fixar o algoritmo. Documentar limitação inevitável se a API não fornecer IDs estáveis; não descartar silenciosamente eventos idênticos.
 - [x] Definir bloqueada como motivos `Filtered*`, exceto whitelist; manter consultas de infraestrutura nos totais, fora do ranking de domínios registráveis quando não houver domínio válido.
 - [x] Executar testes e validar coleta real de leitura. Mostrar cobertura, sincronização inicial, falhas e retenção de 90 dias configurável.
@@ -58,7 +58,7 @@ O projeto ainda não tem Git nem código; iniciar repositório em branch própri
 
 - [x] Escrever Dockerfile multi-stage, Compose com volume e porta 3080, `.env.example`, README, backup consistente e inicialização local.
 - [x] Fazer revisão da conformidade com spec e depois revisão de segurança/qualidade; corrigir problemas reais encontrados.
-- [x] Executar `npm test` e `npm run build` após as correções; executar o app contra o AdGuard real e verificar status, dados, login e bloqueio/desbloqueio pelo sistema.
+- [x] Executar `npm test` e `npm run build` após as correções; executar o app contra o resolvedor DNS real e verificar status, dados, login e bloqueio/desbloqueio pelo sistema.
 - [x] Verificar nenhum segredo rastreado ou presente no bundle; atualizar docs de evidências, plano e status da spec.
 - [x] Entregar URL local funcionando e instruções para o servidor. Não alegar implantação remota sem acesso ao host; não alterar o AR280.
 

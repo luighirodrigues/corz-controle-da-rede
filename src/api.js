@@ -60,7 +60,7 @@ export function durationWords(minutes = 0) {
 }
 
 export const ACTIVE_WINDOW_MS = 15 * 60000;
-/** Presence of a device from its last query. `reference` is the last AdGuard collection (ms), so a stale collection never shows people as active. */
+/** Presence of a device from its last query. `reference` is the last resolvedor DNS collection (ms), so a stale collection never shows people as active. */
 export function presence(lastSeen, reference = Date.now()) {
   if (!lastSeen) return { active: false, label: 'Sem consultas registradas' };
   const age = Math.max(0, reference - Date.parse(lastSeen));

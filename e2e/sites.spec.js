@@ -15,7 +15,7 @@ async function mock(page, { role = 'viewer' } = {}) {
     const domain = url.searchParams.get('domain');
     const data = {
       '/api/session': { user: { id: 1, name: 'Pessoa', role }, csrfToken: 'x' },
-      '/api/status': { adguard: { connected: true, protectionEnabled: true }, sync: { complete: true } },
+      '/api/status': { resolver: { connected: true, protectionEnabled: true }, sync: { complete: true } },
       '/api/clients': { items: [] },
       '/api/blocks': { items: [] },
       '/api/overview': { totals: { queries: 1, blocked: 0, domains: 10, clients: 2 }, series: [], topBlocked: [], topDomains: domains },

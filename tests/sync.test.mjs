@@ -7,12 +7,12 @@ const event=(name,ns='123456789',extra={})=>({time:`${at}${ns}Z`,client:'10.0.0.
 async function fixture(t,handler,options={}) {
   const {openDatabase}=await import('../server/db.mjs');
   const {createSync}=await import('../server/sync.mjs');
-  const {createAdGuard}=await import('../server/adguard.mjs');
+  const {createResolver}=await import('../server/resolver.mjs');
   const db=openDatabase(options.dbPath??':memory:');
   const server=createServer(handler);server.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));
-  const adguard=createAdGuard({adguardUrl:`http://127.0.0.1:${server.address().port}`,adguardUsername:'service',adguardPassword:'secret',requestTimeoutMs:200});
-  const sync=createSync({db,adguard,retentionDays:90,pageSize:2,now:()=>new Date('2026-10-22T13:00:00Z'),...options});
-  t.after(async()=>{await new Promise(r=>server.close(r));db.close();});return {db,sync,adguard};
+  const resolver=createResolver({resolverUrl:`http://127.0.0.1:${server.address().port}`,resolverUsername:'service',resolverPassword:'secret',requestTimeoutMs:200});
+  const sync=createSync({db,resolver,retentionDays:90,pageSize:2,now:()=>new Date('2026-10-22T13:00:00Z'),...options});
+  t.after(async()=>{await new Promise(r=>server.close(r));db.close();});return {db,sync,resolver};
 }
 function respond(res,body,status=200){res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(body));}
 test('imports exact duplicates, nanosecond events, PSL grouping and infrastructure totals idempotently',async t=>{
@@ -55,12 +55,12 @@ test('fixed nanosecond anchor excludes a continually moving live head and retain
 test('incremental overlap catches new duplicate occurrences, persists watermark and includes cached zero-query client names',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'corz-sync-'));let reopened;
   let rows=[event('now.com','123456789'),event('now.com','123456789'),event('older.com','123456788',{time:'2026-10-22T11:00:00Z'})],requestedOffsets=[];
-  const {db,sync,adguard}=await fixture(t,(req,res)=>{if(req.url.startsWith('/control/clients')){respond(res,{clients:[{name:'Notebook',ids:['10.0.0.1']},{name:'Sem consultas',ids:['10.0.0.99']}],auto_clients:[{ip:'10.0.0.2',name:'Impressora'}]});return;}const url=new URL(req.url,'http://a');const offset=Number(url.searchParams.get('offset'));requestedOffsets.push(offset);respond(res,{data:rows.slice(offset,offset+2),oldest:rows[offset+1]?.time??''});},{dbPath:join(dir,'sync.sqlite')});
+  const {db,sync,resolver}=await fixture(t,(req,res)=>{if(req.url.startsWith('/control/clients')){respond(res,{clients:[{name:'Notebook',ids:['10.0.0.1']},{name:'Sem consultas',ids:['10.0.0.99']}],auto_clients:[{ip:'10.0.0.2',name:'Impressora'}]});return;}const url=new URL(req.url,'http://a');const offset=Number(url.searchParams.get('offset'));requestedOffsets.push(offset);respond(res,{data:rows.slice(offset,offset+2),oldest:rows[offset+1]?.time??''});},{dbPath:join(dir,'sync.sqlite')});
   await sync.run();assert.equal(db.coverage().importedCount,3);
   rows=[event('new.com','123456790'),event('now.com','123456789'),event('now.com','123456789'),event('now.com','123456789'),...Array.from({length:8},(_,index)=>event(`old${index}.com`,'123456788',{time:'2026-10-22T11:00:00Z'}))];requestedOffsets=[];
   t.after(()=>{reopened?.close();rmSync(dir,{recursive:true,force:true});});
   const {openDatabase}=await import('../server/db.mjs');const {createSync}=await import('../server/sync.mjs');reopened=openDatabase(join(dir,'sync.sqlite'));
-  const next=createSync({db:reopened,adguard,retentionDays:90,pageSize:2,now:()=>new Date('2026-10-22T13:00:00Z')});await next.run();
+  const next=createSync({db:reopened,resolver,retentionDays:90,pageSize:2,now:()=>new Date('2026-10-22T13:00:00Z')});await next.run();
   assert.equal(reopened.coverage().importedCount,5);assert.ok(Math.max(...requestedOffsets)<=4,'incremental scan stops after overlap, before older history');
   assert.equal(reopened.clients().find(row=>row.id==='10.0.0.99').queries,0);assert.equal(reopened.clients().find(row=>row.id==='10.0.0.1').name,'Notebook');assert.ok(reopened.getState('sync').watermark);
 });
@@ -72,9 +72,9 @@ test('bounded backfill resumes its durable verified anchored stage instead of re
 });
 test('expanding retention triggers a full backfill instead of keeping the old incremental boundary',async t=>{
   const rows=[event('now.com'),event('older.com','123456788',{time:'2026-10-20T00:00:00Z'})];
-  const {db,sync,adguard}=await fixture(t,(req,res)=>{const offset=Number(new URL(req.url,'http://a').searchParams.get('offset'));respond(res,{data:rows.slice(offset,offset+2),oldest:rows[offset+1]?.time??''});},{retentionDays:1});
+  const {db,sync,resolver}=await fixture(t,(req,res)=>{const offset=Number(new URL(req.url,'http://a').searchParams.get('offset'));respond(res,{data:rows.slice(offset,offset+2),oldest:rows[offset+1]?.time??''});},{retentionDays:1});
   await sync.run();assert.equal(db.coverage().importedCount,1);
-  const {createSync}=await import('../server/sync.mjs');await createSync({db,adguard,retentionDays:90,pageSize:2,now:()=>new Date('2026-10-22T13:00:00Z')}).run();assert.equal(db.coverage().importedCount,2);
+  const {createSync}=await import('../server/sync.mjs');await createSync({db,resolver,retentionDays:90,pageSize:2,now:()=>new Date('2026-10-22T13:00:00Z')}).run();assert.equal(db.coverage().importedCount,2);
 });
 test('abandoned staging never reuses the old offset when a fresh head scan fails before its first page',async t=>{
   const original=Array.from({length:5},(_,index)=>event(`d${index}.com`,String(123456789-index)));let rows=original,failHead=false;

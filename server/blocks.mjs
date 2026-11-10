@@ -16,7 +16,7 @@ export function simpleRuleDomain(rule){
   try{return validateDomain(raw);}catch{return null;}
 }
 const countRule=(rules,rule)=>rules.filter(value=>value===rule).length;
-export function createBlocks({db,adguard,pollIntervalMs=200,convergenceTimeoutMs=3000}){
+export function createBlocks({db,resolver,pollIntervalMs=200,convergenceTimeoutMs=3000}){
   let queue=Promise.resolve();
   const serial=fn=>{const current=queue.then(fn);queue=current.catch(()=>{});return current;};
   const setAudit=(id,status,detail)=>db.sql.prepare('UPDATE audit SET status=?,detail=? WHERE id=?').run(status,detail,id);
@@ -28,7 +28,7 @@ export function createBlocks({db,adguard,pollIntervalMs=200,convergenceTimeoutMs
   async function converge(domain,blocked){
     const end=Date.now()+convergenceTimeoutMs;let last=null;
     while(!last||Date.now()<end){
-      try{const main=await adguard.checkHost(domain,{timeoutMs:Math.max(1,end-Date.now())});const sub=await adguard.checkHost(`corz-check.${domain}`,{timeoutMs:Math.max(1,end-Date.now())});last={matches:main.blocked===blocked&&sub.blocked===blocked,stillBlocked:main.blocked||sub.blocked};if(last.matches)return last;}
+      try{const main=await resolver.checkHost(domain,{timeoutMs:Math.max(1,end-Date.now())});const sub=await resolver.checkHost(`corz-check.${domain}`,{timeoutMs:Math.max(1,end-Date.now())});last={matches:main.blocked===blocked&&sub.blocked===blocked,stillBlocked:main.blocked||sub.blocked};if(last.matches)return last;}
       catch(error){if(last)return last;throw error;}
       // Do not issue a final 1ms request that discards a valid observation.
       if(end-Date.now()<=pollIntervalMs)break;await delay(pollIntervalMs);
@@ -50,11 +50,11 @@ export function createBlocks({db,adguard,pollIntervalMs=200,convergenceTimeoutMs
   async function change(action,input,exactRule,actor){
     const domain=validateDomain(input);
     if(action==='unblock'&&(simpleRuleDomain(exactRule)!==domain))throw badRequest('Escolha uma regra global simples correspondente ao domínio.');
-    let current=cache(await adguard.rules());await reconcile(current);
+    let current=cache(await resolver.rules());await reconcile(current);
     if(db.sql.prepare("SELECT id FROM audit WHERE domain=? AND status='pending' LIMIT 1").get(domain))throw new HttpError(409,'Há uma tentativa pendente para este domínio. Aguarde a confirmação e atualize os bloqueios antes de tentar novamente.');
-    // Narrow the native UI race window. AdGuard has no conditional update/CAS;
+    // Narrow the native UI race window. the resolver has no conditional update/CAS;
     // a native edit after this reread can still race with whole-list replacement.
-    let stable=false;for(let attempt=0;attempt<3;attempt++){const fresh=await adguard.rules();if(JSON.stringify(current)===JSON.stringify(fresh)){stable=true;break;}current=cache(fresh);}
+    let stable=false;for(let attempt=0;attempt<3;attempt++){const fresh=await resolver.rules();if(JSON.stringify(current)===JSON.stringify(fresh)){stable=true;break;}current=cache(fresh);}
     if(!stable)throw new HttpError(409,'As regras mudaram durante a operação. Atualize e tente novamente.');
     const rule=action==='block'?`||${domain}^`:exactRule;
     const baseline=countRule(current,rule);
@@ -63,11 +63,11 @@ export function createBlocks({db,adguard,pollIntervalMs=200,convergenceTimeoutMs
     const desired=[...current];if(action==='block'&&!baseline)desired.push(rule);if(action==='unblock')desired.splice(desired.indexOf(rule),1);
     const audit=db.sql.prepare("INSERT INTO audit(action,domain,rule,actor,status,created_at,detail,baseline_count,expected_count) VALUES(?,?,?,?, 'pending',?,?,?,?) RETURNING *").get(action,domain,rule,actor.name,new Date().toISOString(),'Tentativa registrada; aguardando confirmação externa.',baseline,expected);
     let writeError=null;
-    if(JSON.stringify(current)!==JSON.stringify(desired))try{await adguard.setRules(desired);}catch(error){writeError=error;}
+    if(JSON.stringify(current)!==JSON.stringify(desired))try{await resolver.setRules(desired);}catch(error){writeError=error;}
     let after;
-    try{after=cache(await adguard.rules());}catch{setAudit(audit.id,'pending','Não foi possível confirmar a lista após o envio; reconciliação pendente.');throw new HttpError(502,'A gravação ficou pendente de confirmação. Atualize os bloqueios antes de tentar novamente.');}
+    try{after=cache(await resolver.rules());}catch{setAudit(audit.id,'pending','Não foi possível confirmar a lista após o envio; reconciliação pendente.');throw new HttpError(502,'A gravação ficou pendente de confirmação. Atualize os bloqueios antes de tentar novamente.');}
     const saved=countRule(after,rule)===expected;
-    if(!saved){setAudit(audit.id,'failed',writeError?'A gravação falhou e a alteração não foi encontrada.':'A lista mudou durante a gravação; a alteração não foi confirmada.');throw new HttpError(502,'A alteração não foi confirmada no AdGuard. Atualize a lista.');}
+    if(!saved){setAudit(audit.id,'failed',writeError?'A gravação falhou e a alteração não foi encontrada.':'A lista mudou durante a gravação; a alteração não foi confirmada.');throw new HttpError(502,'A alteração não foi confirmada no resolvedor DNS. Atualize a lista.');}
     // A native writer changing unrelated rules after our write is preserved on
     // subsequent operations; report the observed outcome, never retry blindly.
     try{
@@ -80,7 +80,7 @@ export function createBlocks({db,adguard,pollIntervalMs=200,convergenceTimeoutMs
   }
   return {
     cachedDomains(rules=db.getState('rulesCache',[])){return new Set(rules.map(simpleRuleDomain).filter(Boolean));},
-    list(){return serial(async()=>{try{const rules=cache(await adguard.rules());await reconcile(rules);return listing(rules,false,null);}catch(error){return listing(db.getState('rulesCache',[]),true,error.message);}});},
+    list(){return serial(async()=>{try{const rules=cache(await resolver.rules());await reconcile(rules);return listing(rules,false,null);}catch(error){return listing(db.getState('rulesCache',[]),true,error.message);}});},
     add(domain,actor){return serial(()=>change('block',domain,null,actor));},
     remove(domain,rule,actor){return serial(()=>change('unblock',domain,rule,actor));},
     async close(){await queue;}

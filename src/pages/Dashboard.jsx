@@ -48,7 +48,7 @@ export default function Dashboard({ filters, onFilters, revision, blocked, admin
           </p> : null}
         </> : null}
       </Card>
-      <Card title="Aplicativos" subtitle={`Serviços conhecidos do AdGuard${when}.`} resource={insights} empty={data && data.apps.identified === 0 ? 'Nenhum aplicativo conhecido foi identificado neste período.' : null}>
+      <Card title="Aplicativos" subtitle={`Serviços conhecidos do resolvedor DNS${when}.`} resource={insights} empty={data && data.apps.identified === 0 ? 'Nenhum aplicativo conhecido foi identificado neste período.' : null}>
         {data ? <>
           <Donut title="Aplicativos mais usados" items={data.apps.items.map((item) => ({ key: item.id, label: item.name, value: item.queries, icon: item.icon }))} others={data.apps.others} total={data.apps.identified}/>
           <p className="insight-note"><span>{data.apps.identifiedPct.toLocaleString('pt-BR')}% das consultas foram identificadas como aplicativos.</span></p>

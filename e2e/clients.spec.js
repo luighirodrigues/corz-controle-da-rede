@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 
-// Last AdGuard collection: Ana queried 5 min before (active), Bruno 2 h 10 before, the TV two days before.
+// Last resolvedor DNS collection: Ana queried 5 min before (active), Bruno 2 h 10 before, the TV two days before.
 const SYNCED = '2026-11-05T21:00:00.000Z';
 const clients = [
   { id: '10.0.0.20', name: 'Ana', queries: 812, lastSeen: '2026-11-05T20:55:00.000Z' },
@@ -33,7 +33,7 @@ async function mock(page) {
     const client = q.get('client');
     const data = {
       '/api/session': { user: { id: 1, name: 'Leitor', role: 'viewer' } },
-      '/api/status': { adguard: { connected: true, protectionEnabled: true }, sync: { complete: true, lastSuccess: SYNCED } },
+      '/api/status': { resolver: { connected: true, protectionEnabled: true }, sync: { complete: true, lastSuccess: SYNCED } },
       '/api/clients': { items: clients },
       '/api/blocks': { items: [] },
       '/api/overview': { totals: { queries: 12, blocked: 1, domains: 1, clients: 1 }, series: [], topBlocked: [], topDomains: [] },

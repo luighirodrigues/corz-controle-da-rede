@@ -10,7 +10,7 @@ O usuário pediu que a aba "Por usuário", a que lista os domínios acessados po
 - **Linha do tempo compacta**, um dia por vez, escolhido numa faixa de dias.
 - **Domínios ocultos:** ficam fora do tempo ativo e da linha do tempo por padrão, com a mesma lista e o mesmo "Mostrar tudo" do dashboard.
 - **Bloco da linha do tempo:** passar o mouse ou focar mostra o horário e os 3 sites daquele trecho. O clique não muda os filtros.
-- **"Ativo agora":** último acesso há menos de 15 minutos, contado a partir da última coleta do AdGuard.
+- **"Ativo agora":** último acesso há menos de 15 minutos, contado a partir da última coleta do resolvedor DNS.
 - **LGPD:** já existe política escrita. A tela só mantém os avisos "estimado" e "consultas DNS, não visitas".
 - **Perfis:** o leitor vê tudo (rotas novas com `auth.requireUser`). Nada novo grava dados.
 
@@ -237,7 +237,7 @@ SVG feito à mão, como os outros gráficos.
 
 ## Limites
 
-- Uma pessoa com dois aparelhos aparece como dois usuários. Juntar exige o perfil por pessoa de `clients/add` no AdGuard (fora deste plano).
+- Uma pessoa com dois aparelhos aparece como dois usuários. Juntar exige o perfil por pessoa de `clients/add` no resolvedor DNS (fora deste plano).
 - IP dinâmico mistura pessoas. Depende da reserva de IP no DHCP do AR280.
 - O cache de DNS esconde parte do uso, então o tempo ativo tende a ficar abaixo do real.
-- "Ativo agora" e a linha do tempo só enxergam até a última coleta do AdGuard.
+- "Ativo agora" e a linha do tempo só enxergam até a última coleta do resolvedor DNS.

@@ -49,7 +49,7 @@ test('frontend handles empty charts, changes of filter and completed background 
       globalThis.fetch = async (path) => {
         let data;
         if (path.endsWith('/session')) data = { user: { id: 1, name: 'Admin', username: 'admin', role: 'admin' }, csrfToken: 'test', setupRequired: false };
-        else if (path.endsWith('/status')) data = { adguard: { connected: true, protectionEnabled: true }, sync: { running: !completed, complete: completed, lastSuccess: completed ? '2026-10-22T12:00:00Z' : null, gaps: [] }, retentionDays: 90 };
+        else if (path.endsWith('/status')) data = { resolver: { connected: true, protectionEnabled: true }, sync: { running: !completed, complete: completed, lastSuccess: completed ? '2026-10-22T12:00:00Z' : null, gaps: [] }, retentionDays: 90 };
         else if (path.includes('/overview?')) { overviewCalls++; data = { totals: { queries: completed ? 1 : 0, blocked: 0, domains: 0, clients: 0 }, series: [], topDomains: [], topBlocked: [] }; }
         else if (path.includes('/insights?')) data = { period: {}, window: null, sites: { items: [], others: 0, total: 0, hidden: { queries: 0, domains: 0, applied: true } }, apps: { items: [], others: 0, identified: 0, identifiedPct: 0 }, devices: [], heatmap: [] };
         else data = { items: [] };

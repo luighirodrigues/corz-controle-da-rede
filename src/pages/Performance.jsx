@@ -31,7 +31,7 @@ export default function Performance({ filters, onFilters, clients, revision }) {
           <section className="panel"><h2>Sites mais lentos de resolver</h2><p>Mínimo de 20 consultas sem cache.</p>{data.slowDomains.length ? <div className="table-scroll"><table className="data-table"><thead><tr><th>Site</th><th className="align-right">Média</th><th className="align-right">Consultas</th></tr></thead><tbody>{data.slowDomains.map((row) => <tr key={row.domain}><td><a href={`#site${queryString({ domain: row.domain, range: filters.range, ...(filters.range === 'custom' ? { from: filters.from, to: filters.to } : {}) })}`}>{row.domain}</a></td><td className="align-right numeric">{ms(row.avgMs)}</td><td className="align-right numeric">{number(row.queries)}</td></tr>)}</tbody></table></div> : <Empty title="Nenhum site com consultas suficientes" icon={Gauge}/>}</section>
         </div>
       </>}
-      <p className="performance-note">É o tempo que o AdGuard leva para resolver o nome do site. Não é o tempo de carregar a página nem a latência do link. Respostas do cache saem em menos de 1 ms.</p>
+      <p className="performance-note">É o tempo que o resolvedor DNS leva para resolver o nome do site. Não é o tempo de carregar a página nem a latência do link. Respostas do cache saem em menos de 1 ms.</p>
     </div> : null}
   </>;
 }

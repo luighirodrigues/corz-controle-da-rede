@@ -9,7 +9,7 @@ import { installAuthRoutes } from "./auth/routes.mjs";
 import { randomUUID } from "node:crypto";
 import { validateHiddenDomains } from "./insights.mjs";
 
-export function createApp({ config, db, adguard, sync, blocks }) {
+export function createApp({ config, db, resolver, sync, blocks }) {
   const app = express();
   app.set("trust proxy", config.trustedProxies ?? []);
   app.use((req, res, next) => {
@@ -69,12 +69,12 @@ export function createApp({ config, db, adguard, sync, blocks }) {
   api.use(auth.requireUser);
   api.get("/status", async (_req, res) => {
     let connection;
-    if (adguard.connectionStatus) {
-      adguard.refreshStatus();
-      connection = adguard.connectionStatus();
+    if (resolver.connectionStatus) {
+      resolver.refreshStatus();
+      connection = resolver.connectionStatus();
     } else {
       try {
-        const data = await adguard.status();
+        const data = await resolver.status();
         connection = {
           connected: true,
           version: data.version,
@@ -91,7 +91,7 @@ export function createApp({ config, db, adguard, sync, blocks }) {
       }
     }
     res.json({
-      adguard: connection,
+      resolver: connection,
       sync: sync.status(),
       retentionDays: config.retentionDays,
     });

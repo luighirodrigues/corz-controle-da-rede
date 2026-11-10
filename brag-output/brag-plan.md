@@ -1,7 +1,7 @@
 # Brag Plan: Corz — Controle da rede
 
 ## O que é
-Painel em português para consultar atividade DNS e administrar regras de domínio em uma instalação existente do AdGuard Home.
+Painel em português para consultar atividade DNS e administrar regras de domínio em uma instalação existente do resolvedor DNS.
 
 ## Ângulo e gancho
 Direção solicitada: “O que toda empresa precisa para manter a produtividade mesmo em tempos atuais”. Aproximação: produtividade pede clareza sobre a rede. O vídeo mostra como o Corz oferece informações e controles para apoiar decisões, sem prometer aumento de produtividade ou confundir consultas DNS com visitas.

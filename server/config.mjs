@@ -20,7 +20,7 @@ function privateAddress(host) {
 
 export function loadConfig(env = process.env) {
   env = { ...env };
-  for (const name of ["MFA_KEY", "ADGUARD_PASSWORD", "SETUP_TOKEN"])
+  for (const name of ["MFA_KEY", "RESOLVER_PASSWORD", "SETUP_TOKEN"])
     if (env[`${name}_FILE`])
       env[name] = readFileSync(env[`${name}_FILE`], "utf8").trim();
   const integer = (name, fallback, min, max) => {
@@ -66,15 +66,15 @@ export function loadConfig(env = process.env) {
   const host = env.HOST ?? "127.0.0.1";
   if (!isIP(host) && host !== "localhost")
     throw new Error("HOST deve ser IP ou localhost.");
-  const adguardUsername = env.ADGUARD_USERNAME,
-    adguardPassword = env.ADGUARD_PASSWORD;
+  const resolverUsername = env.RESOLVER_USERNAME,
+    resolverPassword = env.RESOLVER_PASSWORD;
   if (
-    !adguardUsername ||
-    !adguardPassword ||
-    /[\r\n:]/.test(adguardUsername) ||
-    /[\r\n]/.test(adguardPassword)
+    !resolverUsername ||
+    !resolverPassword ||
+    /[\r\n:]/.test(resolverUsername) ||
+    /[\r\n]/.test(resolverPassword)
   )
-    throw new Error("Configure ADGUARD_USERNAME e ADGUARD_PASSWORD.");
+    throw new Error("Configure RESOLVER_USERNAME e RESOLVER_PASSWORD.");
   const setupToken = env.SETUP_TOKEN;
   if (
     nodeEnv !== "production" &&
@@ -86,21 +86,21 @@ export function loadConfig(env = process.env) {
   const dbPath =
     env.DB_PATH ?? resolve(homedir(), ".corz-private", "corz.sqlite");
   if (!dbPath || dbPath.includes("\0")) throw new Error("DB_PATH inválido.");
-  const adguardUrl = url("ADGUARD_URL", undefined),
-    adguardHost = new URL(adguardUrl).hostname;
+  const resolverUrl = url("RESOLVER_URL", undefined),
+    resolverHost = new URL(resolverUrl).hostname;
   if (nodeEnv === "production" && !appOrigin.startsWith("https:"))
     throw new Error("APP_ORIGIN exige HTTPS em produção.");
   if (
     nodeEnv === "production" &&
-    !adguardUrl.startsWith("https:") &&
+    !resolverUrl.startsWith("https:") &&
     !(
-      env.ADGUARD_LOOPBACK_TUNNEL === "true" &&
-      ["127.0.0.1", "[::1]"].includes(adguardHost)
+      env.RESOLVER_LOOPBACK_TUNNEL === "true" &&
+      ["127.0.0.1", "[::1]"].includes(resolverHost)
     ) &&
-    !(env.ADGUARD_PRIVATE_HTTP === "true" && privateAddress(adguardHost))
+    !(env.RESOLVER_PRIVATE_HTTP === "true" && privateAddress(resolverHost))
   )
     throw new Error(
-      "ADGUARD_URL exige HTTPS, túnel loopback ou ADGUARD_PRIVATE_HTTP=true com IP privado.",
+      "RESOLVER_URL exige HTTPS, túnel loopback ou RESOLVER_PRIVATE_HTTP=true com IP privado.",
     );
   const mfaKey = env.MFA_KEY;
   if (!mfaKey || Buffer.from(mfaKey, "base64").length !== 32)
@@ -116,9 +116,9 @@ export function loadConfig(env = process.env) {
     host,
     appOrigin,
     cookieSecure,
-    adguardUrl,
-    adguardUsername,
-    adguardPassword,
+    resolverUrl,
+    resolverUsername,
+    resolverPassword,
     setupToken,
     dbPath: resolve(dbPath),
     syncIntervalSeconds: integer("SYNC_INTERVAL_SECONDS", 30, 5, 86400),

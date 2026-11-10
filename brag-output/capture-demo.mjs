@@ -22,7 +22,7 @@ await page.route('**/api/**', async (route) => {
   const method = route.request().method();
   let data;
   if (path === '/session') data = { user: { name: 'Equipe Exemplo', role: 'admin' }, csrfToken: 'demo' };
-  else if (path === '/status') data = { adguard: { connected: true, protectionEnabled: true }, sync: { complete: true, running: false, lastSuccess: when, gaps: [] }, retentionDays: 90 };
+  else if (path === '/status') data = { resolver: { connected: true, protectionEnabled: true }, sync: { complete: true, running: false, lastSuccess: when, gaps: [] }, retentionDays: 90 };
   else if (path === '/clients') data = { items: [{ id: 'estacao-01', name: 'Estação 01' }, { id: 'estacao-02', name: 'Estação 02' }, { id: 'notebook-01', name: 'Notebook 01' }] };
   else if (path === '/blocks' && method === 'POST') { blockConfirmed = true; data = { confirmed: true }; }
   else if (path === '/blocks') data = { items: blockConfirmed ? [{ domain: 'midia.example', rule: '||midia.example^', createdBy: 'Equipe Exemplo', createdAt: when }] : [], stale: false };

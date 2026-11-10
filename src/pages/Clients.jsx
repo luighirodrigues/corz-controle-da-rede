@@ -95,7 +95,7 @@ export default function Clients(props) {
             </p> : null}
           </> : null}
         </Card>
-        <Card title="Aplicativos" subtitle={`Serviços conhecidos do AdGuard${when}.`} resource={insights} empty={data && data.apps.identified === 0 ? 'Nenhum aplicativo conhecido foi identificado neste período.' : null}>
+        <Card title="Aplicativos" subtitle={`Serviços conhecidos do resolvedor DNS${when}.`} resource={insights} empty={data && data.apps.identified === 0 ? 'Nenhum aplicativo conhecido foi identificado neste período.' : null}>
           {data ? <>
             <Donut title="Aplicativos mais usados" items={data.apps.items.map((item) => ({ key: item.id, label: item.name, value: item.queries, icon: item.icon }))} others={data.apps.others} total={data.apps.identified}/>
             <p className="insight-note"><span>{data.apps.identifiedPct.toLocaleString('pt-BR')}% das consultas foram identificadas como aplicativos.</span></p>
@@ -114,6 +114,6 @@ export default function Clients(props) {
       <Overview {...props} filters={tableFilters} onFilters={onFilters} showFilters={false} showMetrics={false}/>
     </> : clientsLoading && !clients.length ? <section className="panel"><Loading label="Carregando dispositivos…"/></section>
       : clients.length ? <RecentUsers clients={clients} reference={reference} onPick={pickClient}/>
-        : <section className="panel"><Empty icon={Monitor} title="Nenhum dispositivo encontrado">Os dispositivos aparecerão aqui quando forem identificados pelo AdGuard.</Empty></section>}
+        : <section className="panel"><Empty icon={Monitor} title="Nenhum dispositivo encontrado">Os dispositivos aparecerão aqui quando forem identificados pelo resolvedor DNS.</Empty></section>}
   </>;
 }

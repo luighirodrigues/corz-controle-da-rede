@@ -9,7 +9,7 @@ services:
       PORT: 3080
       DB_PATH: /var/lib/corz/corz.sqlite
       MFA_KEY_FILE: /run/secrets/mfa_key
-      ADGUARD_PASSWORD_FILE: /run/secrets/adguard_password
+      RESOLVER_PASSWORD_FILE: /run/secrets/resolver_password
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -18,7 +18,7 @@ services:
     cpus: 1.0
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m,mode=700,uid=1000,gid=1000
-    secrets: [mfa_key,adguard_password]
+    secrets: [mfa_key,resolver_password]
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${PANEL_PORT:-3080}:3080"
     volumes:
@@ -31,5 +31,5 @@ volumes:
 secrets:
   mfa_key:
     file: ${MFA_KEY_HOST_FILE:?Defina arquivo privado da chave MFA}
-  adguard_password:
-    file: ${ADGUARD_PASSWORD_HOST_FILE:?Defina arquivo privado da senha AdGuard}
+  resolver_password:
+    file: ${RESOLVER_PASSWORD_HOST_FILE:?Defina arquivo privado da senha resolvedor DNS}

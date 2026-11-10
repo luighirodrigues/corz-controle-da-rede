@@ -66,18 +66,18 @@ Aceite: nenhuma fixture sensível é recuperável em nenhum modo; produção rec
 
 ## Tarefa 2 — Transporte e segredos (P0)
 
-Arquivos: server/config.mjs, server/adguard.mjs, compose.yaml, .env.example, scripts/backup.mjs, README.md; criar deploy/README.md e configuração de proxy apropriada ao host escolhido.
+Arquivos: server/config.mjs, server/resolver.mjs, compose.yaml, .env.example, scripts/backup.mjs, README.md; criar deploy/README.md e configuração de proxy apropriada ao host escolhido.
 
-- [ ] Testar rejeição de APP_ORIGIN HTTP em produção, COOKIE_SECURE=false, URL AdGuard remota HTTP e certificado inválido.
+- [ ] Testar rejeição de APP_ORIGIN HTTP em produção, COOKIE_SECURE=false, URL resolvedor DNS remota HTTP e certificado inválido.
 - [ ] Terminar HTTPS em proxy com certificado confiável pelos dispositivos; expor só nas interfaces internas/VPN. Certificado de CA interna é aceitável se instalado e validado.
-- [ ] Configurar HTTPS do AdGuard com validação de certificado. Alternativa permitida: túnel autenticado com endpoint HTTP estritamente loopback, documentação do caminho e teste do isolamento; não permitir um simples flag genérico para ignorar TLS.
+- [ ] Configurar HTTPS do resolvedor DNS com validação de certificado. Alternativa permitida: túnel autenticado com endpoint HTTP estritamente loopback, documentação do caminho e teste do isolamento; não permitir um simples flag genérico para ignorar TLS.
 - [ ] Configurar apenas proxies confiáveis por endereço; substituir headers recebidos do cliente; bloquear acesso direto ao Node. Testar spoofing de X-Forwarded-For/Proto.
 - [ ] Conta de serviço dedicada, código somente leitura e volume de dados acessível apenas à conta e administradores. Windows: revisar ACLs reais e herança; Linux: dono e modos restritos, incluindo WAL, SHM e backups. Não remover acessos antes de garantir a operação/recuperação administrativa.
 - [ ] Ler segredos de arquivos protegidos ou mecanismo de secrets do host; .env apenas se privado. Chave de criptografia MFA fora do banco e do backup de dados; plano separado de guarda/rotação da chave.
 - [ ] Após provisionar acesso de recuperação validado, eliminar a cópia desnecessária de senha em .local-access.md. Preparar rotação das credenciais existentes e revogação das sessões no corte de produção; não apagar o único acesso administrativo antes disso.
-- [ ] Testar autenticação no proxy real e o caminho até AdGuard sem enviar credenciais a destinos externos de teste.
+- [ ] Testar autenticação no proxy real e o caminho até resolvedor DNS sem enviar credenciais a destinos externos de teste.
 
-Aceite: navegador → proxy e servidor → AdGuard protegidos; cliente comum não alcança porta do Node; conta local sem privilégio não lê nem altera segredos/banco.
+Aceite: navegador → proxy e servidor → resolvedor DNS protegidos; cliente comum não alcança porta do Node; conta local sem privilégio não lê nem altera segredos/banco.
 
 ## Tarefa 3 — Esquema e componentes de autenticação (P0)
 
@@ -144,9 +144,9 @@ Aceite: matriz de permissões totalmente testada; evento crítico possui trilha;
 
 ## Tarefa 7 — Disponibilidade, backup e operação (P0/P1)
 
-Arquivos: server/db.mjs, server/adguard.mjs, scripts/backup.mjs, compose.yaml, README.md; criar tests/adguard-limits.test.mjs, scripts/restore-check.mjs e procedimento de resposta a incidentes.
+Arquivos: server/db.mjs, server/resolver.mjs, scripts/backup.mjs, compose.yaml, README.md; criar tests/resolver-limits.test.mjs, scripts/restore-check.mjs e procedimento de resposta a incidentes.
 
-- [ ] Aplicar limite progressivo de bytes à resposta AdGuard, abortando a leitura antes de exceder 20 MB; testar streaming grande, lento, truncado e JSON inválido. Manter timeout, redirects proibidos e destino configurado.
+- [ ] Aplicar limite progressivo de bytes à resposta resolvedor DNS, abortando a leitura antes de exceder 20 MB; testar streaming grande, lento, truncado e JSON inválido. Manter timeout, redirects proibidos e destino configurado.
 - [ ] Levar busca/paginação para SQL com índices adequados, evitando materializar todos os domínios no Node. Limitar custo dos períodos/consultas e medir com dados sintéticos equivalentes à retenção esperada.
 - [ ] Definir volumes e limites CPU/memória; container sem root, filesystem de código readonly, sem privilégios adicionais, diretórios de escrita explicitamente mapeados. Garantir que o tratamento de falhas não abra acesso.
 - [ ] Backups consistentes com SQLite WAL, criptografados e com destino externo; chave de MFA/backup guardada separadamente com cópia de recuperação controlada.
@@ -160,12 +160,12 @@ Aceite: restauração demonstrada, limites medidos sob carga esperada e alerta d
 ## Tarefa 8 — Homologação e entrada em produção (gate)
 
 - [ ] Criar homologação com o mesmo proxy, TLS e modelo de armazenamento, sem credenciais/histórico reais nos testes automatizados.
-- [ ] Executar `npm ci`, `npm run build`, `npm test`, `npx playwright test e2e/auth-security.spec.js` e testes de autorização, recuperação e exposição. Conservar os testes visuais existentes; rodar mutações de integração só contra AdGuard de teste.
+- [ ] Executar `npm ci`, `npm run build`, `npm test`, `npx playwright test e2e/auth-security.spec.js` e testes de autorização, recuperação e exposição. Conservar os testes visuais existentes; rodar mutações de integração só contra resolvedor DNS de teste.
 - [ ] Executar `npm audit --omit=dev` e auditoria completa; escanear a imagem final. Revisar aplicabilidade de achados, não dispensar Node/OS porque npm passou.
 - [ ] Fazer DAST em homologação: arquivos, sessão, CSRF, replay MFA, recuperação, IDOR, redirecionamento, headers e HTTPS; nenhum teste de carga no ambiente real.
 - [ ] Verificar por outro dispositivo interno que apenas o proxy é acessível e que origem fora da rede/VPN não chega ao painel; registrar evidência do firewall.
 - [ ] Preparar backup e restauração antes da migração. Janela de manutenção; revogar sessões antigas; ativar administradores com MFA; validar recuperação; migrar demais contas como pendentes, sem bypass de MFA para usuários antigos.
-- [ ] Trocar credenciais previamente mantidas em texto claro e credenciais AdGuard no corte coordenado, após testar o novo caminho. Interromper se integração ou recuperação falhar.
+- [ ] Trocar credenciais previamente mantidas em texto claro e credenciais resolvedor DNS no corte coordenado, após testar o novo caminho. Interromper se integração ou recuperação falhar.
 - [ ] Rollback retorna a uma versão endurecida compatível com o banco restaurado e mantém a exposição externa fechada. Nunca reabrir dev para recuperar serviço.
 - [ ] Obter aceite do responsável por operação após registrar testes e riscos residuais. Plano não equivale a autorização automática para publicar, trocar credenciais ou alterar firewall.
 

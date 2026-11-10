@@ -1,6 +1,6 @@
 # Corz · Controle da rede
 
-Painel React/Express em português para consultar DNS e gerenciar regras de uma instalação existente do AdGuard Home. Consultas DNS não equivalem a visitas. O painel não modifica DHCP, firewall nem NTP.
+Painel React/Express em português para consultar DNS e gerenciar regras de uma instalação existente do resolvedor DNS. Consultas DNS não equivalem a visitas. O painel não modifica DHCP, firewall nem NTP.
 
 Login próprio com senha e MFA TOTP opcional por conta. Administrador gerencia rede/contas e lê auditoria; leitor da rede consulta **todos os dispositivos**, sem alterar regras. O filtro por dispositivo não isola contas individuais: não forneça esse perfil a funcionários que devam enxergar somente seus próprios dispositivos.
 
@@ -13,7 +13,7 @@ npm ci
 npm run build
 ```
 
-Prepare configuração a partir de `.env.example`, com caminhos privados fora do código. Produção exige HTTPS no navegador, cookie seguro e HTTPS validado até o AdGuard (ou túnel autenticado estritamente loopback). Node deve ser acessível somente ao proxy interno/VPN. Veja [instalação segura](deploy/README.md) e [operações](docs/operacao-seguranca.md).
+Prepare configuração a partir de `.env.example`, com caminhos privados fora do código. Produção exige HTTPS no navegador, cookie seguro e HTTPS validado até o resolvedor DNS (ou túnel autenticado estritamente loopback). Node deve ser acessível somente ao proxy interno/VPN. Veja [instalação segura](deploy/README.md) e [operações](docs/operacao-seguranca.md).
 
 Primeiro administrador em terminal local privado, com `DB_PATH` explícito e sem senha nos argumentos:
 
@@ -34,9 +34,9 @@ Desenvolvimento isolado: `NODE_ENV=development`, `APP_ORIGIN=http://localhost:30
 | `HOST`, `PORT` | Loopback e 3080 por padrão; Compose publica loopback. |
 | `COOKIE_SECURE` | Deve corresponder ao HTTPS da origem. |
 | `TRUSTED_PROXIES` | IPs explícitos separados por vírgula; vazio não confia em headers encaminhados. |
-| `ADGUARD_URL` | URL sem `/control`, certificado válido e redirects proibidos. |
-| `ADGUARD_PRIVATE_HTTP` | `true` aceita HTTP em produção somente com IP privado literal (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7) alcançado por VPN. Senha AdGuard e consultas trafegam sem TLS nos trechos de rede local. |
-| `ADGUARD_USERNAME`, `ADGUARD_PASSWORD_FILE` | Conta dedicada e arquivo privado da senha; variável direta também é aceita. |
+| `RESOLVER_URL` | URL sem `/control`, certificado válido e redirects proibidos. |
+| `RESOLVER_PRIVATE_HTTP` | `true` aceita HTTP em produção somente com IP privado literal (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7) alcançado por VPN. Senha resolvedor DNS e consultas trafegam sem TLS nos trechos de rede local. |
+| `RESOLVER_USERNAME`, `RESOLVER_PASSWORD_FILE` | Conta dedicada e arquivo privado da senha; variável direta também é aceita. |
 | `MFA_KEY_FILE` | Chave base64 de 32 bytes, separada do SQLite/backups; `MFA_KEY` também é aceita. |
 | `DB_PATH` | Caminho privado, padrão `~/.corz-private/corz.sqlite`. |
 | `SYNC_INTERVAL_SECONDS`, `RETENTION_DAYS` | Padrões 30 segundos e 90 dias. |
@@ -57,9 +57,9 @@ Backup usa API SQLite, inclui WAL confirmado e cifra AES-256-GCM. Restauração 
 
 ## Dados e limites
 
-Agrupamento por domínio registrável com `tldts`, datas em `America/Sao_Paulo` e datas personalizadas inclusivas. Busca/paginação SQL e períodos até 366 dias. Respostas AdGuard limitadas progressivamente a 20 MB com timeout. Coleta usa paginação ancorada/checkpoints/sobreposição; rotação ou alterações retroativas podem causar lacunas. A interface mostra cobertura/erros.
+Agrupamento por domínio registrável com `tldts`, datas em `America/Sao_Paulo` e datas personalizadas inclusivas. Busca/paginação SQL e períodos até 366 dias. Respostas resolvedor DNS limitadas progressivamente a 20 MB com timeout. Coleta usa paginação ancorada/checkpoints/sobreposição; rotação ou alterações retroativas podem causar lacunas. A interface mostra cobertura/erros.
 
-Falha do AdGuard preserva leitura do histórico; regras em cache são marcadas desatualizadas. Gravações preservam regras externas e aguardam convergência: HTTP 200 isolado não comprova efeito. Evite edição simultânea na interface nativa. Só regras globais simples são editáveis; retirar uma não remove bloqueios de outras listas.
+Falha do resolvedor DNS preserva leitura do histórico; regras em cache são marcadas desatualizadas. Gravações preservam regras externas e aguardam convergência: HTTP 200 isolado não comprova efeito. Evite edição simultânea na interface nativa. Só regras globais simples são editáveis; retirar uma não remove bloqueios de outras listas.
 
 ## Verificação
 
@@ -72,4 +72,4 @@ npm audit --omit=dev
 node scripts/benchmark-passwords.mjs
 ```
 
-Testes de segurança usam SQLite temporário, dados sintéticos e AdGuard simulado em loopback, sem `.env`. Testes históricos `E2E_LIVE` são opt-in e devem apontar somente a homologação. Código pronto não libera implantação: certificados, firewall, ACLs, alertas recebidos, backup externo e carga esperada devem passar pelo [gate operacional](docs/operacao-seguranca.md).
+Testes de segurança usam SQLite temporário, dados sintéticos e resolvedor DNS simulado em loopback, sem `.env`. Testes históricos `E2E_LIVE` são opt-in e devem apontar somente a homologação. Código pronto não libera implantação: certificados, firewall, ACLs, alertas recebidos, backup externo e carga esperada devem passar pelo [gate operacional](docs/operacao-seguranca.md).
