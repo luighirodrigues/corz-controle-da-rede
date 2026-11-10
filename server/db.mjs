@@ -62,6 +62,31 @@ export function openDatabase(path) {
     if(window){where+=window.start<window.end?` AND (${minuteOfDay}>=? AND ${minuteOfDay}<?)`:` AND (${minuteOfDay}>=? OR ${minuteOfDay}<?)`;args.push(window.start,window.end);}
     return {...bounds,args,where,hours:window?.label??null};
   };
+  const own=(map,key)=>Object.hasOwn(map,key)?map[key]:undefined;
+  /** One read of the aliases and the resolver directory; priority: alias > resolver name > query client_name > IP. */
+  const names=()=>{const aliases=getState('clientAliases',{}),directory=getState('clientDirectory',{});return (id,queryName)=>own(aliases,id)||own(directory,id)||queryName||id;};
+  const MAX_ALIASES=2000,MAX_ALIAS_LENGTH=64;
+  const cleanAlias=name=>{
+    if(name===null)return '';
+    if(typeof name!=='string')throw badRequest('Informe um nome válido.');
+    const clean=name.replace(/\s+/g,' ').trim();
+    if(/[\p{Cc}\p{Cf}]/u.test(clean))throw badRequest('O nome tem caracteres não permitidos.');
+    if([...clean].length>MAX_ALIAS_LENGTH)throw badRequest(`O nome pode ter no máximo ${MAX_ALIAS_LENGTH} caracteres.`);
+    return clean;
+  };
+  const setClientAlias=(client,name)=>{
+    if(typeof client!=='string'||client.length<1||client.length>256)throw badRequest('Dispositivo não encontrado.');
+    const clean=cleanAlias(name);
+    return tx(()=>{
+      const aliases=new Map(Object.entries(getState('clientAliases',{})));
+      const known=aliases.has(client)||Object.hasOwn(getState('clientDirectory',{}),client)||sql.prepare('SELECT 1 FROM queries WHERE client=? LIMIT 1').get(client)!==undefined;
+      if(!known)throw badRequest('Dispositivo não encontrado.');
+      if(clean){if(!aliases.has(client)&&aliases.size>=MAX_ALIASES)throw badRequest(`Limite de ${MAX_ALIASES} nomes atingido.`);aliases.set(client,clean);}
+      else aliases.delete(client);
+      setState('clientAliases',Object.fromEntries(aliases));
+      return {client,alias:clean||null};
+    });
+  };
   const groupRows=(where,args,order='queries DESC,domain ASC',suffix='')=>sql.prepare(`SELECT domain,COUNT(*) queries,SUM(blocked) blocked,MAX(time_ms) lastMs FROM queries WHERE ${where} AND domain IS NOT NULL GROUP BY domain ORDER BY ${order} ${suffix}`).all(...args).map(row=>({domain:row.domain,queries:row.queries,blocked:row.blocked,lastSeen:new Date(row.lastMs).toISOString()}));
   const overview=(filters={},now=new Date())=>{
     const {where,args,from,to}=filter(filters,now);
@@ -79,8 +104,8 @@ export function openDatabase(path) {
   };
   const siteClients=(filters={},now=new Date())=>{
     const domain=filters.domain;if(typeof domain!=='string'||domain.length<1||domain.length>253||domain!==domain.toLowerCase())throw badRequest('Site inválido.');
-    const {where,args,from,to}=filter({...filters,client:undefined},now);const directory=getState('clientDirectory',{});
-    const items=sql.prepare(`SELECT client,MAX(client_name) name,COUNT(*) queries,SUM(blocked) blocked,MAX(time_ms) lastMs FROM queries WHERE ${where} AND domain=? GROUP BY client ORDER BY queries DESC,client ASC LIMIT 500`).all(...args,domain).map(row=>({id:row.client,name:directory[row.client]||row.name||row.client,queries:row.queries,blocked:row.blocked,lastSeen:new Date(row.lastMs).toISOString()}));
+    const {where,args,from,to}=filter({...filters,client:undefined},now);const nameOf=names();
+    const items=sql.prepare(`SELECT client,MAX(client_name) name,COUNT(*) queries,SUM(blocked) blocked,MAX(time_ms) lastMs FROM queries WHERE ${where} AND domain=? GROUP BY client ORDER BY queries DESC,client ASC LIMIT 500`).all(...args,domain).map(row=>({id:row.client,name:nameOf(row.client,row.name),queries:row.queries,blocked:row.blocked,lastSeen:new Date(row.lastMs).toISOString()}));
     const totals=sql.prepare(`SELECT COUNT(*) queries,COALESCE(SUM(blocked),0) blocked,COUNT(DISTINCT client) clients FROM queries WHERE ${where} AND domain=?`).get(...args,domain);
     return {domain,items,totals,period:{from:new Date(from).toISOString(),to:new Date(to).toISOString()}};
   };
@@ -92,16 +117,24 @@ export function openDatabase(path) {
     const result=insertRow.run(row.identity,row.occurrence,row.preciseTime,row.timeMs,row.domain,row.hostname,row.client,row.clientName,row.blocked?1:0,row.reason,elapsed,cached,upstream);
     if(Number(result.changes)===0&&(elapsed!==null||cached!==null||upstream!==null))fillRow.run(elapsed,cached,upstream,row.identity,row.occurrence);
     return result;}};
-  const {insights,latency,hiddenDomains,clientActivity,clientDay}=createInsights({sql,filter,getState});
+  const {insights,latency,hiddenDomains,clientActivity,clientDay}=createInsights({sql,filter,getState,names});
   return {sql,tx,getState,setState,overview,domains,siteClients,insights,latency,hiddenDomains,clientActivity,clientDay,
     setHiddenDomains(items){setState('hiddenDomains',items);return items;},
+    setClientAlias,
     importPage(rows,checkpoint){return tx(()=>{let count=0;for(const row of rows)count+=Number(insert.run(row).changes);setState('syncCheckpoint',checkpoint);return count;});},
     beginStage(){tx(()=>{sql.prepare('DELETE FROM sync_staging').run();setState('syncCheckpoint',{offset:0,completed:false});});},
     stageOccurrences(identity){return sql.prepare("SELECT COUNT(*) n FROM sync_staging WHERE json_extract(payload,'$.identity')=?").get(identity).n;},
     stagePage(rows,checkpoint){tx(()=>{const stage=sql.prepare('INSERT INTO sync_staging(payload) VALUES(?)');for(const row of rows)stage.run(JSON.stringify(row));setState('syncCheckpoint',checkpoint);});},
     commitStage(checkpoint,syncState,cutoff=-Infinity,extraState={}){return tx(()=>{let count=0;for(const {payload} of sql.prepare('SELECT payload FROM sync_staging ORDER BY position').iterate()){const row=JSON.parse(payload);if(row.timeMs>=cutoff)count+=Number(insert.run(row).changes);}sql.prepare('DELETE FROM sync_staging').run();setState('syncCheckpoint',checkpoint);setState('sync',syncState);for(const [key,value] of Object.entries(extraState))setState(key,value);return count;});},
     retain(cutoff){sql.prepare('DELETE FROM queries WHERE time_ms<?').run(cutoff);sql.prepare('DELETE FROM sessions WHERE expires_at<?').run(Date.now());},
-    clients(){const directory=getState('clientDirectory',{});const clients=new Map(Object.entries(directory).map(([id,name])=>[id,{id,name:name||id,queries:0,lastSeen:null}]));for(const row of sql.prepare('SELECT client AS id,MAX(client_name) AS name,COUNT(*) AS queries,MAX(time_ms) AS lastMs FROM queries GROUP BY client').all())clients.set(row.id,{id:row.id,name:directory[row.id]||row.name||row.id,queries:row.queries,lastSeen:new Date(row.lastMs).toISOString()});return [...clients.values()].sort((a,b)=>b.queries-a.queries||a.id.localeCompare(b.id));},
+    clients(){
+      const aliases=getState('clientAliases',{}),directory=getState('clientDirectory',{}),nameOf=names();
+      const entry=(id,queryName,queries,lastMs)=>({id,name:nameOf(id,queryName),alias:own(aliases,id)||null,originalName:own(directory,id)||queryName||null,queries,lastSeen:lastMs==null?null:new Date(lastMs).toISOString()});
+      const clients=new Map();
+      for(const id of [...Object.keys(directory),...Object.keys(aliases)])clients.set(id,entry(id,null,0,null));
+      for(const row of sql.prepare('SELECT client AS id,MAX(client_name) AS name,COUNT(*) AS queries,MAX(time_ms) AS lastMs FROM queries GROUP BY client').all())clients.set(row.id,entry(row.id,row.name,row.queries,row.lastMs));
+      return [...clients.values()].sort((a,b)=>b.queries-a.queries||a.id.localeCompare(b.id));
+    },
     coverage(){return sql.prepare('SELECT COUNT(*) importedCount,MIN(time_ms) oldestMs,MAX(time_ms) latestMs FROM queries').get();},
     audit(){return sql.prepare('SELECT id,action,domain,actor,status,created_at AS createdAt,detail FROM audit ORDER BY id DESC LIMIT 50').all();},
     close(){sql.close();}};

@@ -302,6 +302,7 @@ input::placeholder { color: var(--secondary); opacity: 1; }
 .form-stack .field-hint { display: block; font-size: 11px; line-height: 1.7; font-weight: 400; color: var(--secondary); }
 .form-stack .alert { margin: 0; }
 .form-stack .modal-actions { margin-top: 4px; }
+.alias-remove { margin-right: auto; }
 .form-stack .hint { margin: 0; }
 .standalone-hint { font-size: 11px; line-height: 1.7; color: var(--secondary); margin-top: -11px; }
 .password-field { position: relative; }

@@ -113,6 +113,11 @@ export function createApp({ config, db, resolver, sync, blocks }) {
     audit(req, "hidden.update");
     res.json({ items });
   });
+  api.put("/client-alias", auth.requireAdmin, (req, res) => {
+    const result = db.setClientAlias(req.body?.client, req.body?.name);
+    audit(req, "client.alias");
+    res.json(result);
+  });
   api.get("/domains", (req, res) => {
     const result = db.domains(req.query);
     const rules = db.getState("rulesCache", []);

@@ -135,7 +135,7 @@ test('clients() reports lastSeen, null for devices only in the directory', (t) =
   db.setState('clientDirectory', { '10.0.0.9': 'TV' });
   const items = db.clients();
   assert.equal(items.find((item) => item.id === ANA).lastSeen, '2026-11-05T16:00:00.000Z');
-  assert.deepEqual(items.find((item) => item.id === '10.0.0.9'), { id: '10.0.0.9', name: 'TV', queries: 0, lastSeen: null });
+  assert.deepEqual(items.find((item) => item.id === '10.0.0.9'), { id: '10.0.0.9', name: 'TV', alias: null, originalName: 'TV', queries: 0, lastSeen: null });
 });
 
 test('GET /api/client-activity and /api/client-day need a session and work for viewers', async (t) => {

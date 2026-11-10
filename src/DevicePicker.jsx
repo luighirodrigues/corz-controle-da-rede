@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { ChevronDown, Monitor, Search, X } from 'lucide-react';
+import { ChevronDown, Monitor, Pencil, Search, X } from 'lucide-react';
 import { presence } from './api';
 
 const plain = (text) => String(text ?? '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
@@ -28,7 +28,7 @@ export function Presence({ client, reference }) {
  * Searchable user picker (WAI-ARIA combobox with listbox popup).
  * The button opens the list; the search field inside is the combobox. `reference` = last collection time (ms).
  */
-export default function DevicePicker({ clients, value, onChange, reference, loading = false }) {
+export default function DevicePicker({ clients, value, onChange, reference, loading = false, onRename }) {
   const id = useId();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -37,7 +37,7 @@ export default function DevicePicker({ clients, value, onChange, reference, load
   const selected = clients.find((client) => client.id === value);
   const options = useMemo(() => {
     const needle = plain(query.trim());
-    return sortByRecent(clients).filter((client) => !needle || plain(client.name).includes(needle) || plain(client.id).includes(needle));
+    return sortByRecent(clients).filter((client) => !needle || plain(client.name).includes(needle) || plain(client.originalName).includes(needle) || plain(client.id).includes(needle));
   }, [clients, query]);
 
   function close(restoreFocus = true) { setOpen(false); setQuery(''); if (restoreFocus) button.current?.focus(); }
@@ -81,6 +81,7 @@ export default function DevicePicker({ clients, value, onChange, reference, load
         </> : <span className="device-main"><strong className="device-placeholder">{loading && !clients.length ? 'Carregando usuários…' : 'Escolha um usuário'}</strong></span>}
         <ChevronDown size={16} className="device-chevron" aria-hidden="true"/>
       </button>
+      {selected && onRename ? <button type="button" className="icon-button" aria-label={`Dar nome a ${selected.name}`} title="Dar nome" onClick={onRename}><Pencil size={16}/></button> : null}
       {selected ? <button type="button" className="icon-button" aria-label="Limpar usuário" title="Limpar usuário" onClick={() => { onChange(''); button.current?.focus(); }}><X size={16}/></button> : null}
     </div>
     {open ? <div className="device-popup" id={`${id}-popup`}>

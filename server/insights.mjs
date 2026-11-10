@@ -49,7 +49,7 @@ export function matchService(hostname,catalog){
 const round=(value,digits=2)=>value===null||value===undefined?null:Math.round(value*10**digits)/10**digits;
 const iso=ms=>new Date(ms).toISOString();
 
-export function createInsights({sql,filter,getState}){
+export function createInsights({sql,filter,getState,names}){
   const hiddenDomains=()=>getState('hiddenDomains',null)??[...DEFAULT_HIDDEN_DOMAINS];
   const bounds=(filters,now)=>{const base=filter(filters,now);return {...base,period:{from:iso(base.from),to:iso(base.to)}};};
 
@@ -69,8 +69,8 @@ export function createInsights({sql,filter,getState}){
     const siteItems=top([...perDomain].map(([domain,queries])=>({domain,queries})),5);
     const appItems=top([...perApp.values()],5).map(item=>({...item,icon:catalog.icons?.[item.id]?`data:image/svg+xml;base64,${catalog.icons[item.id]}`:null}));
     const sum=items=>items.reduce((value,item)=>value+item.queries,0);
-    const directory=getState('clientDirectory',{});
-    const devices=sql.prepare(`SELECT client id,MAX(client_name) name,COUNT(*) queries,COALESCE(SUM(blocked),0) blocked FROM queries WHERE ${where} GROUP BY client ORDER BY queries DESC,client ASC LIMIT 10`).all(...args).map(row=>({id:row.id,name:directory[row.id]||row.name||row.id,queries:row.queries,blocked:row.blocked}));
+    const nameOf=names();
+    const devices=sql.prepare(`SELECT client id,MAX(client_name) name,COUNT(*) queries,COALESCE(SUM(blocked),0) blocked FROM queries WHERE ${where} GROUP BY client ORDER BY queries DESC,client ASC LIMIT 10`).all(...args).map(row=>({id:row.id,name:nameOf(row.id,row.name),queries:row.queries,blocked:row.blocked}));
     // The heatmap shows whole days, so it ignores the time-of-day window.
     const day=bounds({...filters,hourFrom:undefined,hourTo:undefined},now);
     const heatmap=sql.prepare(`SELECT ((time_ms-10800000)/86400000+4)%7 weekday,((time_ms-10800000)/3600000)%24 hour,COUNT(*) queries FROM queries WHERE ${day.where} GROUP BY 1,2 ORDER BY 1,2`).all(...day.args).map(row=>({weekday:row.weekday,hour:row.hour,queries:row.queries}));

@@ -3,6 +3,7 @@ import { Activity, CalendarDays, Clock, Monitor, ShieldBan } from 'lucide-react'
 import { duration, number, queryString } from '../api';
 import { useResource } from '../hooks';
 import { Card, Empty, ErrorBox, Filters, Loading, hoursValid } from '../components';
+import AliasDialog from '../AliasDialog';
 import DevicePicker, { Avatar, Presence, sortByRecent } from '../DevicePicker';
 import DayStrip, { dayNames } from '../DayStrip';
 import Donut from '../charts/Donut';
@@ -37,9 +38,11 @@ const metrics = [
 ];
 
 export default function Clients(props) {
-  const { filters, onFilters, clients, clientsLoading, revision, syncedAt } = props;
+  const { filters, onFilters, clients, clientsLoading, revision, syncedAt, admin, onChanged, notify } = props;
   const [showHidden, setShowHidden] = useState(false);
+  const [renaming, setRenaming] = useState(null);
   const client = filters.client;
+  const selected = clients.find((item) => item.id === client);
   const reference = syncedAt ? Date.parse(syncedAt) : Date.now();
   const period = { range: filters.range, ...(filters.range === 'custom' ? { from: filters.from, to: filters.to } : {}) };
   const hours = hoursValid(filters) ? { hourFrom: filters.hourFrom, hourTo: filters.hourTo } : {};
@@ -66,7 +69,8 @@ export default function Clients(props) {
 
   return <>
     <p className="client-intro">Veja o que cada pessoa anda fazendo e em quais horários, pelo nome ou IP do dispositivo na rede.</p>
-    <DevicePicker clients={clients} value={client} onChange={pickClient} reference={reference} loading={clientsLoading}/>
+    <DevicePicker clients={clients} value={client} onChange={pickClient} reference={reference} loading={clientsLoading} onRename={admin ? () => setRenaming(selected) : undefined}/>
+    {renaming ? <AliasDialog client={renaming} onClose={() => setRenaming(null)} onSaved={(result) => { setRenaming(null); onChanged?.(); notify?.(result.alias ? 'Nome salvo.' : 'Nome removido.'); }}/> : null}
     <p className="client-data-note">Os registros mostram consultas DNS, não visitas a páginas, e incluem aplicativos em segundo plano. Tempos são estimados.</p>
     {client ? <>
       <Filters filters={filters} onChange={onFilters} showClient={false} showHours/>

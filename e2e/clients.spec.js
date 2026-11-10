@@ -21,8 +21,9 @@ const dayData = (date) => ({
 });
 const heatmap = Array.from({ length: 24 }, (_, hour) => ({ weekday: 4, hour, queries: hour + 1 }));
 
-async function mock(page) {
-  const seen = { day: [], insights: [], domains: [], activity: [] };
+async function mock(page, { role = 'viewer' } = {}) {
+  const seen = { day: [], insights: [], domains: [], activity: [], alias: [] };
+  let items = clients;
   await page.route('**/api/**', async route => {
     const url = new URL(route.request().url());
     const q = url.searchParams;
@@ -31,10 +32,16 @@ async function mock(page) {
     if (url.pathname === '/api/domains') seen.domains.push(q);
     if (url.pathname === '/api/client-activity') seen.activity.push(q);
     const client = q.get('client');
+    if (url.pathname === '/api/client-alias' && route.request().method() === 'PUT') {
+      const body = route.request().postDataJSON();
+      seen.alias.push(body);
+      items = clients.map((item) => item.id === body.client ? { ...item, name: body.name || item.name, alias: body.name || null, originalName: item.name } : item);
+      return route.fulfill({ json: { client: body.client, alias: body.name || null } });
+    }
     const data = {
-      '/api/session': { user: { id: 1, name: 'Leitor', role: 'viewer' } },
+      '/api/session': { user: { id: 1, name: role === 'admin' ? 'Admin' : 'Leitor', role }, csrfToken: 'x' },
       '/api/status': { resolver: { connected: true, protectionEnabled: true }, sync: { complete: true, lastSuccess: SYNCED } },
-      '/api/clients': { items: clients },
+      '/api/clients': { items },
       '/api/blocks': { items: [] },
       '/api/overview': { totals: { queries: 12, blocked: 1, domains: 1, clients: 1 }, series: [], topBlocked: [], topDomains: [] },
       '/api/domains': { items: [{ domain: client === '10.0.0.20' ? 'ana.test' : 'bruno.test', queries: 12 }], total: 1 },
@@ -145,4 +152,41 @@ test('o link do dashboard abre o usuário certo e a lista aberta não cria rolag
   const popup = await page.locator('.device-popup').boundingBox();
   expect(popup.x).toBeGreaterThanOrEqual(0);
   expect(popup.x + popup.width).toBeLessThanOrEqual(375);
+});
+
+test('leitor não vê o lápis para dar nome', async ({ page }) => {
+  await mock(page);
+  await page.goto('/#clients?client=10.0.0.20');
+  await expect(page.locator('.device-trigger')).toContainText('Ana');
+  await expect(page.getByRole('button', { name: 'Limpar usuário' })).toBeVisible();
+  await expect(page.getByRole('button', { name: /Dar nome a/ })).toHaveCount(0);
+});
+
+test('administrador dá nome a um IP pelo lápis e o seletor mostra o apelido', async ({ page }) => {
+  const seen = await mock(page, { role: 'admin' });
+  await page.goto('/#clients?client=10.0.0.99');
+  const trigger = page.locator('.device-trigger');
+  await expect(trigger).toContainText('10.0.0.99');
+  await page.getByRole('button', { name: 'Dar nome a 10.0.0.99' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Dar nome ao dispositivo' });
+  await expect(dialog).toContainText('10.0.0.99');
+  await expect(dialog).toContainText('Fica só no painel e vale para todos os usuários.');
+  await expect(dialog.getByRole('button', { name: 'Remover nome' })).toHaveCount(0);
+  const field = dialog.getByLabel('Nome', { exact: true });
+  await expect(field).toBeFocused();
+  expect(await noOverflow(page)).toBe(true);
+  await field.fill('  Notebook da Ana ');
+  await dialog.getByRole('button', { name: 'Salvar' }).click();
+  await expect(page.getByText('Nome salvo.')).toBeVisible();
+  await expect(dialog).toHaveCount(0);
+  expect(seen.alias).toEqual([{ client: '10.0.0.99', name: 'Notebook da Ana' }]);
+  await expect(trigger).toContainText('Notebook da Ana');
+  await expect(trigger).toContainText('10.0.0.99');
+
+  // Reopening shows the current alias; removing sends an empty name.
+  await page.getByRole('button', { name: 'Dar nome a Notebook da Ana' }).click();
+  await expect(page.getByRole('dialog').getByLabel('Nome', { exact: true })).toHaveValue('Notebook da Ana');
+  await page.getByRole('dialog').getByRole('button', { name: 'Remover nome' }).click();
+  await expect(page.getByText('Nome removido.')).toBeVisible();
+  expect(seen.alias.at(-1)).toEqual({ client: '10.0.0.99', name: '' });
 });
