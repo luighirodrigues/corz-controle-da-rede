@@ -541,9 +541,9 @@ input::placeholder { color: var(--secondary); opacity: 1; }
 :root[data-theme="dark"] .button-success, :root[data-theme="dark"] .table-action-success { border-color: #3a6350; }
 :root[data-theme="dark"] .button-success:hover:not(:disabled), :root[data-theme="dark"] .table-action-success:hover:not(:disabled) { background: #294a39; border-color: #8ad2af; }
 .brand { flex-direction: column; align-items: flex-start; gap: 7px; }
-.brand-logo { display: block; width: 116px; height: 42px; object-fit: contain; object-position: left center; filter: brightness(0) opacity(.85); }
+.brand-logo { display: block; width: 150px; height: auto; }
 .brand-caption { font-size: 11px; color: var(--secondary); }
-:root[data-theme="dark"] .brand-logo { filter: none; }
+:root[data-theme="dark"] .brand-logo { filter: brightness(0) invert(1) opacity(.92); }
 .auth-brand-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; margin-bottom: 30px; }
 .theme-toggle { flex-shrink: 0; color: var(--muted-text); }
 .modal { background: var(--surface); }

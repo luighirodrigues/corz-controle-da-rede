@@ -3,7 +3,7 @@ import { AlertCircle, ArrowLeft, ArrowRight, LoaderCircle, Search, X, ShieldChec
 import { number } from './api';
 
 export function Logo() {
-  return <div className="brand"><img className="brand-logo" src="/corz-branco.avif" alt="Corz"/><span className="brand-caption">Controle da rede</span></div>;
+  return <div className="brand"><img className="brand-logo" src="/logo-avato.png" alt="Ávato Guard — Segurança Integrada"/></div>;
 }
 
 export function Loading({ label = 'Carregando dados…' }) {
