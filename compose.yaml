@@ -1,14 +1,56 @@
 services:
+  # Copia a CA, o certificado e a chave privada dos secrets para um subdiretório
+  # exclusivo, com dono postgres e chave 0600. Roda como root apenas para ajustar
+  # dono/permissões antes do servidor; o processo do PostgreSQL nunca recebe root
+  # e continua iniciando com o UID da imagem.
+  postgres-tls:
+    image: postgres:17-alpine
+    restart: "no"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        install -d -m 700 -o postgres -g postgres /tls/private
+        install -m 644 -o postgres -g postgres /run/secrets/postgres_ca /tls/private/ca.crt
+        install -m 644 -o postgres -g postgres /run/secrets/postgres_cert /tls/private/server.crt
+        install -m 600 -o postgres -g postgres /run/secrets/postgres_key /tls/private/server.key
+    user: "0:0"
+    read_only: true
+    cap_drop: [ALL]
+    # Somente para criar/ajustar dono e modo no subdiretório privado; idempotente
+    # nas reexecuções, quando o volume já pertence a postgres.
+    cap_add: [CHOWN,DAC_OVERRIDE,FOWNER]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 16
+    mem_limit: 64m
+    volumes:
+      - corz-postgres-tls:/tls
+    secrets: [postgres_ca,postgres_cert,postgres_key]
+
   postgres:
     image: postgres:17-alpine
     restart: unless-stopped
+    # O contrato da URL exige verify-full fora de loopback, então o caminho
+    # padrão do Compose fala TLS com a CA distribuída ao painel e à migração.
+    command:
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/tls/private/server.crt
+      - -c
+      - ssl_key_file=/tls/private/server.key
+      - -c
+      - ssl_ca_file=/tls/private/ca.crt
     environment:
       POSTGRES_DB: corz
       POSTGRES_USER: corz
       POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
     secrets: [postgres_password]
+    depends_on:
+      postgres-tls:
+        condition: service_completed_successfully
     volumes:
       - corz-postgres:/var/lib/postgresql/data
+      - corz-postgres-tls:/tls:ro
     healthcheck:
       # -h forces TCP: the entrypoint starts a temporary socket-only server
       # while initialising, which could answer before the final server listens.
@@ -29,7 +71,7 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    secrets: [database_url]
+    secrets: [database_url,postgres_ca]
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -62,13 +104,14 @@ services:
     cpus: 1.0
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m,mode=700,uid=1000,gid=1000
-    secrets: [mfa_key,resolver_password,database_url]
+    secrets: [mfa_key,resolver_password,database_url,postgres_ca]
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${PANEL_PORT:-3080}:3080"
     stop_grace_period: 30s
 
 volumes:
   corz-postgres:
+  corz-postgres-tls:
 
 secrets:
   mfa_key:
@@ -79,3 +122,9 @@ secrets:
     file: ${DATABASE_URL_HOST_FILE:?Defina arquivo privado com a URL do PostgreSQL}
   postgres_password:
     file: ${POSTGRES_PASSWORD_HOST_FILE:?Defina arquivo privado da senha do PostgreSQL}
+  postgres_ca:
+    file: ${POSTGRES_CA_HOST_FILE:?Defina arquivo público da CA do PostgreSQL}
+  postgres_cert:
+    file: ${POSTGRES_CERT_HOST_FILE:?Defina arquivo público do certificado SAN postgres}
+  postgres_key:
+    file: ${POSTGRES_KEY_HOST_FILE:?Defina arquivo privado da chave TLS do PostgreSQL}

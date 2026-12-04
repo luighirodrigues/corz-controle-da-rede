@@ -1,0 +1,34 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+
+// Regression guard for the Compose default path: the URL contract refuses a
+// non-loopback host without verify-full, so the bundled postgres must actually
+// speak TLS with a CA delivered to the panel and the migration.
+const read=(name)=>readFileSync(new URL(`../${name}`,import.meta.url),'utf8');
+const compose=read('compose.yaml');
+const example=read('.env.example');
+const deploy=read('deploy/README.md');
+
+test('Compose postgres opens verified TLS and reads the private TLS volume',()=>{
+  assert.match(compose,/ssl=on/);
+  assert.match(compose,/ssl_cert_file=\/tls\/private\/server\.crt/);
+  assert.match(compose,/ssl_key_file=\/tls\/private\/server\.key/);
+  assert.match(compose,/ssl_ca_file=\/tls\/private\/ca\.crt/);
+  assert.match(compose,/corz-postgres-tls:\/tls:ro/);
+});
+
+test('Compose installs the server key as 0600 owned by postgres before initdb',()=>{
+  assert.match(compose,/install -d -m 700 -o postgres -g postgres \/tls\/private/);
+  assert.match(compose,/install -m 644 -o postgres -g postgres \/run\/secrets\/postgres_ca \/tls\/private\/ca\.crt/);
+  assert.match(compose,/install -m 600 -o postgres -g postgres \/run\/secrets\/postgres_key \/tls\/private\/server\.key/);
+  assert.match(compose,/postgres_key:\r?\n\s+file: \$\{POSTGRES_KEY_HOST_FILE/);
+});
+
+test('panel and migration mount the CA and the base Compose never publishes postgres',()=>{
+  assert.match(compose,/secrets: \[database_url,postgres_ca\]/);
+  assert.match(compose,/secrets: \[mfa_key,resolver_password,database_url,postgres_ca\]/);
+  assert.doesNotMatch(compose,/5432:/);
+  assert.match(example,/sslmode=verify-full&sslrootcert=\/run\/secrets\/postgres_ca/);
+  assert.match(deploy,/subjectAltName=DNS:postgres/);
+});
