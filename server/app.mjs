@@ -92,35 +92,45 @@ export function createApp({ config, db, resolver, sync, blocks }) {
     }
     res.json({
       resolver: connection,
-      sync: sync.status(),
+      sync: await sync.status(),
       retentionDays: config.retentionDays,
     });
   });
-  api.get("/clients", (_req, res) => res.json({ items: db.clients() }));
-  api.get("/overview", (req, res) => res.json(db.overview(req.query)));
-  api.get("/insights", (req, res) => res.json(db.insights(req.query)));
-  api.get("/latency", (req, res) => res.json(db.latency(req.query)));
-  api.get("/client-activity", (req, res) =>
-    res.json(db.clientActivity(req.query)),
+  api.get("/clients", async (_req, res) =>
+    res.json({ items: await db.clients() }),
   );
-  api.get("/client-day", (req, res) => res.json(db.clientDay(req.query)));
-  api.get("/hidden-domains", (_req, res) =>
-    res.json({ items: db.hiddenDomains() }),
+  api.get("/overview", async (req, res) =>
+    res.json(await db.overview(req.query)),
   );
-  api.put("/hidden-domains", auth.requireAdmin, (req, res) => {
+  api.get("/insights", async (req, res) =>
+    res.json(await db.insights(req.query)),
+  );
+  api.get("/latency", async (req, res) =>
+    res.json(await db.latency(req.query)),
+  );
+  api.get("/client-activity", async (req, res) =>
+    res.json(await db.clientActivity(req.query)),
+  );
+  api.get("/client-day", async (req, res) =>
+    res.json(await db.clientDay(req.query)),
+  );
+  api.get("/hidden-domains", async (_req, res) =>
+    res.json({ items: await db.hiddenDomains() }),
+  );
+  api.put("/hidden-domains", auth.requireAdmin, async (req, res) => {
     const items = validateHiddenDomains(req.body?.items);
-    db.setHiddenDomains(items);
-    audit(req, "hidden.update");
+    await db.setHiddenDomains(items);
+    await audit(req, "hidden.update");
     res.json({ items });
   });
-  api.put("/client-alias", auth.requireAdmin, (req, res) => {
-    const result = db.setClientAlias(req.body?.client, req.body?.name);
-    audit(req, "client.alias");
+  api.put("/client-alias", auth.requireAdmin, async (req, res) => {
+    const result = await db.setClientAlias(req.body?.client, req.body?.name);
+    await audit(req, "client.alias");
     res.json(result);
   });
-  api.get("/domains", (req, res) => {
-    const result = db.domains(req.query);
-    const rules = db.getState("rulesCache", []);
+  api.get("/domains", async (req, res) => {
+    const result = await db.domains(req.query);
+    const rules = await db.getState("rulesCache", []);
     const simple = blocks.cachedDomains?.(rules) ?? new Set();
     result.items = result.items.map((row) => ({
       ...row,
@@ -130,9 +140,9 @@ export function createApp({ config, db, resolver, sync, blocks }) {
     }));
     res.json(result);
   });
-  api.get("/site-clients", (req, res) => {
-    const result = db.siteClients(req.query);
-    const rules = db.getState("rulesCache", []);
+  api.get("/site-clients", async (req, res) => {
+    const result = await db.siteClients(req.query);
+    const rules = await db.getState("rulesCache", []);
     const simple = blocks.cachedDomains?.(rules) ?? new Set();
     res.json({
       ...result,
@@ -149,7 +159,7 @@ export function createApp({ config, db, resolver, sync, blocks }) {
   api.get("/blocks", async (_req, res) => res.json(await blocks.list()));
   api.post("/blocks", auth.requireAdmin, async (req, res) => {
     const result = await blocks.add(req.body?.domain, req.user);
-    audit(req, "rule.add");
+    await audit(req, "rule.add");
     res.json(result);
   });
   api.delete("/blocks", auth.requireAdmin, async (req, res) => {
@@ -158,11 +168,11 @@ export function createApp({ config, db, resolver, sync, blocks }) {
       req.body?.rule,
       req.user,
     );
-    audit(req, "rule.remove");
+    await audit(req, "rule.remove");
     res.json(result);
   });
-  api.get("/audit", auth.requireAdmin, (_req, res) =>
-    res.json({ items: db.audit() }),
+  api.get("/audit", auth.requireAdmin, async (_req, res) =>
+    res.json({ items: await db.audit() }),
   );
   api.use((_req, _res, next) =>
     next(new HttpError(404, "Rota não encontrada.")),

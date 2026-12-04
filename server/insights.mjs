@@ -48,34 +48,36 @@ export function matchService(hostname,catalog){
 
 const round=(value,digits=2)=>value===null||value===undefined?null:Math.round(value*10**digits)/10**digits;
 const iso=ms=>new Date(ms).toISOString();
+const count=value=>value===null||value===undefined?null:Number(value);
 
-export function createInsights({sql,filter,getState,names}){
-  const hiddenDomains=()=>getState('hiddenDomains',null)??[...DEFAULT_HIDDEN_DOMAINS];
+export function createInsights({query,filter,getState,names}){
+  const hiddenDomains=async()=>(await getState('hiddenDomains',null))??[...DEFAULT_HIDDEN_DOMAINS];
   const bounds=(filters,now)=>{const base=filter(filters,now);return {...base,period:{from:iso(base.from),to:iso(base.to)}};};
 
-  function insights(filters={},now=new Date()){
-    const {where,args,period,hours}=bounds(filters,now);
+  async function insights(filters={},now=new Date()){
+    const {where,args,period:range,hours}=bounds(filters,now);
     const showHidden=filters.showHidden==='1'||filters.showHidden==='true'||filters.showHidden===true;
-    const hidden=hiddenDomains(),catalog=getState('serviceCatalog',{domains:{},icons:{}});
-    const rows=sql.prepare(`SELECT domain,hostname,COUNT(*) queries FROM queries WHERE ${where} AND domain IS NOT NULL GROUP BY domain,hostname`).all(...args);
+    const hidden=await hiddenDomains(),catalog=await getState('serviceCatalog',{domains:{},icons:{}});
+    const rows=(await query(`SELECT domain,hostname,COUNT(*) queries FROM queries WHERE ${where} AND domain IS NOT NULL GROUP BY domain,hostname`,args)).rows;
     const perDomain=new Map(),perApp=new Map(),hiddenDomainSet=new Set();let total=0,hiddenQueries=0,identified=0;
     for(const row of rows){
-      if(isHidden(row.domain,hidden)){hiddenQueries+=row.queries;hiddenDomainSet.add(row.domain);if(!showHidden)continue;}
-      total+=row.queries;perDomain.set(row.domain,(perDomain.get(row.domain)??0)+row.queries);
+      const queries=Number(row.queries);
+      if(isHidden(row.domain,hidden)){hiddenQueries+=queries;hiddenDomainSet.add(row.domain);if(!showHidden)continue;}
+      total+=queries;perDomain.set(row.domain,(perDomain.get(row.domain)??0)+queries);
       const service=matchService(row.hostname,catalog);
-      if(service){identified+=row.queries;const entry=perApp.get(service.id)??{id:service.id,name:service.name,queries:0};entry.queries+=row.queries;perApp.set(service.id,entry);}
+      if(service){identified+=queries;const entry=perApp.get(service.id)??{id:service.id,name:service.name,queries:0};entry.queries+=queries;perApp.set(service.id,entry);}
     }
     const top=(entries,limit)=>[...entries].sort((a,b)=>b.queries-a.queries||String(a.domain??a.name).localeCompare(String(b.domain??b.name))).slice(0,limit);
     const siteItems=top([...perDomain].map(([domain,queries])=>({domain,queries})),5);
     const appItems=top([...perApp.values()],5).map(item=>({...item,icon:catalog.icons?.[item.id]?`data:image/svg+xml;base64,${catalog.icons[item.id]}`:null}));
     const sum=items=>items.reduce((value,item)=>value+item.queries,0);
-    const nameOf=names();
-    const devices=sql.prepare(`SELECT client id,MAX(client_name) name,COUNT(*) queries,COALESCE(SUM(blocked),0) blocked FROM queries WHERE ${where} GROUP BY client ORDER BY queries DESC,client ASC LIMIT 10`).all(...args).map(row=>({id:row.id,name:nameOf(row.id,row.name),queries:row.queries,blocked:row.blocked}));
+    const nameOf=await names();
+    const devices=(await query(`SELECT client id,MAX(client_name) name,COUNT(*) queries,COALESCE(SUM(blocked),0) blocked FROM queries WHERE ${where} GROUP BY client ORDER BY queries DESC,client ASC LIMIT 10`,args)).rows.map(row=>({id:row.id,name:nameOf(row.id,row.name),queries:Number(row.queries),blocked:Number(row.blocked)}));
     // The heatmap shows whole days, so it ignores the time-of-day window.
     const day=bounds({...filters,hourFrom:undefined,hourTo:undefined},now);
-    const heatmap=sql.prepare(`SELECT ((time_ms-10800000)/86400000+4)%7 weekday,((time_ms-10800000)/3600000)%24 hour,COUNT(*) queries FROM queries WHERE ${day.where} GROUP BY 1,2 ORDER BY 1,2`).all(...day.args).map(row=>({weekday:row.weekday,hour:row.hour,queries:row.queries}));
+    const heatmap=(await query(`SELECT ((time_ms-10800000)/86400000+4)%7 weekday,((time_ms-10800000)/3600000)%24 "hour",COUNT(*) queries FROM queries WHERE ${day.where} GROUP BY 1,2 ORDER BY 1,2`,day.args)).rows.map(row=>({weekday:Number(row.weekday),hour:Number(row.hour),queries:Number(row.queries)}));
     return {
-      period,window:hours,
+      period:range,window:hours,
       sites:{items:siteItems,others:total-sum(siteItems),total,hidden:{queries:hiddenQueries,domains:hiddenDomainSet.size,applied:!showHidden}},
       apps:{items:appItems,others:identified-sum(appItems),identified,identifiedPct:total?round(identified*100/total,1):0},
       devices,heatmap
@@ -83,19 +85,20 @@ export function createInsights({sql,filter,getState,names}){
   }
 
   const UNCACHED='blocked=0 AND cached=0 AND upstream IS NOT NULL AND elapsed_ms IS NOT NULL';
-  function latency(filters={},now=new Date()){
-    const {where,args,from,to,period}=bounds(filters,now);
-    const all=sql.prepare(`SELECT COUNT(elapsed_ms) n,AVG(elapsed_ms) avg,COALESCE(SUM(cached=1),0) cached FROM queries WHERE ${where} AND elapsed_ms IS NOT NULL`).get(...args);
-    const cold=sql.prepare(`SELECT COUNT(*) n,AVG(elapsed_ms) avg FROM queries WHERE ${where} AND ${UNCACHED}`).get(...args);
-    const p95=cold.n?sql.prepare(`SELECT elapsed_ms v FROM queries WHERE ${where} AND ${UNCACHED} ORDER BY elapsed_ms LIMIT 1 OFFSET ?`).get(...args,Math.min(cold.n-1,Math.floor(cold.n*0.95))).v:null;
+  async function latency(filters={},now=new Date()){
+    const {where,args,from,to,period:range}=bounds(filters,now);
+    const all=(await query(`SELECT COUNT(elapsed_ms) n,AVG(elapsed_ms) avg,COUNT(*) FILTER (WHERE cached = 1) cached FROM queries WHERE ${where} AND elapsed_ms IS NOT NULL`,args)).rows[0];
+    const cold=(await query(`SELECT COUNT(*) n,AVG(elapsed_ms) avg FROM queries WHERE ${where} AND ${UNCACHED}`,args)).rows[0];
+    const coldCount=Number(cold.n);
+    const p95=coldCount?(await query(`SELECT elapsed_ms v FROM queries WHERE ${where} AND ${UNCACHED} ORDER BY elapsed_ms LIMIT 1 OFFSET $${args.length+1}`,[...args,Math.min(coldCount-1,Math.floor(coldCount*0.95))])).rows[0].v:null;
     const interval=to-from<=2*86400000?3600000:86400000;
-    const buckets=new Map(sql.prepare(`SELECT CAST((time_ms-?)/? AS INTEGER) bucket,AVG(elapsed_ms) avg,COUNT(*) queries FROM queries WHERE ${where} AND ${UNCACHED} GROUP BY bucket`).all(from,interval,...args).map(row=>[row.bucket,row]));
-    const series=[];for(let index=0;from+index*interval<to;index++){const row=buckets.get(index);series.push({time:iso(from+index*interval),avgMs:round(row?.avg),queries:row?.queries??0});}
-    const upstreams=sql.prepare(`SELECT upstream,AVG(elapsed_ms) avg,COUNT(*) queries FROM queries WHERE ${where} AND ${UNCACHED} GROUP BY upstream ORDER BY queries DESC,upstream ASC LIMIT 20`).all(...args).map(row=>({upstream:row.upstream,avgMs:round(row.avg),queries:row.queries}));
-    const slowDomains=sql.prepare(`SELECT domain,AVG(elapsed_ms) avg,COUNT(*) queries FROM queries WHERE ${where} AND ${UNCACHED} AND domain IS NOT NULL GROUP BY domain HAVING COUNT(*)>=20 ORDER BY avg DESC,domain ASC LIMIT 10`).all(...args).map(row=>({domain:row.domain,avgMs:round(row.avg),queries:row.queries}));
-    const first=sql.prepare('SELECT MIN(time_ms) t FROM queries WHERE elapsed_ms IS NOT NULL').get().t;
-    return {period,availableFrom:first===null?null:iso(first),
-      summary:{avgMs:round(cold.avg),p95Ms:round(p95),cachedPct:all.n?round(all.cached*100/all.n,1):null,avgAllMs:round(all.avg),upstreamQueries:cold.n},
+    const buckets=new Map((await query(`SELECT ((time_ms - $${args.length+1}) / $${args.length+2})::bigint bucket,AVG(elapsed_ms) avg,COUNT(*) queries FROM queries WHERE ${where} AND ${UNCACHED} GROUP BY 1`,[...args,from,interval])).rows.map(row=>[Number(row.bucket),row]));
+    const series=[];for(let index=0;from+index*interval<to;index++){const row=buckets.get(index);series.push({time:iso(from+index*interval),avgMs:round(row?.avg),queries:count(row?.queries)??0});}
+    const upstreams=(await query(`SELECT upstream,AVG(elapsed_ms) avg,COUNT(*) queries FROM queries WHERE ${where} AND ${UNCACHED} GROUP BY upstream ORDER BY queries DESC,upstream ASC LIMIT 20`,args)).rows.map(row=>({upstream:row.upstream,avgMs:round(row.avg),queries:Number(row.queries)}));
+    const slowDomains=(await query(`SELECT domain,AVG(elapsed_ms) avg,COUNT(*) queries FROM queries WHERE ${where} AND ${UNCACHED} AND domain IS NOT NULL GROUP BY domain HAVING COUNT(*)>=20 ORDER BY avg DESC,domain ASC LIMIT 10`,args)).rows.map(row=>({domain:row.domain,avgMs:round(row.avg),queries:Number(row.queries)}));
+    const first=count((await query('SELECT MIN(time_ms) t FROM queries WHERE elapsed_ms IS NOT NULL')).rows[0].t);
+    return {period:range,availableFrom:first===null?null:iso(first),
+      summary:{avgMs:round(cold.avg),p95Ms:round(p95),cachedPct:Number(all.n)?round(Number(all.cached)*100/Number(all.n),1):null,avgAllMs:round(all.avg),upstreamQueries:coldCount},
       series,upstreams,slowDomains};
   }
 
@@ -110,32 +113,33 @@ export function createInsights({sql,filter,getState,names}){
   const sessionsOf=buckets=>{const sessions=[];for(const bucket of buckets){const last=sessions.at(-1);if(last&&bucket-last.at(-1)<=MAX_GAP_BUCKETS)last.push(bucket);else sessions.push([bucket]);}return sessions;};
 
   /** One grouped query; everything else (days, sites, sessions) is derived in JS. Hidden domains are skipped unless showHidden. */
-  function loadActivity(base,showHidden){
-    const rows=sql.prepare(`SELECT domain,time_ms/${BUCKET_MS} bucket,COUNT(*) queries,COALESCE(SUM(blocked),0) blocked,MIN(time_ms) firstMs,MAX(time_ms) lastMs FROM queries WHERE ${base.where} AND domain IS NOT NULL GROUP BY domain,bucket`).all(...base.args);
-    const hidden=showHidden?null:hiddenDomains(),memo=new Map();
+  async function loadActivity(base,showHidden){
+    const rows=(await query(`SELECT domain,(time_ms / ${BUCKET_MS})::bigint bucket,COUNT(*) queries,COALESCE(SUM(blocked),0) blocked,MIN(time_ms) first_ms,MAX(time_ms) last_ms FROM queries WHERE ${base.where} AND domain IS NOT NULL GROUP BY domain,(time_ms / ${BUCKET_MS})::bigint`,base.args)).rows;
+    const hidden=showHidden?null:await hiddenDomains(),memo=new Map();
     const skip=domain=>{if(!hidden)return false;let value=memo.get(domain);if(value===undefined){value=isHidden(domain,hidden);memo.set(domain,value);}return value;};
     const buckets=new Map(),domains=new Map();let queries=0,blocked=0;
     for(const row of rows){
       if(skip(row.domain))continue;
-      queries+=row.queries;blocked+=row.blocked;
-      const bucket=buckets.get(row.bucket)??{queries:0,firstMs:Infinity,lastMs:-Infinity,domains:new Map()};
-      bucket.queries+=row.queries;bucket.firstMs=Math.min(bucket.firstMs,row.firstMs);bucket.lastMs=Math.max(bucket.lastMs,row.lastMs);bucket.domains.set(row.domain,row.queries);buckets.set(row.bucket,bucket);
+      const bucketNumber=Number(row.bucket),queries_=Number(row.queries),blocked_=Number(row.blocked),firstMs=Number(row.first_ms),lastMs=Number(row.last_ms);
+      queries+=queries_;blocked+=blocked_;
+      const bucket=buckets.get(bucketNumber)??{queries:0,firstMs:Infinity,lastMs:-Infinity,domains:new Map()};
+      bucket.queries+=queries_;bucket.firstMs=Math.min(bucket.firstMs,firstMs);bucket.lastMs=Math.max(bucket.lastMs,lastMs);bucket.domains.set(row.domain,queries_);buckets.set(bucketNumber,bucket);
       const domain=domains.get(row.domain)??{domain:row.domain,queries:0,blocked:0,buckets:new Map()};
-      domain.queries+=row.queries;domain.blocked+=row.blocked;domain.buckets.set(row.bucket,{queries:row.queries,firstMs:row.firstMs,lastMs:row.lastMs});domains.set(row.domain,domain);
+      domain.queries+=queries_;domain.blocked+=blocked_;domain.buckets.set(bucketNumber,{queries:queries_,firstMs,lastMs});domains.set(row.domain,domain);
     }
     return {buckets,domains,queries,blocked};
   }
   const bySize=(a,b)=>b.activeMinutes-a.activeMinutes||b.queries-a.queries||a.domain.localeCompare(b.domain);
 
   /** Summary of a period plus one entry per calendar day (days without use included). Aggregated in SQL: a heavy user over 30 days has hundreds of thousands of rows. */
-  function clientActivity(filters={},now=new Date()){
+  async function clientActivity(filters={},now=new Date()){
     const client=requireClient(filters.client);
     const base=bounds({...filters,client},now);
-    const perDomain=sql.prepare(`SELECT domain,COUNT(*) queries,COALESCE(SUM(blocked),0) blocked,COUNT(DISTINCT time_ms/${BUCKET_MS}) buckets FROM queries WHERE ${base.where} AND domain IS NOT NULL GROUP BY domain`).all(...base.args);
-    const hiddenList=wantsHidden(filters.showHidden)?null:hiddenDomains();
+    const perDomain=(await query(`SELECT domain,COUNT(*) queries,COALESCE(SUM(blocked),0) blocked,COUNT(DISTINCT (time_ms / ${BUCKET_MS})) buckets FROM queries WHERE ${base.where} AND domain IS NOT NULL GROUP BY domain`,base.args)).rows.map(row=>({domain:row.domain,queries:Number(row.queries),blocked:Number(row.blocked),buckets:Number(row.buckets)}));
+    const hiddenList=wantsHidden(filters.showHidden)?null:await hiddenDomains();
     const hiddenPresent=hiddenList?perDomain.filter(row=>isHidden(row.domain,hiddenList)).map(row=>row.domain):[];
-    const exclude=hiddenPresent.length?' AND domain NOT IN (SELECT value FROM json_each(?))':'';
-    const rows=sql.prepare(`SELECT time_ms/${BUCKET_MS} bucket,COUNT(*) queries,MIN(time_ms) firstMs,MAX(time_ms) lastMs FROM queries WHERE ${base.where} AND domain IS NOT NULL${exclude} GROUP BY bucket`).all(...base.args,...(exclude?[JSON.stringify(hiddenPresent)]:[]));
+    const exclude=hiddenPresent.length?` AND domain NOT IN (SELECT unnest($${base.args.length+1}::text[]))`:'';
+    const rows=(await query(`SELECT (time_ms / ${BUCKET_MS})::bigint bucket,COUNT(*) queries,MIN(time_ms) first_ms,MAX(time_ms) last_ms FROM queries WHERE ${base.where} AND domain IS NOT NULL${exclude} GROUP BY 1 ORDER BY 1`,[...base.args,...(exclude?[hiddenPresent]:[])])).rows.map(row=>({bucket:Number(row.bucket),queries:Number(row.queries),firstMs:Number(row.first_ms),lastMs:Number(row.last_ms)}));
     const hiddenSet=new Set(hiddenPresent),visible=perDomain.filter(row=>!hiddenSet.has(row.domain));
     const perDay=new Map();let first=Infinity,last=-Infinity;
     for(const row of rows){
@@ -158,10 +162,10 @@ export function createInsights({sql,filter,getState,names}){
   }
 
   /** Timeline of one local day. Ignores the time-of-day window on purpose: the timeline always shows the whole day. */
-  function clientDay(filters={},now=new Date()){
+  async function clientDay(filters={},now=new Date()){
     const client=requireClient(filters.client);
     const base=bounds({range:'custom',from:filters.date,to:filters.date,client},now);
-    const {buckets,domains,queries,blocked}=loadActivity(base,wantsHidden(filters.showHidden));
+    const {buckets,domains,queries,blocked}=await loadActivity(base,wantsHidden(filters.showHidden));
     const general=sessionsOf([...buckets.keys()].sort((a,b)=>a-b)).map(session=>{
       const merged=new Map();let total=0;
       for(const bucket of session){const entry=buckets.get(bucket);total+=entry.queries;for(const [domain,count] of entry.domains)merged.set(domain,(merged.get(domain)??0)+count);}

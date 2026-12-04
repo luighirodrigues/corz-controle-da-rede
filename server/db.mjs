@@ -1,8 +1,5 @@
-import {DatabaseSync} from 'node:sqlite';
-import {mkdirSync,existsSync,chmodSync} from 'node:fs';
-import {dirname} from 'node:path';
 import {badRequest} from './errors.mjs';
-import {migrateSecurity} from './migrations/security.mjs';
+import {createPostgres} from './postgres.mjs';
 import {createInsights} from './insights.mjs';
 
 const saoPauloDate=new Intl.DateTimeFormat('en-CA',{timeZone:'America/Sao_Paulo',year:'numeric',month:'2-digit',day:'2-digit'});
@@ -19,34 +16,18 @@ export function period(filters={},now=new Date()) {
   }else{const days={'24h':1,'7d':7,'30d':30}[range];if(!days)throw badRequest('Período inválido.');to=now.getTime();from=to-days*86400000;}
   return {from,to};
 }
-export function openDatabase(path) {
-  const fresh=path!==':memory:'&&!existsSync(path);
-  if(path!==':memory:')mkdirSync(dirname(path),{recursive:true,mode:0o700});
-  const sql=new DatabaseSync(path);
-  if(fresh)chmodSync(path,0o600);
-  sql.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
-  sql.exec(`CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,name TEXT NOT NULL,username TEXT NOT NULL UNIQUE COLLATE NOCASE,password_hash TEXT NOT NULL,role TEXT NOT NULL CHECK(role IN ('admin','viewer')),created_at TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,csrf TEXT NOT NULL,expires_at INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS queries(identity TEXT NOT NULL,occurrence INTEGER NOT NULL,precise_time TEXT NOT NULL,time_ms INTEGER NOT NULL,domain TEXT,hostname TEXT NOT NULL,client TEXT NOT NULL,client_name TEXT,blocked INTEGER NOT NULL,reason TEXT NOT NULL,elapsed_ms REAL,cached INTEGER,upstream TEXT,PRIMARY KEY(identity,occurrence));
-    CREATE INDEX IF NOT EXISTS queries_time ON queries(time_ms);CREATE INDEX IF NOT EXISTS queries_domain ON queries(domain,time_ms);CREATE INDEX IF NOT EXISTS queries_client ON queries(client,time_ms);
-    CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY,value TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS sync_staging(position INTEGER PRIMARY KEY,payload TEXT NOT NULL);
-    CREATE INDEX IF NOT EXISTS sync_staging_identity ON sync_staging(json_extract(payload,'$.identity'));
-    CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,action TEXT NOT NULL,domain TEXT NOT NULL,rule TEXT NOT NULL,actor TEXT NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL,detail TEXT NOT NULL,baseline_count INTEGER NOT NULL DEFAULT 0,expected_count INTEGER NOT NULL DEFAULT 0);
-    CREATE TABLE IF NOT EXISTS managed_rules(rule TEXT PRIMARY KEY,domain TEXT NOT NULL,created_at TEXT NOT NULL,created_by TEXT NOT NULL);`);
-  if(!sql.prepare('PRAGMA table_info(audit)').all().some(column=>column.name==='expected_count'))sql.exec('ALTER TABLE audit ADD COLUMN expected_count INTEGER NOT NULL DEFAULT 0');
-  const queryColumns=sql.prepare('PRAGMA table_info(queries)').all().map(column=>column.name);
-  if(!queryColumns.includes('elapsed_ms')){
-    sql.exec('BEGIN IMMEDIATE');
-    try{for(const [name,type] of [['elapsed_ms','REAL'],['cached','INTEGER'],['upstream','TEXT']])if(!queryColumns.includes(name))sql.exec(`ALTER TABLE queries ADD COLUMN ${name} ${type}`);
-      sql.prepare('INSERT INTO state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run('latencyBackfill',JSON.stringify({pending:true}));sql.exec('COMMIT');}
-    catch(error){sql.exec('ROLLBACK');throw error;}
-  }
-  migrateSecurity(sql);
-  const tx=fn=>{sql.exec('BEGIN IMMEDIATE');try{const result=fn();sql.exec('COMMIT');return result;}catch(error){sql.exec('ROLLBACK');throw error;}};
-  const getState=(key,fallback=null)=>{const row=sql.prepare('SELECT value FROM state WHERE key=?').get(key);return row?JSON.parse(row.value):fallback;};
-  const setState=(key,value)=>sql.prepare('INSERT INTO state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,JSON.stringify(value));
-  const minuteOfDay='((time_ms/60000-180)%1440+1440)%1440';
+
+const isPostgresInterface=value=>value&&typeof value.query==='function'&&typeof value.transaction==='function'&&typeof value.close==='function';
+
+/** Builds the panel repository on top of an already isolated PostgreSQL interface (query/transaction/close). */
+export function createRepository(postgres){
+  if(!isPostgresInterface(postgres))throw new Error('Interface PostgreSQL inválida.');
+  const {query,transaction,close}=postgres;
+  const number=value=>value===null||value===undefined?null:Number(value);
+  // State helpers accept an optional executor (a transaction client) so callers can combine reads and writes atomically.
+  const getState=async(key,fallback=null,executor=postgres)=>{const {rows}=await executor.query('SELECT value FROM state WHERE key = $1',[key]);return rows.length?rows[0].value:fallback;};
+  const setState=(key,value,executor=postgres)=>executor.query('INSERT INTO state(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value',[key,JSON.stringify(value)]);
+  const minuteOfDay='((time_ms / 60000 - 180) % 1440 + 1440) % 1440';
   // Brazil has had no daylight saving since 2019, so Brasilia is a fixed UTC-3.
   const hourWindow=filters=>{
     const {hourFrom,hourTo}=filters,absent=value=>value===undefined||value==='';
@@ -57,14 +38,15 @@ export function openDatabase(path) {
     return {start,end,label:{from:hourFrom,to:hourTo}};
   };
   const filter=(filters,now)=>{
-    const bounds=period(filters,now),window=hourWindow(filters);const args=[bounds.from,bounds.to];let where='time_ms>=? AND time_ms<?';
-    if(filters.client){if(typeof filters.client!=='string'||filters.client.length>256)throw badRequest('Cliente inválido.');where+=' AND client=?';args.push(filters.client);}
-    if(window){where+=window.start<window.end?` AND (${minuteOfDay}>=? AND ${minuteOfDay}<?)`:` AND (${minuteOfDay}>=? OR ${minuteOfDay}<?)`;args.push(window.start,window.end);}
+    const bounds=period(filters,now),window=hourWindow(filters);const args=[bounds.from,bounds.to];let where='time_ms >= $1 AND time_ms < $2';
+    if(filters.client){if(typeof filters.client!=='string'||filters.client.length>256)throw badRequest('Cliente inválido.');args.push(filters.client);where+=` AND client = $${args.length}`;}
+    if(window){where+=window.start<window.end?` AND (${minuteOfDay} >= $${args.length+1} AND ${minuteOfDay} < $${args.length+2})`:` AND (${minuteOfDay} >= $${args.length+1} OR ${minuteOfDay} < $${args.length+2})`;args.push(window.start,window.end);}
     return {...bounds,args,where,hours:window?.label??null};
   };
   const own=(map,key)=>Object.hasOwn(map,key)?map[key]:undefined;
+  const namesFrom=(aliases,directory)=>(id,queryName)=>own(aliases,id)||own(directory,id)||queryName||id;
   /** One read of the aliases and the resolver directory; priority: alias > resolver name > query client_name > IP. */
-  const names=()=>{const aliases=getState('clientAliases',{}),directory=getState('clientDirectory',{});return (id,queryName)=>own(aliases,id)||own(directory,id)||queryName||id;};
+  const names=async()=>{const [aliases,directory]=await Promise.all([getState('clientAliases',{}),getState('clientDirectory',{})]);return namesFrom(aliases,directory);};
   const MAX_ALIASES=2000,MAX_ALIAS_LENGTH=64;
   const cleanAlias=name=>{
     if(name===null)return '';
@@ -77,65 +59,95 @@ export function openDatabase(path) {
   const setClientAlias=(client,name)=>{
     if(typeof client!=='string'||client.length<1||client.length>256)throw badRequest('Dispositivo não encontrado.');
     const clean=cleanAlias(name);
-    return tx(()=>{
-      const aliases=new Map(Object.entries(getState('clientAliases',{})));
-      const known=aliases.has(client)||Object.hasOwn(getState('clientDirectory',{}),client)||sql.prepare('SELECT 1 FROM queries WHERE client=? LIMIT 1').get(client)!==undefined;
+    return transaction(async executor=>{
+      // Aliases are a single read-modify-write JSON document: serialize writers so
+      // two concurrent edits cannot drop each other's entry.
+      await executor.query("SELECT pg_advisory_xact_lock(hashtext('corz:clientAliases'))");
+      const aliases=new Map(Object.entries(await getState('clientAliases',{},executor)));
+      const directory=await getState('clientDirectory',{},executor);
+      const known=aliases.has(client)||Object.hasOwn(directory,client)||(await executor.query('SELECT 1 FROM queries WHERE client=$1 LIMIT 1',[client])).rowCount>0;
       if(!known)throw badRequest('Dispositivo não encontrado.');
       if(clean){if(!aliases.has(client)&&aliases.size>=MAX_ALIASES)throw badRequest(`Limite de ${MAX_ALIASES} nomes atingido.`);aliases.set(client,clean);}
       else aliases.delete(client);
-      setState('clientAliases',Object.fromEntries(aliases));
+      await setState('clientAliases',Object.fromEntries(aliases),executor);
       return {client,alias:clean||null};
     });
   };
-  const groupRows=(where,args,order='queries DESC,domain ASC',suffix='')=>sql.prepare(`SELECT domain,COUNT(*) queries,SUM(blocked) blocked,MAX(time_ms) lastMs FROM queries WHERE ${where} AND domain IS NOT NULL GROUP BY domain ORDER BY ${order} ${suffix}`).all(...args).map(row=>({domain:row.domain,queries:row.queries,blocked:row.blocked,lastSeen:new Date(row.lastMs).toISOString()}));
-  const overview=(filters={},now=new Date())=>{
+  const groupRows=async(where,args,order='queries DESC,domain ASC',suffix='',suffixArgs=[])=>{
+    const {rows}=await query(`SELECT domain,COUNT(*) queries,COALESCE(SUM(blocked),0) blocked,MAX(time_ms) last_ms FROM queries WHERE ${where} AND domain IS NOT NULL GROUP BY domain ORDER BY ${order} ${suffix}`,[...args,...suffixArgs]);
+    return rows.map(row=>({domain:row.domain,queries:Number(row.queries),blocked:Number(row.blocked),lastSeen:new Date(Number(row.last_ms)).toISOString()}));
+  };
+  const overview=async(filters={},now=new Date())=>{
     const {where,args,from,to}=filter(filters,now);
-    const totals=sql.prepare(`SELECT COUNT(*) queries,COALESCE(SUM(blocked),0) blocked,COUNT(DISTINCT domain) domains,COUNT(DISTINCT client) clients FROM queries WHERE ${where}`).get(...args);
+    const totals=(await query(`SELECT COUNT(*) queries,COALESCE(SUM(blocked),0) blocked,COUNT(DISTINCT domain) domains,COUNT(DISTINCT client) clients FROM queries WHERE ${where}`,args)).rows[0];
     const interval=to-from<=2*86400000?3600000:86400000;
-    const buckets=sql.prepare(`SELECT CAST((time_ms-?)/? AS INTEGER) bucket,COUNT(*) queries,SUM(blocked) blocked FROM queries WHERE ${where} GROUP BY bucket ORDER BY bucket`).all(from,interval,...args);
-    const byBucket=new Map(buckets.map(row=>[row.bucket,row]));const series=[];for(let index=0;from+index*interval<to;index++){const row=byBucket.get(index);series.push({time:new Date(from+index*interval).toISOString(),queries:row?.queries??0,blocked:row?.blocked??0});}
-    return {totals,series,topDomains:groupRows(where,args,'queries DESC,domain ASC','LIMIT 10'),topBlocked:groupRows(`${where} AND domain IN (SELECT domain FROM queries WHERE ${where} AND blocked=1)`,[...args,...args],'blocked DESC,queries DESC,domain ASC','LIMIT 10'),period:{from:new Date(from).toISOString(),to:new Date(to).toISOString()}};
+    const buckets=(await query(`SELECT ((time_ms - $${args.length+1}) / $${args.length+2})::bigint bucket,COUNT(*) queries,SUM(blocked) blocked FROM queries WHERE ${where} GROUP BY 1 ORDER BY 1`,[...args,from,interval])).rows;
+    const byBucket=new Map(buckets.map(row=>[Number(row.bucket),row]));const series=[];for(let index=0;from+index*interval<to;index++){const row=byBucket.get(index);series.push({time:new Date(from+index*interval).toISOString(),queries:number(row?.queries)??0,blocked:number(row?.blocked)??0});}
+    return {totals:{queries:Number(totals.queries),blocked:Number(totals.blocked),domains:Number(totals.domains),clients:Number(totals.clients)},series,topDomains:await groupRows(where,args,'queries DESC,domain ASC','LIMIT 10'),topBlocked:await groupRows(`${where} AND domain IN (SELECT domain FROM queries WHERE ${where} AND blocked=1)`,args,'blocked DESC,queries DESC,domain ASC','LIMIT 10'),period:{from:new Date(from).toISOString(),to:new Date(to).toISOString()}};
   };
-  const domains=(filters={},now=new Date())=>{
-    const {where,args}=filter(filters,now);const number=(value,fallback,max)=>{const n=Number(value??fallback);if(!Number.isInteger(n)||n<1||n>max)throw badRequest('Paginação inválida.');return n;};const page=number(filters.page,1,1000000),pageSize=number(filters.pageSize,20,100);
-    const search=filters.search??'';if(typeof search!=='string'||search.length>253)throw badRequest('Busca inválida.');const clause=`${where} AND instr(domain,?)>0`,values=[...args,search.toLowerCase()];
-    const total=sql.prepare(`SELECT COUNT(DISTINCT domain) n FROM queries WHERE ${clause}`).get(...values).n;
-    return {items:groupRows(clause,values,'queries DESC,domain ASC',`LIMIT ${pageSize} OFFSET ${(page-1)*pageSize}`).map(row=>({...row,isBlocked:false})),total,page,pageSize};
+  const domains=async(filters={},now=new Date())=>{
+    const {where,args}=filter(filters,now);const pageNumber=(value,fallback,max)=>{const n=Number(value??fallback);if(!Number.isInteger(n)||n<1||n>max)throw badRequest('Paginação inválida.');return n;};const page=pageNumber(filters.page,1,1000000),pageSize=pageNumber(filters.pageSize,20,100);
+    const search=filters.search??'';if(typeof search!=='string'||search.length>253)throw badRequest('Busca inválida.');const values=[...args,search.toLowerCase()];const clause=`${where} AND strpos(domain, $${args.length+1}) > 0`;
+    const total=Number((await query(`SELECT COUNT(DISTINCT domain) n FROM queries WHERE ${clause}`,values)).rows[0].n);
+    return {items:(await groupRows(clause,values,'queries DESC,domain ASC',`LIMIT $${values.length+1} OFFSET $${values.length+2}`,[pageSize,(page-1)*pageSize])).map(row=>({...row,isBlocked:false})),total,page,pageSize};
   };
-  const siteClients=(filters={},now=new Date())=>{
+  const siteClients=async(filters={},now=new Date())=>{
     const domain=filters.domain;if(typeof domain!=='string'||domain.length<1||domain.length>253||domain!==domain.toLowerCase())throw badRequest('Site inválido.');
-    const {where,args,from,to}=filter({...filters,client:undefined},now);const nameOf=names();
-    const items=sql.prepare(`SELECT client,MAX(client_name) name,COUNT(*) queries,SUM(blocked) blocked,MAX(time_ms) lastMs FROM queries WHERE ${where} AND domain=? GROUP BY client ORDER BY queries DESC,client ASC LIMIT 500`).all(...args,domain).map(row=>({id:row.client,name:nameOf(row.client,row.name),queries:row.queries,blocked:row.blocked,lastSeen:new Date(row.lastMs).toISOString()}));
-    const totals=sql.prepare(`SELECT COUNT(*) queries,COALESCE(SUM(blocked),0) blocked,COUNT(DISTINCT client) clients FROM queries WHERE ${where} AND domain=?`).get(...args,domain);
-    return {domain,items,totals,period:{from:new Date(from).toISOString(),to:new Date(to).toISOString()}};
+    const {where,args,from,to}=filter({...filters,client:undefined},now);const nameOf=await names();
+    const rows=(await query(`SELECT client,MAX(client_name) name,COUNT(*) queries,SUM(blocked) blocked,MAX(time_ms) last_ms FROM queries WHERE ${where} AND domain=$${args.length+1} GROUP BY client ORDER BY queries DESC,client ASC LIMIT 500`,[...args,domain])).rows;
+    const items=rows.map(row=>({id:row.client,name:nameOf(row.client,row.name),queries:Number(row.queries),blocked:Number(row.blocked),lastSeen:new Date(Number(row.last_ms)).toISOString()}));
+    const totals=(await query(`SELECT COUNT(*) queries,COALESCE(SUM(blocked),0) blocked,COUNT(DISTINCT client) clients FROM queries WHERE ${where} AND domain=$${args.length+1}`,[...args,domain])).rows[0];
+    return {domain,items,totals:{queries:Number(totals.queries),blocked:Number(totals.blocked),clients:Number(totals.clients)},period:{from:new Date(from).toISOString(),to:new Date(to).toISOString()}};
   };
-  const insertRow=sql.prepare('INSERT OR IGNORE INTO queries(identity,occurrence,precise_time,time_ms,domain,hostname,client,client_name,blocked,reason,elapsed_ms,cached,upstream) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)');
-  const fillRow=sql.prepare('UPDATE queries SET elapsed_ms=COALESCE(elapsed_ms,?),cached=COALESCE(cached,?),upstream=COALESCE(upstream,?) WHERE identity=? AND occurrence=?');
-  // Returns 1 only for a new row; an existing row just gets its missing latency fields filled.
-  const insert={run(row){
-    const elapsed=row.elapsedMs??null,cached=row.cached==null?null:row.cached?1:0,upstream=row.upstream??null;
-    const result=insertRow.run(row.identity,row.occurrence,row.preciseTime,row.timeMs,row.domain,row.hostname,row.client,row.clientName,row.blocked?1:0,row.reason,elapsed,cached,upstream);
-    if(Number(result.changes)===0&&(elapsed!==null||cached!==null||upstream!==null))fillRow.run(elapsed,cached,upstream,row.identity,row.occurrence);
-    return result;}};
-  const {insights,latency,hiddenDomains,clientActivity,clientDay}=createInsights({sql,filter,getState,names});
-  return {sql,tx,getState,setState,overview,domains,siteClients,insights,latency,hiddenDomains,clientActivity,clientDay,
-    setHiddenDomains(items){setState('hiddenDomains',items);return items;},
+  const rowInput=row=>({identity:row.identity,occurrence:row.occurrence,precise_time:row.preciseTime,time_ms:row.timeMs,domain:row.domain??null,hostname:row.hostname,client:row.client,client_name:row.clientName??null,blocked:row.blocked?1:0,reason:row.reason,elapsed_ms:row.elapsedMs??null,cached:row.cached==null?null:row.cached?1:0,upstream:row.upstream??null});
+  const ROW_COLUMNS='identity text, occurrence integer, precise_time text, time_ms bigint, domain text, hostname text, client text, client_name text, blocked integer, reason text, elapsed_ms double precision, cached integer, upstream text';
+  const rowSelect='identity,occurrence,precise_time,time_ms,domain,hostname,client,client_name,blocked,reason,elapsed_ms,cached,upstream';
+  const writeRows=async(client,rows)=>{
+    if(rows.length===0)return 0;
+    const input=JSON.stringify(rows.map(rowInput));
+    const inserted=await client.query(`INSERT INTO queries(${rowSelect}) SELECT ${rowSelect} FROM jsonb_to_recordset($1::jsonb) AS x(${ROW_COLUMNS}) ON CONFLICT (identity, occurrence) DO NOTHING RETURNING 1`,[input]);
+    await client.query(`UPDATE queries q SET elapsed_ms=COALESCE(q.elapsed_ms, x.elapsed_ms),cached=COALESCE(q.cached, x.cached),upstream=COALESCE(q.upstream, x.upstream) FROM jsonb_to_recordset($1::jsonb) AS x(${ROW_COLUMNS}) WHERE q.identity=x.identity AND q.occurrence=x.occurrence AND (x.elapsed_ms IS NOT NULL OR x.cached IS NOT NULL OR x.upstream IS NOT NULL) AND (q.elapsed_ms IS NULL OR q.cached IS NULL OR q.upstream IS NULL)`,[input]);
+    return inserted.rowCount;
+  };
+  const importPage=(rows,checkpoint)=>transaction(async client=>{
+    const count=await writeRows(client,rows);
+    await setState('syncCheckpoint',checkpoint,client);
+    return count;
+  });
+  const beginStage=()=>transaction(async client=>{await client.query('DELETE FROM sync_staging');await setState('syncCheckpoint',{offset:0,completed:false},client);});
+  const stageOccurrences=async identity=>Number((await query("SELECT COUNT(*) n FROM sync_staging WHERE payload ->> 'identity' = $1",[identity])).rows[0].n);
+  const stagePage=(rows,checkpoint)=>transaction(async client=>{await client.query('INSERT INTO sync_staging(payload) SELECT value FROM jsonb_array_elements($1::jsonb)',[JSON.stringify(rows)]);await setState('syncCheckpoint',checkpoint,client);});
+  const stageColumns=`payload ->> 'identity',(payload ->> 'occurrence')::int,payload ->> 'preciseTime',(payload ->> 'timeMs')::bigint,payload ->> 'domain',payload ->> 'hostname',payload ->> 'client',payload ->> 'clientName',CASE WHEN (payload ->> 'blocked')::boolean THEN 1 ELSE 0 END,payload ->> 'reason',(payload ->> 'elapsedMs')::double precision,CASE WHEN payload ->> 'cached' IS NULL THEN NULL WHEN (payload ->> 'cached')::boolean THEN 1 ELSE 0 END,payload ->> 'upstream'`;
+  const commitStage=(checkpoint,syncState,cutoff=0,extraState={})=>transaction(async client=>{
+    const inserted=await client.query(`INSERT INTO queries(${rowSelect}) SELECT ${stageColumns} FROM sync_staging WHERE (payload ->> 'timeMs')::bigint >= $1 ON CONFLICT (identity, occurrence) DO NOTHING RETURNING 1`,[cutoff]);
+    await client.query(`UPDATE queries q SET elapsed_ms=COALESCE(q.elapsed_ms,(s.payload ->> 'elapsedMs')::double precision),cached=COALESCE(q.cached,CASE WHEN s.payload ->> 'cached' IS NULL THEN NULL WHEN (s.payload ->> 'cached')::boolean THEN 1 ELSE 0 END),upstream=COALESCE(q.upstream,s.payload ->> 'upstream') FROM sync_staging s WHERE (s.payload ->> 'timeMs')::bigint >= $1 AND q.identity=(s.payload ->> 'identity') AND q.occurrence=(s.payload ->> 'occurrence')::int AND ((s.payload ->> 'elapsedMs') IS NOT NULL OR (s.payload ->> 'cached') IS NOT NULL OR (s.payload ->> 'upstream') IS NOT NULL) AND (q.elapsed_ms IS NULL OR q.cached IS NULL OR q.upstream IS NULL)`,[cutoff]);
+    await client.query('DELETE FROM sync_staging');
+    await setState('syncCheckpoint',checkpoint,client);
+    await setState('sync',syncState,client);
+    for(const [key,value] of Object.entries(extraState))await setState(key,value,client);
+    return inserted.rowCount;
+  });
+  const retain=async cutoff=>{await query('DELETE FROM queries WHERE time_ms < $1',[cutoff]);await query('DELETE FROM sessions WHERE expires_at < $1',[Date.now()]);};
+  const clients=async()=>{
+    const [aliases,directory]=await Promise.all([getState('clientAliases',{}),getState('clientDirectory',{})]),nameOf=namesFrom(aliases,directory);
+    const entry=(id,queryName,queries,lastMs)=>({id,name:nameOf(id,queryName),alias:own(aliases,id)||null,originalName:own(directory,id)||queryName||null,queries,lastSeen:lastMs==null?null:new Date(lastMs).toISOString()});
+    const list=new Map();
+    for(const id of [...Object.keys(directory),...Object.keys(aliases)])list.set(id,entry(id,null,0,null));
+    for(const row of (await query('SELECT client AS id,MAX(client_name) AS name,COUNT(*) AS queries,MAX(time_ms) AS last_ms FROM queries GROUP BY client')).rows)list.set(row.id,entry(row.id,row.name,Number(row.queries),number(row.last_ms)));
+    return [...list.values()].sort((a,b)=>b.queries-a.queries||a.id.localeCompare(b.id));
+  };
+  const coverage=async()=>{const row=(await query('SELECT COUNT(*) imported_count,MIN(time_ms) oldest_ms,MAX(time_ms) latest_ms FROM queries')).rows[0];return {importedCount:Number(row.imported_count),oldestMs:number(row.oldest_ms),latestMs:number(row.latest_ms)};};
+  const audit=async()=>(await query('SELECT id,action,domain,actor,status,created_at AS "createdAt",detail FROM audit ORDER BY id DESC LIMIT 50')).rows;
+  const {insights,latency,hiddenDomains,clientActivity,clientDay}=createInsights({query,filter,getState,names});
+  return {query,transaction,close,getState,setState,overview,domains,siteClients,insights,latency,hiddenDomains,clientActivity,clientDay,
+    setHiddenDomains(items){return setState('hiddenDomains',items).then(()=>items);},
     setClientAlias,
-    importPage(rows,checkpoint){return tx(()=>{let count=0;for(const row of rows)count+=Number(insert.run(row).changes);setState('syncCheckpoint',checkpoint);return count;});},
-    beginStage(){tx(()=>{sql.prepare('DELETE FROM sync_staging').run();setState('syncCheckpoint',{offset:0,completed:false});});},
-    stageOccurrences(identity){return sql.prepare("SELECT COUNT(*) n FROM sync_staging WHERE json_extract(payload,'$.identity')=?").get(identity).n;},
-    stagePage(rows,checkpoint){tx(()=>{const stage=sql.prepare('INSERT INTO sync_staging(payload) VALUES(?)');for(const row of rows)stage.run(JSON.stringify(row));setState('syncCheckpoint',checkpoint);});},
-    commitStage(checkpoint,syncState,cutoff=-Infinity,extraState={}){return tx(()=>{let count=0;for(const {payload} of sql.prepare('SELECT payload FROM sync_staging ORDER BY position').iterate()){const row=JSON.parse(payload);if(row.timeMs>=cutoff)count+=Number(insert.run(row).changes);}sql.prepare('DELETE FROM sync_staging').run();setState('syncCheckpoint',checkpoint);setState('sync',syncState);for(const [key,value] of Object.entries(extraState))setState(key,value);return count;});},
-    retain(cutoff){sql.prepare('DELETE FROM queries WHERE time_ms<?').run(cutoff);sql.prepare('DELETE FROM sessions WHERE expires_at<?').run(Date.now());},
-    clients(){
-      const aliases=getState('clientAliases',{}),directory=getState('clientDirectory',{}),nameOf=names();
-      const entry=(id,queryName,queries,lastMs)=>({id,name:nameOf(id,queryName),alias:own(aliases,id)||null,originalName:own(directory,id)||queryName||null,queries,lastSeen:lastMs==null?null:new Date(lastMs).toISOString()});
-      const clients=new Map();
-      for(const id of [...Object.keys(directory),...Object.keys(aliases)])clients.set(id,entry(id,null,0,null));
-      for(const row of sql.prepare('SELECT client AS id,MAX(client_name) AS name,COUNT(*) AS queries,MAX(time_ms) AS lastMs FROM queries GROUP BY client').all())clients.set(row.id,entry(row.id,row.name,row.queries,row.lastMs));
-      return [...clients.values()].sort((a,b)=>b.queries-a.queries||a.id.localeCompare(b.id));
-    },
-    coverage(){return sql.prepare('SELECT COUNT(*) importedCount,MIN(time_ms) oldestMs,MAX(time_ms) latestMs FROM queries').get();},
-    audit(){return sql.prepare('SELECT id,action,domain,actor,status,created_at AS createdAt,detail FROM audit ORDER BY id DESC LIMIT 50').all();},
-    close(){sql.close();}};
+    importPage,beginStage,stageOccurrences,stagePage,commitStage,retain,clients,coverage,audit};
+}
+
+/** Accepts a PostgreSQL interface (query/transaction/close) or a DATABASE_URL / {databaseUrl} config. */
+export function openDatabase(input){
+  if(isPostgresInterface(input))return createRepository(input);
+  const config=typeof input==='string'?{databaseUrl:input}:{...(input??{})};
+  return createRepository(createPostgres(config));
 }

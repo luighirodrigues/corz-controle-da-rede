@@ -28,6 +28,8 @@ function normalize(entry){
   const identity=createHash('sha256').update(canonical(immutable)).digest('hex');
   return {identity,preciseTime:entry.time,timeMs:Number(ns/1000000n),domain:domain??null,hostname,client:entry.client_id||entry.client,clientName:typeof entry.client_info?.name==='string'?entry.client_info.name:null,blocked:entry.reason.startsWith('Filtered'),reason:entry.reason,...latency(entry)};
 }
+// A PostgreSQL failure must not surface query text through the panel status.
+const publicError=error=>typeof error?.status==='number'||error?.expose===true?error.message:'A coleta não pôde ser concluída por um erro interno.';
 
 /**
  * v0.107.79 accepts older_than + offset independently. Hold older_than fixed at
@@ -43,42 +45,42 @@ function normalize(entry){
  */
 export function createSync({db,resolver,retentionDays=90,pageSize=1000,maxPages=500,overlapMs=5*60000,latencyBackfillDays=7,catalogRefreshMs=86400000,now=()=>new Date()}){
   let job=null;
-  let state=db.getState('sync',{lastSuccess:null,lastError:null,complete:false,gaps:[]});
-  const status=()=>{const coverage=db.coverage();return {running:!!job,lastSuccess:state.lastSuccess,lastError:state.lastError,importedCount:coverage.importedCount,oldestQuery:coverage.oldestMs===null?null:new Date(coverage.oldestMs).toISOString(),latestQuery:coverage.latestMs===null?null:new Date(coverage.latestMs).toISOString(),complete:state.complete,gaps:state.gaps};};
-  const save=()=>db.setState('sync',state);
+  let state={lastSuccess:null,lastError:null,complete:false,gaps:[]};
+  const status=async()=>{const coverage=await db.coverage();return {running:!!job,lastSuccess:state.lastSuccess,lastError:state.lastError,importedCount:coverage.importedCount,oldestQuery:coverage.oldestMs===null?null:new Date(coverage.oldestMs).toISOString(),latestQuery:coverage.latestMs===null?null:new Date(coverage.latestMs).toISOString(),complete:state.complete,gaps:state.gaps};};
+  const save=(executor=db)=>db.setState('sync',state,executor);
   async function collect(){
-    state={...state,complete:false,lastError:null};save();
-    const cutoff=now().getTime()-retentionDays*86400000;db.retain(cutoff);
-    const metadata=resolver.clients?.().then(data=>{
+    state={...(await db.getState('sync',state)),complete:false,lastError:null};await save();
+    const cutoff=now().getTime()-retentionDays*86400000;await db.retain(cutoff);
+    const metadata=resolver.clients?.().then(async data=>{
       const directory={};for(const client of data.auto_clients??[])if(typeof client.ip==='string'&&typeof client.name==='string')directory[client.ip]=client.name;
       for(const client of data.clients??[])for(const id of client.ids??[])if(typeof id==='string'&&typeof client.name==='string')directory[id]=client.name;
-      db.setState('clientDirectory',directory);
+      await db.setState('clientDirectory',directory);
     }).catch(()=>{});
     // App catalog changes rarely: refresh at most daily and keep the previous one on failure.
-    const catalogAt=db.getState('serviceCatalog')?.catalogAt;
+    const catalogAt=(await db.getState('serviceCatalog'))?.catalogAt;
     const catalog=resolver.blockedServices&&(!catalogAt||now().getTime()-Date.parse(catalogAt)>=catalogRefreshMs)?resolver.blockedServices().then(list=>db.setState('serviceCatalog',buildServiceCatalog(list,now().toISOString()))).catch(()=>{}):null;
     try{
       // Status refresh runs independently so an unavailable auxiliary endpoint
       // cannot suppress readable query history.
       resolver.status?.().catch(()=>{});
       for(let attempt=0;attempt<3;attempt++){
-        let checkpoint=attempt===0?db.getState('syncCheckpoint'):null,first=null;
+        let checkpoint=attempt===0?await db.getState('syncCheckpoint'):null,first=null;
         if(checkpoint&&!checkpoint.completed&&checkpoint.firstSignature&&checkpoint.pageSize===pageSize&&checkpoint.retentionDays===retentionDays){
           first=await resolver.querylog({older_than:checkpoint.anchor,offset:0,limit:pageSize});
           if(canonical(first.data.map(normalize))!==checkpoint.firstSignature)checkpoint=null;
         }else checkpoint=null;
         if(!checkpoint){
-          db.beginStage();
+          await db.beginStage();
           const head=await resolver.querylog({offset:0,limit:pageSize});
           if(head.data.length===0){
             const historyGaps=[...new Set([...(state.historyGaps??[]),'O resolvedor DNS não retornou consultas disponíveis.'])];
             state={...state,lastSuccess:now().toISOString(),lastError:null,complete:true,gaps:historyGaps,historyGaps};
-            db.tx(()=>{db.setState('syncCheckpoint',{offset:0,completed:true,updatedAt:now().toISOString()});save();});return;
+            await db.transaction(async client=>{await db.setState('syncCheckpoint',{offset:0,completed:true,updatedAt:now().toISOString()},client);await save(client);});return;
           }
           const anchor=formatNs(head.data.map(row=>timestampNs(row.time)).reduce((a,b)=>a>b?a:b)+1n);
           first=await resolver.querylog({older_than:anchor,offset:0,limit:pageSize});
           const previousWatermark=state.retentionDays===retentionDays?(state.watermark??null):null;
-          const backfill=db.getState('latencyBackfill',{pending:false}).pending===true;
+          const backfill=(await db.getState('latencyBackfill',{pending:false})).pending===true;
           // One-off re-read so rows imported before latency columns existed are filled by the upsert.
           const lowerBound=previousWatermark?Math.max(cutoff,backfill?now().getTime()-latencyBackfillDays*86400000:Number(timestampNs(previousWatermark)/1000000n)-overlapMs):cutoff;
           checkpoint={anchor,offset:0,pageSize,retentionDays,firstSignature:canonical(first.data.map(normalize)),lowerBound,oldest:null,previousWatermark,latencyBackfill:backfill,completed:false};
@@ -91,10 +93,10 @@ export function createSync({db,resolver,retentionDays=90,pageSize=1000,maxPages=
           if(data.data.length>pageSize)throw new Error('O resolvedor DNS ignorou o limite de paginação.');
           const rows=data.data.map(normalize);
           const pageOccurrences=new Map();
-          for(const row of rows){row.occurrence=(pageOccurrences.get(row.identity)??db.stageOccurrences(row.identity))+1;pageOccurrences.set(row.identity,row.occurrence);oldest=oldest===null?row.timeMs:Math.min(oldest,row.timeMs);}
+          for(const row of rows){row.occurrence=(pageOccurrences.get(row.identity)??await db.stageOccurrences(row.identity))+1;pageOccurrences.set(row.identity,row.occurrence);oldest=oldest===null?row.timeMs:Math.min(oldest,row.timeMs);}
           offset+=rows.length;
           checkpoint={...checkpoint,offset,oldest,updatedAt:now().toISOString()};
-          db.stagePage(rows.filter(row=>row.timeMs>=lowerBound),checkpoint);
+          await db.stagePage(rows.filter(row=>row.timeMs>=lowerBound),checkpoint);
           if(rows.length<pageSize||rows.every(row=>row.timeMs<lowerBound)){done=true;break;}
         }
         if(!done)throw new Error('A coleta atingiu o limite de páginas desta execução. O checkpoint será retomado na próxima tentativa; verifique possível paginação sem progresso se o problema persistir.');
@@ -105,9 +107,9 @@ export function createSync({db,resolver,retentionDays=90,pageSize=1000,maxPages=
         if(checkpoint.previousWatermark&&oldest!==null&&oldest>Number(timestampNs(checkpoint.previousWatermark)/1000000n))historyGaps.push(`O histórico remoto já não cobre o intervalo após ${checkpoint.previousWatermark}; pode haver consultas perdidas durante a interrupção.`);
         const gaps=[...new Set(historyGaps)].slice(-20);
         state={...state,lastSuccess:now().toISOString(),lastError:null,complete:true,gaps,historyGaps:gaps,retentionDays,watermark:formatNs(timestampNs(anchor)-1n)};
-        db.commitStage({...checkpoint,completed:true,updatedAt:now().toISOString()},state,cutoff,checkpoint.latencyBackfill?{latencyBackfill:{pending:false,completedAt:now().toISOString()}}:{});return;
+        await db.commitStage({...checkpoint,completed:true,updatedAt:now().toISOString()},state,cutoff,checkpoint.latencyBackfill?{latencyBackfill:{pending:false,completedAt:now().toISOString()}}:{});return;
       }
-    }catch(error){state={...state,complete:false,lastError:error.message,gaps:[...new Set([...(state.historyGaps??[]),'A última coleta não foi concluída; pode haver consultas ainda não importadas.'])]};save();throw error;}finally{await metadata;await catalog;}
+    }catch(error){state={...state,complete:false,lastError:publicError(error),gaps:[...new Set([...(state.historyGaps??[]),'A última coleta não foi concluída; pode haver consultas ainda não importadas.'])]};await save();throw error;}finally{await metadata;await catalog;}
   }
   return {status,run(){if(job)return job;job=collect().finally(()=>{job=null;});return job;},async close(){await job?.catch(()=>{});}};
 }
