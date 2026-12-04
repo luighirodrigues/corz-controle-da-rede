@@ -183,13 +183,16 @@ export function createRouterRepository() {
       return row;
     },
 
-    async upsertCredential(tx, routerId, encryptedSecret) {
+    async upsertCredential(tx, routerId, ciphertext, keyVersion = 1) {
       await tx.query(
-        `INSERT INTO router_credentials (router_id, encrypted_secret, updated_at)
-         VALUES ($1, $2, now())
+        `INSERT INTO router_credentials (router_id, ciphertext, secret_ref, key_version, updated_at)
+         VALUES ($1, $2, NULL, $3, now())
          ON CONFLICT (router_id)
-         DO UPDATE SET encrypted_secret = excluded.encrypted_secret, updated_at = now()`,
-        [routerId, encryptedSecret],
+         DO UPDATE SET ciphertext = excluded.ciphertext,
+                       secret_ref = NULL,
+                       key_version = excluded.key_version,
+                       updated_at = now()`,
+        [routerId, ciphertext, keyVersion],
       );
     },
 
@@ -197,10 +200,10 @@ export function createRouterRepository() {
       const {
         rows: [row],
       } = await exec.query(
-        `SELECT encrypted_secret FROM router_credentials WHERE router_id = $1`,
+        `SELECT ciphertext FROM router_credentials WHERE router_id = $1`,
         [routerId],
       );
-      return row?.encrypted_secret ?? null;
+      return row?.ciphertext ?? null;
     },
 
     async updateRouter(tx, { companyId, routerId, fields }) {

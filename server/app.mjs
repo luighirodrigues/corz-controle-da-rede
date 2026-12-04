@@ -9,10 +9,23 @@ import { HttpError } from "./errors.mjs";
 import { USERNAME_UNIQUE_INDEX } from "./postgres.mjs";
 import { installAuthRoutes } from "./auth/routes.mjs";
 import { installCompanyRoutes } from "./companies/routes.mjs";
+import {
+  createRouterService,
+  installRouterRoutes,
+} from "./routers/routes.mjs";
 import { randomUUID } from "node:crypto";
 import { validateHiddenDomains } from "./insights.mjs";
 
-export function createApp({ config, db, resolver, sync, blocks }) {
+export function createApp({
+  config,
+  db,
+  resolver,
+  sync,
+  blocks,
+  routerAdapters = null,
+  routerService = createRouterService({ db, config, adapters: routerAdapters }),
+  beforeRouterUpdate = null,
+}) {
   const app = express();
   app.set("trust proxy", config.trustedProxies ?? []);
   app.use((req, res, next) => {
@@ -71,6 +84,14 @@ export function createApp({ config, db, resolver, sync, blocks }) {
   const { audit } = installAuthRoutes(api, { auth, config, db });
   api.use(auth.requireUser);
   installCompanyRoutes(api, { auth, db, audit });
+  installRouterRoutes(api, {
+    db,
+    auth,
+    config,
+    audit,
+    routerService,
+    beforeRouterUpdate,
+  });
   api.get("/status", authorize("network.read"), async (_req, res) => {
     let connection;
     if (resolver.connectionStatus) {

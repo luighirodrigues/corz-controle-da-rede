@@ -1,66 +1,13 @@
 import { HttpError } from "../errors.mjs";
 import { createSecurityAudit } from "../security-audit.mjs";
+import {
+  parsePositiveId,
+  resolveCompanyScope,
+  resolveRouterScope,
+} from "../companies/scope.mjs";
 import { createRouterService } from "./service.mjs";
 
 export { createRouterService };
-
-function parsePositiveId(raw) {
-  if (typeof raw !== "string" || !/^[0-9]+$/.test(raw)) {
-    throw new HttpError(404, "Recurso não encontrado.");
-  }
-  const id = Number(raw);
-  if (!Number.isSafeInteger(id) || id < 1 || id > 2147483647) {
-    throw new HttpError(404, "Recurso não encontrado.");
-  }
-  return id;
-}
-
-async function defaultAuthorizeCompany({
-  db,
-  tx = null,
-  user,
-  companyId,
-  allowedRoles = ["admin", "operator", "viewer"],
-  requireActive = false,
-}) {
-  if (!user) throw new HttpError(401, "Entre para continuar.");
-  const exec = tx ?? db;
-  const {
-    rows: [company],
-  } = await exec.query("SELECT id, name, active FROM companies WHERE id = $1", [
-    companyId,
-  ]);
-  if (!company) throw new HttpError(404, "Empresa não encontrada.");
-
-  if (user.role === "admin") {
-    if (requireActive && !company.active) {
-      throw new HttpError(409, "Empresa desativada.");
-    }
-    if (!allowedRoles.includes("admin")) {
-      throw new HttpError(403, "Permissão insuficiente.");
-    }
-    return { company, role: "admin" };
-  }
-
-  if (user.role !== "company_member") {
-    // Global viewer or unknown role has no access to company router inventory.
-    throw new HttpError(404, "Empresa não encontrada.");
-  }
-
-  const {
-    rows: [membership],
-  } = await exec.query(
-    "SELECT role FROM company_memberships WHERE company_id = $1 AND user_id = $2",
-    [companyId, user.id],
-  );
-  if (!company.active || !membership) {
-    throw new HttpError(404, "Empresa não encontrada.");
-  }
-  if (!allowedRoles.includes(membership.role)) {
-    throw new HttpError(403, "Permissão insuficiente.");
-  }
-  return { company, role: membership.role };
-}
 
 export function installRouterRoutes(
   api,
@@ -68,16 +15,30 @@ export function installRouterRoutes(
     db,
     auth,
     config,
+    audit = createSecurityAudit(db),
     routerService = createRouterService({ db, config }),
     authorizeCompany = null,
     beforeRouterUpdate = null,
   },
 ) {
-  const audit = createSecurityAudit(db);
-  const checkCompany = authorizeCompany ?? defaultAuthorizeCompany;
-
-  async function authorizeScope({ req, tx = null, companyId, allowedRoles, requireActive = false }) {
-    const scope = await checkCompany({
+  async function authorizeCompanyScope({
+    req,
+    tx = null,
+    companyId,
+    allowedRoles = ["admin", "operator", "viewer"],
+    requireActive = false,
+    lock = null,
+  }) {
+    if (!authorizeCompany) {
+      return resolveCompanyScope(tx ?? db, {
+        user: req.user,
+        companyId,
+        requiredRoles: allowedRoles,
+        lock,
+        allowInactiveAdmin: !requireActive,
+      });
+    }
+    const scope = await authorizeCompany({
       db,
       tx,
       req,
@@ -85,6 +46,7 @@ export function installRouterRoutes(
       companyId,
       allowedRoles,
       requireActive,
+      lock,
     });
     if (!scope || !allowedRoles.includes(scope.role)) {
       throw new HttpError(403, "Permissão insuficiente.");
@@ -95,9 +57,59 @@ export function installRouterRoutes(
     return scope;
   }
 
+  async function authorizeRouterScope({
+    req,
+    tx = null,
+    companyId,
+    routerId,
+    allowedRoles,
+    requireActive = false,
+    companyLock = null,
+    routerLock = null,
+  }) {
+    let scope;
+    if (!authorizeCompany) {
+      scope = await resolveRouterScope(tx ?? db, {
+        user: req.user,
+        companyId,
+        routerId,
+        requiredRoles: ["admin", "operator", "viewer"],
+        companyLock,
+        routerLock,
+        allowInactiveAdmin: !requireActive,
+      });
+    } else {
+      scope = await authorizeCompanyScope({
+        req,
+        tx,
+        companyId,
+        allowedRoles: ["admin", "operator", "viewer"],
+        requireActive,
+        lock: companyLock,
+      });
+      const lockSql =
+        routerLock === "update"
+          ? " FOR UPDATE"
+          : routerLock === "share"
+            ? " FOR SHARE"
+            : "";
+      const {
+        rows: [router],
+      } = await (tx ?? db).query(
+        `SELECT id FROM routers WHERE company_id=$1 AND id=$2${lockSql}`,
+        [companyId, routerId],
+      );
+      if (!router) throw new HttpError(404, "Equipamento não encontrado.");
+    }
+    if (!allowedRoles.includes(scope.role)) {
+      throw new HttpError(403, "Acesso não autorizado.");
+    }
+    return scope;
+  }
+
   api.get("/companies/:companyId/routers", async (req, res) => {
-    const companyId = parsePositiveId(req.params.companyId);
-    await authorizeScope({
+    const companyId = parsePositiveId(req.params.companyId, "Empresa não encontrada.");
+    await authorizeCompanyScope({
       req,
       companyId,
       allowedRoles: ["admin", "operator", "viewer"],
@@ -107,51 +119,58 @@ export function installRouterRoutes(
   });
 
   api.post("/companies/:companyId/routers", auth.requireStrong, async (req, res) => {
-    const companyId = parsePositiveId(req.params.companyId);
+    const companyId = parsePositiveId(req.params.companyId, "Empresa não encontrada.");
     const created = await db.transaction(async (tx) => {
-      await authorizeScope({
+      await authorizeCompanyScope({
         req,
         tx,
         companyId,
         allowedRoles: ["admin"],
         requireActive: true,
+        lock: "share",
       });
-      return routerService.createRouter({ companyId, input: req.body, tx });
+      const router = await routerService.createRouter({ companyId, input: req.body, tx });
+      await audit(req, "router.created", "success", router.id, tx);
+      return router;
     });
-    await audit(req, "router.created", "success", created.id);
     res.status(201).json(created);
   });
 
   api.patch("/companies/:companyId/routers/:routerId", auth.requireStrong, async (req, res) => {
-    const companyId = parsePositiveId(req.params.companyId);
-    const routerId = parsePositiveId(req.params.routerId);
+    const companyId = parsePositiveId(req.params.companyId, "Empresa não encontrada.");
+    const routerId = parsePositiveId(req.params.routerId, "Equipamento não encontrado.");
     const updated = await db.transaction(async (tx) => {
-      await authorizeScope({
+      await authorizeRouterScope({
         req,
         tx,
         companyId,
+        routerId,
         allowedRoles: ["admin"],
+        companyLock: "share",
+        routerLock: "update",
       });
-      return routerService.updateRouter({
+      const router = await routerService.updateRouter({
         companyId,
         routerId,
         input: req.body,
         beforeRouterUpdate,
         tx,
       });
+      await audit(req, "router.updated", "success", router.id, tx);
+      return router;
     });
-    await audit(req, "router.updated", "success", updated.id);
     res.json(updated);
   });
 
   api.post(
     "/companies/:companyId/routers/:routerId/connection-test",
     async (req, res) => {
-      const companyId = parsePositiveId(req.params.companyId);
-      const routerId = parsePositiveId(req.params.routerId);
-      await authorizeScope({
+      const companyId = parsePositiveId(req.params.companyId, "Empresa não encontrada.");
+      const routerId = parsePositiveId(req.params.routerId, "Equipamento não encontrado.");
+      await authorizeRouterScope({
         req,
         companyId,
+        routerId,
         allowedRoles: ["admin", "operator"],
         requireActive: true,
       });

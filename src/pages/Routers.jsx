@@ -177,6 +177,7 @@ function RouterFormModal({ company, router, currentUser, onClose, onSaved }) {
               value={name}
               onChange={(event) => setName(event.target.value)}
               required
+              minLength={2}
               maxLength={100}
               autoComplete="off"
               placeholder="Ex.: AR280 Matriz"
@@ -204,7 +205,8 @@ function RouterFormModal({ company, router, currentUser, onClose, onSaved }) {
                 value={model}
                 onChange={(event) => setModel(event.target.value)}
                 required
-                maxLength={80}
+                minLength={2}
+                maxLength={64}
                 autoComplete="off"
                 placeholder={brand === 'huawei' ? 'AR280' : 'Ex.: RB750Gr3'}
                 disabled={busy}
@@ -260,7 +262,7 @@ function RouterFormModal({ company, router, currentUser, onClose, onSaved }) {
                 value={username}
                 onChange={(event) => setUsername(event.target.value)}
                 required
-                maxLength={80}
+                maxLength={64}
                 autoComplete="off"
                 disabled={busy}
               />

@@ -121,7 +121,7 @@ function CompanyForm({ company, currentUser, onClose, onSaved }) {
               onChange={(event) => setName(event.target.value)}
               required
               minLength={2}
-              maxLength={120}
+              maxLength={100}
               autoComplete="off"
               placeholder="Nome da empresa"
               disabled={busy}
