@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createTestDatabase } from './postgres-fixture.mjs';
 import { openDatabase } from '../server/db.mjs';
 import { buildServiceCatalog, matchService, validateHiddenDomains } from '../server/insights.mjs';
+import { activate, fixture, password } from './auth-fixture.mjs';
 
 // 2026-10-28 is a Wednesday. Brasilia = UTC-3.
 const now = new Date('2026-10-28T20:00:00Z');
@@ -186,5 +187,37 @@ test('hidden domain validation', () => {
   }
 });
 
-// HTTP coverage with real auth/session is ported with the auth wave; it depends on the repository contract being available to auth.
-test.skip('HTTP: readers see insights, latency and hidden list; only admins edit; edits are audited', () => {});
+test('HTTP: readers see insights, latency and hidden list; only admins edit; edits are audited', async (t) => {
+  const { db, request } = await fixture(t, { repository: true });
+  assert.equal((await request('/insights')).status, 401);
+  assert.equal((await request('/latency')).status, 401);
+  assert.equal((await request('/hidden-domains')).status, 401);
+  await activate(request);
+  const base = Date.now() - 3600000;
+  await db.importPage([at(new Date(base).toISOString(), 'a.com', { elapsedMs: 12, cached: false, upstream: '8.8.8.8:53' })], { offset: 0, completed: true });
+
+  const initial = await request('/hidden-domains');
+  assert.equal(initial.status, 200);
+  assert.ok(initial.data.items.includes('googleapis.com'));
+  assert.equal((await request('/hidden-domains', { items: ['Bad.com'] }, 'PUT')).status, 400);
+  assert.equal((await request('/hidden-domains', { items: ['a.com', 'a.com'] }, 'PUT')).status, 400);
+  const saved = await request('/hidden-domains', { items: ['gstatic.com', 'icloud.com'] }, 'PUT');
+  assert.equal(saved.status, 200);
+  assert.deepEqual((await request('/hidden-domains')).data.items, ['gstatic.com', 'icloud.com']);
+  const audit = (await db.query("SELECT actor,result FROM security_audit WHERE action='hidden.update'")).rows;
+  assert.deepEqual(audit.map((row) => ({ ...row })), [{ actor: 1, result: 'success' }]);
+
+  assert.equal((await request('/insights?range=24h&hourFrom=08:00')).status, 400);
+  const insights = await request('/insights?range=24h&showHidden=1');
+  assert.equal(insights.status, 200);
+  assert.equal(insights.data.sites.items[0].domain, 'a.com');
+  assert.equal((await request('/latency?range=24h')).data.summary.avgMs, 12);
+
+  const invite = await request('/users', { name: 'Reader', username: 'reader', role: 'viewer' });
+  await request('/logout', {});
+  assert.equal((await request('/auth/activate', { token: invite.data.token, password })).status, 200);
+  for (const route of ['/insights?range=24h', '/latency?range=24h', '/hidden-domains']) assert.equal((await request(route)).status, 200, route);
+  assert.equal((await request('/insights?range=24h&showHidden=1')).status, 200);
+  assert.equal((await request('/hidden-domains', { items: [] }, 'PUT')).status, 403);
+  assert.deepEqual((await request('/hidden-domains')).data.items, ['gstatic.com', 'icloud.com']);
+});

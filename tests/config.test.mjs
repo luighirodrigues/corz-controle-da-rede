@@ -52,3 +52,30 @@ test('config rejects a panel database URL with only the user changed',async()=>{
   });
   assert.throws(()=>testDatabaseUrl({}),/TEST_DATABASE_URL/);
 });
+
+test('fixture compares the canonical server instead of the URL spelling',async()=>{
+  const {testDatabaseUrl}=await import('./postgres-fixture.mjs');
+  const {databaseIdentity,sameDatabase}=await import('../server/database-url.mjs');
+  const panel='postgres://corz:senha-sintetica@localhost:5432/corz';
+  for(const testUrl of [
+    'postgres://outro:senha-sintetica@127.0.0.1:5432/corz',
+    'postgres://outro:senha-sintetica@localhost.:5432/corz',
+    'postgres://outro:senha-sintetica@[::1]:5432/corz',
+  ])assert.throws(()=>testDatabaseUrl({TEST_DATABASE_URL:testUrl,DATABASE_URL:panel}),/banco do painel/,testUrl);
+  assert.equal(testDatabaseUrl({TEST_DATABASE_URL:'postgres://t:p@127.0.0.1:5432/corz_test',DATABASE_URL:panel}),'postgres://t:p@127.0.0.1:5432/corz_test');
+  assert.equal(databaseIdentity('postgres://u:p@LOCALHOST.:5432/db').host,'loopback');
+  assert.equal(sameDatabase('postgres://u:p@[::1]:5432/db','postgres://v:p@127.0.0.1:5432/db'),true);
+  assert.equal(sameDatabase('postgres://u:p@127.0.0.1:5432/db','postgres://u:p@127.0.0.1:5433/db'),false);
+});
+
+test('fixture rejects URLs that redirect the pool through connection parameters',async()=>{
+  const {testDatabaseUrl}=await import('./postgres-fixture.mjs');
+  for(const testUrl of [
+    'postgres://t:p@127.0.0.1:5432/corz_test?host=127.0.0.1',
+    'postgres://t:p@127.0.0.1:5432/corz_test?dbname=corz',
+  ])assert.throws(()=>testDatabaseUrl({TEST_DATABASE_URL:testUrl}),(error)=>{
+    assert.match(error.message,/altera o alvo/);
+    assert.doesNotMatch(error.message,/senha/);
+    return true;
+  },testUrl);
+});

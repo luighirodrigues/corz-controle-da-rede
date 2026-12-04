@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { openDatabase } from '../server/db.mjs';
 import { createTestDatabase } from './postgres-fixture.mjs';
+import { activate, fixture, password } from './auth-fixture.mjs';
 
 // Brasilia = UTC-3 (fixed). 2026-11-05 12:00 in Brasilia is 15:00Z.
 const now = new Date('2026-11-06T20:00:00Z');
@@ -138,5 +139,24 @@ test('clients() reports lastSeen, null for devices only in the directory', async
   assert.deepEqual(items.find((item) => item.id === '10.0.0.9'), { id: '10.0.0.9', name: 'TV', alias: null, originalName: 'TV', queries: 0, lastSeen: null });
 });
 
-// HTTP coverage with real auth/session is ported with the auth wave; it depends on the repository contract being available to auth.
-test.skip('GET /api/client-activity and /api/client-day need a session and work for viewers', () => {});
+test('GET /api/client-activity and /api/client-day need a session and work for viewers', async (t) => {
+  const { db, request } = await fixture(t, { repository: true });
+  assert.equal((await request('/client-activity?client=10.0.0.1&range=7d')).status, 401);
+  assert.equal((await request('/client-day?client=10.0.0.1&date=2026-11-05')).status, 401);
+  await activate(request);
+  const ms = Date.now() - 3600000;
+  await db.importPage([{ identity: 'z', occurrence: 0, preciseTime: new Date(ms).toISOString(), timeMs: ms, domain: 'a.com', hostname: 'a.com', client: ANA, clientName: 'Ana', blocked: false, reason: 'NotFilteredNotFound' }], { offset: 0, completed: true });
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Sao_Paulo' }).format(new Date(ms));
+  assert.equal((await request('/clients')).data.items[0].lastSeen, new Date(ms).toISOString());
+  assert.equal((await request('/client-activity?range=7d')).status, 400);
+  assert.equal((await request('/client-day?client=10.0.0.1&date=nope')).status, 400);
+  const invite = await request('/users', { name: 'Reader', username: 'reader', role: 'viewer' });
+  await request('/logout', {});
+  assert.equal((await request('/auth/activate', { token: invite.data.token, password })).status, 200);
+  const result = await request('/client-activity?client=10.0.0.1&range=7d');
+  assert.equal(result.status, 200);
+  assert.equal(result.data.summary.queries, 1);
+  const dayResult = await request(`/client-day?client=10.0.0.1&date=${today}`);
+  assert.equal(dayResult.status, 200);
+  assert.equal(dayResult.data.summary.queries, 1);
+});

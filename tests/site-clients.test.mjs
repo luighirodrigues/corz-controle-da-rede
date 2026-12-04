@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { openDatabase } from '../server/db.mjs';
 import { createTestDatabase } from './postgres-fixture.mjs';
+import { activate, fixture } from './auth-fixture.mjs';
 
 const now = new Date('2026-10-28T15:00:00Z');
 const hour = 3600000;
@@ -65,4 +66,16 @@ test('siteClients rejects a missing, empty, uppercase or oversized site', async 
 });
 
 // HTTP coverage with real auth/session is ported with the auth wave; it depends on the repository contract being available to auth.
-test.skip('GET /api/site-clients requires a session and exposes the block state', () => {});
+test('GET /api/site-clients requires a session and exposes the block state', async (t) => {
+  const { db, request } = await fixture(t, { repository: true });
+  assert.equal((await request('/site-clients?domain=youtube.com')).status, 401);
+  await activate(request);
+  const ms = Date.now();
+  await db.importPage([{ identity: 'x', occurrence: 0, preciseTime: new Date(ms - hour).toISOString(), timeMs: ms - hour, domain: 'youtube.com', hostname: 'youtube.com', client: '10.0.0.1', clientName: 'Ana', blocked: true, reason: 'FilteredBlackList' }], { offset: 0, completed: true });
+  const ok = await request('/site-clients?domain=youtube.com&range=7d');
+  assert.equal(ok.status, 200);
+  assert.equal(ok.data.items[0].name, 'Ana');
+  assert.equal(ok.data.totals.blocked, 1);
+  assert.equal(ok.data.isBlocked, false);
+  assert.equal((await request('/site-clients?range=7d')).status, 400);
+});

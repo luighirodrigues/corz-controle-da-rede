@@ -1,7 +1,20 @@
 import { defineConfig } from "@playwright/test";
+
+// The fixture is explicit: it must never fall back to the panel .env or to the
+// panel database. Failing here is clearer than starting a fixture pointed at
+// production configuration.
+if (
+  !process.env.SECURITY_TEST_DATABASE_URL &&
+  !process.env.SECURITY_TEST_DATABASE_URL_FILE
+)
+  throw new Error(
+    "Defina SECURITY_TEST_DATABASE_URL_FILE ou SECURITY_TEST_DATABASE_URL com um PostgreSQL descartável exclusivo do Playwright.",
+  );
+
 export default defineConfig({
   testDir: "./e2e",
   testMatch: "auth-security.spec.js",
+  globalTeardown: "./e2e/security-fixture-teardown.mjs",
   workers: 1,
   timeout: 60000,
   use: {

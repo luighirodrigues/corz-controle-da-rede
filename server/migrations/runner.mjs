@@ -15,15 +15,29 @@ export function listMigrations(dir = MIGRATIONS_DIR) {
     .sort();
 }
 
+// A search_path without an existing schema makes current_schema() NULL. The
+// advisory lock would then be NULL (no serialisation) and CREATE TABLE would
+// fail in an ambiguous place, so migrations refuse to run before touching DDL.
+async function requireCurrentSchema(client) {
+  const { rows } = await client.query("SELECT current_schema() AS schema");
+  const schema = rows[0]?.schema;
+  if (!schema)
+    throw new Error(
+      "Nenhum schema acessível em search_path; defina o schema antes de migrar.",
+    );
+  return schema;
+}
+
 // Runs every pending file in one transaction on the supplied client. Reused by
 // the CLI and by tests/postgres-fixture.mjs so fixtures exercise the same code.
 export async function migrateSchema({ client, migrationsDir = MIGRATIONS_DIR } = {}) {
   const files = listMigrations(migrationsDir);
   await client.query("BEGIN");
   try {
+    const schema = await requireCurrentSchema(client);
     await client.query(
-      "SELECT pg_advisory_xact_lock(hashtext($1 || current_schema()))",
-      [LOCK_NAMESPACE],
+      "SELECT pg_advisory_xact_lock(hashtext($1 || $2))",
+      [LOCK_NAMESPACE, schema],
     );
     await client.query(
       "CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())",
@@ -51,6 +65,7 @@ export async function migrateSchema({ client, migrationsDir = MIGRATIONS_DIR } =
 // migrations must not accept requests.
 export async function schemaState(client, { migrationsDir = MIGRATIONS_DIR } = {}) {
   const files = listMigrations(migrationsDir);
+  await requireCurrentSchema(client);
   let applied;
   try {
     const { rows } = await client.query("SELECT name FROM schema_migrations");

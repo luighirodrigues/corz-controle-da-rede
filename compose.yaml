@@ -10,7 +10,9 @@ services:
     volumes:
       - corz-postgres:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U corz -d corz"]
+      # -h forces TCP: the entrypoint starts a temporary socket-only server
+      # while initialising, which could answer before the final server listens.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U corz -d corz"]
       interval: 10s
       timeout: 5s
       retries: 10

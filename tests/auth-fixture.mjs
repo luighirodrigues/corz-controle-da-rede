@@ -3,11 +3,12 @@ import { randomBytes } from "node:crypto";
 import { generate } from "otplib";
 import { createTestDatabase } from "./postgres-fixture.mjs";
 import { createApp } from "../server/app.mjs";
+import { openDatabase } from "../server/db.mjs";
 export const origin = "http://localhost:3080",
   password = "unique fixture password 4291";
-// Auth tests run against a real PostgreSQL schema. DNS handlers belong to the
-// next port wave; their read-only surfaces are stubbed so auth flows can be
-// exercised before that integration lands.
+// Auth-only tests can stub the DNS surfaces. Integration tests that exercise
+// real DNS handlers ask for repository: true to get the PostgreSQL repository
+// over the same isolated schema.
 const resolverSurface = {
   clients: () => [],
   overview: () => ({ totals: {}, series: [], topDomains: [], topBlocked: [] }),
@@ -23,9 +24,11 @@ const resolverSurface = {
   setClientAlias: () => ({}),
   audit: () => [],
 };
-export async function fixture(t) {
+export async function fixture(t, { repository = false } = {}) {
   const database = await createTestDatabase();
-  const db = { ...database, ...resolverSurface };
+  const db = repository
+    ? openDatabase(database)
+    : { ...database, ...resolverSurface };
   const config = {
     nodeEnv: "test",
     appOrigin: origin,
@@ -71,7 +74,9 @@ export async function fixture(t) {
     await new Promise((r) => server.close(r));
     await database.close();
   });
-  return { db: database, config, request, server };
+  // The repository wraps the same pool as `database`; the fixture teardown
+  // closes that pool once, so the repository close is intentionally not called.
+  return { db: repository ? db : database, config, request, server };
 }
 export async function activate(request) {
   const setup = await request("/setup", {

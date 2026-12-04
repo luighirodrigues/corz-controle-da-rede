@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { openDatabase } from '../server/db.mjs';
 import { createTestDatabase } from './postgres-fixture.mjs';
+import { activate, fixture, password } from './auth-fixture.mjs';
 
 const now = new Date('2026-11-10T20:00:00Z');
 const ANA = '10.0.0.1';
@@ -98,5 +99,29 @@ test('concurrent alias writes on distinct devices are serialized and both persis
   assert.deepEqual(await db.getState('clientAliases'), { '10.0.0.1': 'Notebook', '10.0.0.2': 'TV' });
 });
 
-// HTTP coverage with real auth/session is ported with the auth wave; it depends on the repository contract being available to auth.
-test.skip('PUT /api/client-alias: 401 without session, admin saves and is audited, viewer gets 403 but sees the name', () => {});
+test('PUT /api/client-alias: 401 without session, admin saves and is audited, viewer gets 403 but sees the name', async (t) => {
+  const { db, request } = await fixture(t, { repository: true });
+  assert.equal((await request('/client-alias', { client: ANA, name: 'Ana' }, 'PUT')).status, 401);
+  await activate(request);
+  const ms = Date.now() - 3600000;
+  await db.importPage([{ identity: 'z', occurrence: 0, preciseTime: new Date(ms).toISOString(), timeMs: ms, domain: 'a.com', hostname: 'a.com', client: ANA, clientName: 'ana-pc', blocked: false, reason: 'NotFilteredNotFound' }], { offset: 0, completed: true });
+  assert.equal((await request('/client-alias', { client: '10.9.9.9', name: 'Ana' }, 'PUT')).status, 400);
+  assert.equal((await request('/client-alias', { client: ANA, name: 'a\u202Eb' }, 'PUT')).status, 400);
+  assert.equal((await request('/client-alias', { client: ANA }, 'PUT')).status, 400);
+  assert.equal((await db.query("SELECT COUNT(*)::int n FROM security_audit WHERE action='client.alias'")).rows[0].n, 0);
+  const saved = await request('/client-alias', { client: ANA, name: '  Ana  ' }, 'PUT');
+  assert.equal(saved.status, 200);
+  assert.deepEqual(saved.data, { client: ANA, alias: 'Ana' });
+  const audit = (await db.query("SELECT actor,target,result FROM security_audit WHERE action='client.alias'")).rows;
+  assert.deepEqual(audit.map((entry) => ({ ...entry })), [{ actor: 1, target: null, result: 'success' }]);
+  const item = (await request('/clients')).data.items[0];
+  assert.deepEqual({ name: item.name, alias: item.alias, originalName: item.originalName }, { name: 'Ana', alias: 'Ana', originalName: 'ana-pc' });
+  assert.equal((await request('/insights?range=24h')).data.devices[0].name, 'Ana');
+
+  const invite = await request('/users', { name: 'Reader', username: 'reader', role: 'viewer' });
+  await request('/logout', {});
+  assert.equal((await request('/auth/activate', { token: invite.data.token, password })).status, 200);
+  assert.equal((await request('/client-alias', { client: ANA, name: 'Outro' }, 'PUT')).status, 403);
+  assert.equal((await request('/clients')).data.items[0].name, 'Ana');
+  assert.equal((await db.query("SELECT COUNT(*)::int n FROM security_audit WHERE action='client.alias'")).rows[0].n, 1);
+});

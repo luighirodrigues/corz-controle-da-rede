@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createTestDatabase } from "./postgres-fixture.mjs";
+import pg from "pg";
+import { createTestDatabase, testDatabaseUrl } from "./postgres-fixture.mjs";
 import { USERNAME_UNIQUE_INDEX } from "../server/postgres.mjs";
 import {
   MIGRATIONS_DIR,
@@ -104,6 +105,22 @@ test("two concurrent migration runners apply each file exactly once", async (t) 
   } finally {
     first.release();
     second.release();
+  }
+});
+
+test("migration refuses a search_path without an existing schema", async () => {
+  const { Client } = pg;
+  const client = new Client({
+    connectionString: testDatabaseUrl(),
+    options: `-c search_path=absent_${process.pid}_${Date.now()}`,
+    application_name: "corz-tests-absent-schema",
+  });
+  await client.connect();
+  try {
+    await assert.rejects(migrateSchema({ client }), /schema acessível/i);
+    await assert.rejects(schemaState(client), /schema acessível/i);
+  } finally {
+    await client.end();
   }
 });
 
