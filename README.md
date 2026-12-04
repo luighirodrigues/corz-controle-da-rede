@@ -6,25 +6,27 @@ Login próprio com senha e MFA TOTP opcional por conta. Administrador gerencia r
 
 ## Instalação
 
-Requer Node **24.22.1 ou superior da série 24** e uma única instância ativa com SQLite privado. `node:sqlite` emite aviso experimental. Docker fixa imagem/digest no Dockerfile.
+Requer Node **24.22.1 ou superior da série 24** e **PostgreSQL 17** (servidor e clientes `pg_dump`/`pg_restore`). Nesta entrega o painel roda com **uma única instância ativa**; sincronização e bloqueios ainda usam coordenação em memória. Docker fixa imagem/digest no Dockerfile.
 
 ```sh
 npm ci
 npm run build
+npm run db:migrate
 ```
 
-Prepare configuração a partir de `.env.example`, com caminhos privados fora do código. Produção exige HTTPS no navegador, cookie seguro e HTTPS validado até o resolvedor DNS (ou túnel autenticado estritamente loopback). Node deve ser acessível somente ao proxy interno/VPN. Veja [instalação segura](deploy/README.md) e [operações](docs/operacao-seguranca.md).
+Prepare configuração a partir de `.env.example`, com caminhos privados fora do código. A URL do PostgreSQL vem de `DATABASE_URL_FILE` (preferida) ou `DATABASE_URL`; o painel inicia somente depois do PostgreSQL estar saudável e da migração aplicada. Produção exige HTTPS no navegador, cookie seguro, TLS verificado até o PostgreSQL quando ele estiver em outro host e HTTPS validado até o resolvedor DNS (ou túnel autenticado estritamente loopback). Node deve ser acessível somente ao proxy interno/VPN. Veja [instalação segura](deploy/README.md) e [operações](docs/operacao-seguranca.md).
 
-Primeiro administrador em terminal local privado, com `DB_PATH` explícito e sem senha nos argumentos:
+Primeiro administrador em terminal local privado, com o PostgreSQL vazio e a migração aplicada:
 
 ```sh
+npm run db:migrate
 node --env-file-if-exists=.env scripts/bootstrap-admin.mjs
 npm start
 ```
 
-Entregue o convite uma vez por canal verificado. Na tela **Ativar convite**, a pessoa define senha de 15–128 caracteres e entra. Em Segurança, pode ativar MFA confirmando senha e código do autenticador; a confirmação gera dez códigos de recuperação. `/api/setup` não funciona em produção. Contas antigas pré-segurança migram como pendentes; sessões antigas são revogadas. A migração v2 preserva MFA das contas já protegidas e não libera contas pendentes.
+O banco começa vazio: contas, sessões e histórico do SQLite anterior não são importados. Entregue o convite uma vez por canal verificado. Na tela **Ativar convite**, a pessoa define senha de 15–128 caracteres e entra. Em Segurança, pode ativar MFA confirmando senha e código do autenticador; a confirmação gera dez códigos de recuperação. `/api/setup` não funciona em produção.
 
-Desenvolvimento isolado: `NODE_ENV=development`, `APP_ORIGIN=http://localhost:3080`, `COOKIE_SECURE=false`, `SETUP_TOKEN` aleatório (24+ caracteres), chave MFA de teste e banco temporário fora do código. `npm run dev` serve somente fontes/ativos permitidos; `production + --dev` é recusado antes de abrir o banco. Nunca use credenciais reais em testes.
+Desenvolvimento isolado: `NODE_ENV=development`, `APP_ORIGIN=http://localhost:3080`, `COOKIE_SECURE=false`, `SETUP_TOKEN` aleatório (24+ caracteres), chave MFA de teste e banco PostgreSQL descartável fora do código. `npm run dev` serve somente fontes/ativos permitidos; `production + --dev` é recusado antes de abrir o banco. Nunca use credenciais reais em testes.
 
 ## Configuração
 
@@ -37,23 +39,27 @@ Desenvolvimento isolado: `NODE_ENV=development`, `APP_ORIGIN=http://localhost:30
 | `RESOLVER_URL` | URL sem `/control`, certificado válido e redirects proibidos. |
 | `RESOLVER_PRIVATE_HTTP` | `true` aceita HTTP em produção somente com IP privado literal (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7) alcançado por VPN. Senha resolvedor DNS e consultas trafegam sem TLS nos trechos de rede local. |
 | `RESOLVER_USERNAME`, `RESOLVER_PASSWORD_FILE` | Conta dedicada e arquivo privado da senha; variável direta também é aceita. |
-| `MFA_KEY_FILE` | Chave base64 de 32 bytes, separada do SQLite/backups; `MFA_KEY` também é aceita. |
-| `DB_PATH` | Caminho privado, padrão `~/.corz-private/corz.sqlite`. |
+| `MFA_KEY_FILE` | Chave base64 de 32 bytes, separada do PostgreSQL/backups; `MFA_KEY` também é aceita. |
+| `DATABASE_URL_FILE`, `DATABASE_URL` | URL do PostgreSQL; o arquivo tem precedência. Mensagens nunca ecoam a URL ou credenciais. |
 | `SYNC_INTERVAL_SECONDS`, `RETENTION_DAYS` | Padrões 30 segundos e 90 dias. |
 | `BACKUP_DIR`, `BACKUP_KEY_FILE` | Destino externo privado e chave independente de backup. |
+| `RESTORE_DATABASE_URL_FILE`, `RESTORE_DATABASE_URL` | Destino descartável e vazio do ensaio de restauração; nunca o banco do painel. |
+| `TEST_DATABASE_URL` | PostgreSQL descartável para testes; nunca o banco do painel. |
+| `TEST_BACKUP_SOURCE_URL`, `TEST_BACKUP_DESTINATION_URL` | Bases descartáveis separadas para os testes de backup e restauração. |
 
 Nunca use `VITE_*` para segredos. Instale CA interna nos dispositivos e no Node com `NODE_EXTRA_CA_CERTS`, quando necessário; não desative validação TLS.
 
 ## Docker e backup
 
-O Compose sobe somente o painel com volume `/var/lib/corz`, UID 1000, código readonly, limites e sem capabilities. Defina os arquivos de secrets do host antes de `docker compose up -d --build`. Mantenha publicação loopback e exponha somente proxy HTTPS interno. Duas instâncias sobre o SQLite não são suportadas.
+O Compose sobe o PostgreSQL 17 com volume próprio, roda a migração one-shot e só então inicia o painel, com UID 1000, código readonly, limites e sem capabilities. O PostgreSQL não publica porta entre containers; em uso local via host, `compose.test.yaml` publica apenas em `127.0.0.1`. Defina os arquivos de secrets do host antes de `docker compose up -d --build`. Mantenha publicação loopback e exponha somente proxy HTTPS interno. Duas instâncias do painel não são suportadas nesta entrega. Em implantação manual, rode `npm run db:migrate` antes de iniciar o servidor.
 
 ```sh
 npm run backup
-node --env-file-if-exists=.env scripts/restore-check.mjs /backup/corz.enc /isolado/corz.sqlite
+# defina RESTORE_DATABASE_URL_FILE com um PostgreSQL descartável e vazio
+node --env-file-if-exists=.env scripts/restore-check.mjs /backup/corz.enc --confirm
 ```
 
-Backup usa API SQLite, inclui WAL confirmado e cifra AES-256-GCM. Restauração verifica integridade e deixa **todas as contas pendentes**, apaga sessões/desafios/códigos e invalida senhas/fatores antigos. Reconciliar identidades e revogações com registro externo confiável é obrigatório. Não substitua banco em uso nem use `docker compose down -v` em atualizações.
+Backup usa `pg_dump --format=custom` e cifra o dump com AES-256-GCM no envelope `CORZBK01`. A restauração exige destino explícito, vazio, diferente da origem e do banco do painel (inclusive quando só o usuário muda), confirma com `--confirm` e usa `pg_restore`. Depois do ensaio, **todas as contas ficam pendentes**, sessões/desafios/códigos/limites são apagados e senhas/fatores antigos são invalidados; os demais dados sintéticos são preservados. Reconciliar identidades e revogações com registro externo confiável é obrigatório. Não substitua banco em uso nem use `docker compose down -v` em atualizações.
 
 ## Dados e limites
 
@@ -72,4 +78,4 @@ npm audit --omit=dev
 node scripts/benchmark-passwords.mjs
 ```
 
-Testes de segurança usam SQLite temporário, dados sintéticos e resolvedor DNS simulado em loopback, sem `.env`. Testes históricos `E2E_LIVE` são opt-in e devem apontar somente a homologação. Código pronto não libera implantação: certificados, firewall, ACLs, alertas recebidos, backup externo e carga esperada devem passar pelo [gate operacional](docs/operacao-seguranca.md).
+Testes usam PostgreSQL real descartável, dados sintéticos e resolvedor DNS simulado em loopback, sem `.env` do painel. `TEST_DATABASE_URL`, `TEST_BACKUP_SOURCE_URL` e `TEST_BACKUP_DESTINATION_URL` precisam apontar a bases dedicadas e distintas; a suíte falha com instrução clara quando faltam. Testes históricos `E2E_LIVE` são opt-in e devem apontar somente a homologação. Código pronto não libera implantação: certificados, firewall, ACLs, alertas recebidos, backup externo e carga esperada devem passar pelo [gate operacional](docs/operacao-seguranca.md).
