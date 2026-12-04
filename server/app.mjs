@@ -5,6 +5,7 @@ import {
   safeEqual,
 } from "./auth.mjs";
 import { HttpError } from "./errors.mjs";
+import { USERNAME_UNIQUE_INDEX } from "./postgres.mjs";
 import { installAuthRoutes } from "./auth/routes.mjs";
 import { randomUUID } from "node:crypto";
 import { validateHiddenDomains } from "./insights.mjs";
@@ -178,15 +179,16 @@ export function createApp({ config, db, resolver, sync, blocks }) {
     next(new HttpError(404, "Rota não encontrada.")),
   );
   app.use((error, _req, res, _next) => {
-    const status =
-      error.status ??
-      (String(error.code).startsWith("ERR_SQLITE_CONSTRAINT") ? 409 : 500);
-    let message = status === 500 ? "Ocorreu um erro interno." : error.message;
-    if (String(error.message).includes("UNIQUE constraint failed")) {
-      message = "Este login já está em uso.";
-      res.status(409).json({ error: message });
-      return;
-    }
+    // Only the case-insensitive login index maps to the expected 409. Any other
+    // constraint violation stays a generic 500 without database details.
+    const duplicateUsername =
+      error?.code === "23505" && error?.constraint === USERNAME_UNIQUE_INDEX;
+    const status = duplicateUsername ? 409 : error.status ?? 500;
+    let message = duplicateUsername
+      ? "Este login já está em uso."
+      : status === 500
+        ? "Ocorreu um erro interno."
+        : error.message;
     if (error.type === "entity.parse.failed") message = "JSON inválido.";
     res
       .status(status)

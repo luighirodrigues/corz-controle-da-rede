@@ -1,29 +1,34 @@
 // Read-only operational adapter: a scheduler ships output to the approved sink.
-import { DatabaseSync } from "node:sqlite";
+import { databaseUrlFromEnv } from "../server/database-url.mjs";
+import { createPostgres } from "../server/postgres.mjs";
 import { readdirSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-export function operationalSnapshot(
+export async function operationalSnapshot(
   db,
   { backupDir, now = Date.now(), backupMaxHours = 26, syncMaxMinutes = 5 } = {},
 ) {
   const alerts = [];
   const since = now - 15 * 60000;
-  for (const item of db
-    .prepare(
-      "SELECT action,COUNT(*) count FROM security_audit WHERE at>=? AND result='failure' GROUP BY action HAVING COUNT(*)>=5",
+  for (const item of (
+    await db.query(
+      "SELECT action,COUNT(*)::int count FROM security_audit WHERE at>=$1 AND result='failure' GROUP BY action HAVING COUNT(*)>=5",
+      [since],
     )
-    .all(since))
+  ).rows)
     alerts.push({ kind: "authentication-failures", ...item });
-  for (const item of db
-    .prepare(
-      "SELECT id,at,action,actor,target FROM security_audit WHERE at>=? AND action IN ('recovery.operational','account.created','account.changed') ORDER BY id",
+  for (const item of (
+    await db.query(
+      "SELECT id,at,action,actor,target FROM security_audit WHERE at>=$1 AND action IN ('recovery.operational','account.created','account.changed') ORDER BY id",
+      [since],
     )
-    .all(since))
-    alerts.push({ kind: "account-review", ...item });
-  const state = db.prepare("SELECT value FROM state WHERE key='sync'").get();
-  const sync = state ? JSON.parse(state.value) : null;
+  ).rows)
+    alerts.push({ kind: "account-review", ...item, at: Number(item.at) });
+  const {
+    rows: [state],
+  } = await db.query("SELECT value FROM state WHERE key='sync'");
+  const sync = state ? state.value : null;
   if (
     !sync?.lastSuccess ||
     now - Date.parse(sync.lastSuccess) > syncMaxMinutes * 60000 ||
@@ -54,20 +59,21 @@ if (
 ) {
   let db;
   try {
-    if (!process.env.DB_PATH) throw new Error("Configure DB_PATH explícito.");
-    db = new DatabaseSync(process.env.DB_PATH, { readOnly: true });
+    if (!process.env.DATABASE_URL && !process.env.DATABASE_URL_FILE)
+      throw new Error("Configure DATABASE_URL explícito.");
+    db = createPostgres({ databaseUrl: databaseUrlFromEnv() });
     if (process.argv[2] === "export") {
       const after = Number(process.argv[3] ?? 0);
       if (!Number.isSafeInteger(after) || after < 0)
         throw new Error("Cursor inválido.");
-      for (const event of db
-        .prepare(
-          "SELECT * FROM security_audit WHERE id>? ORDER BY id LIMIT 10000",
-        )
-        .iterate(after))
-        console.log(JSON.stringify(event));
+      const { rows } = await db.query(
+        "SELECT * FROM security_audit WHERE id>$1 ORDER BY id LIMIT 10000",
+        [after],
+      );
+      for (const event of rows)
+        console.log(JSON.stringify({ ...event, at: Number(event.at) }));
     } else if (process.argv[2] === "check") {
-      const result = operationalSnapshot(db, {
+      const result = await operationalSnapshot(db, {
         backupDir: process.env.BACKUP_DIR,
       });
       console.log(JSON.stringify(result));
@@ -80,6 +86,6 @@ if (
     console.error(error.message);
     process.exitCode = 1;
   } finally {
-    db?.close();
+    await db?.close();
   }
 }

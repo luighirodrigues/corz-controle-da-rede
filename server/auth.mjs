@@ -21,6 +21,9 @@ async function derive(password, salt, p = params.p) {
     inFlight--;
   }
 }
+// Single canonical form for registration, lookup, bootstrap and recovery.
+export const normalizeUsername = (value) =>
+  typeof value === "string" ? value.trim().toLowerCase() : "";
 export const publicUser = (row) =>
   row
     ? {
@@ -67,8 +70,7 @@ export function validateUser(body, { passwordRequired = true } = {}) {
   if (!body || typeof body !== "object" || Array.isArray(body))
     throw badRequest("Dados de usuário inválidos.");
   const name = typeof body.name === "string" ? body.name.trim() : "";
-  const username =
-    typeof body.username === "string" ? body.username.trim().toLowerCase() : "";
+  const username = normalizeUsername(body.username);
   if (
     name.length < 2 ||
     name.length > 100 ||
@@ -107,7 +109,9 @@ export function createAuth({ db, config }) {
       path: "/",
       maxAge,
     });
-  const issue = (res, user) => {
+  // The session is only issued while the user row still holds the same
+  // auth_version. FOR SHARE serializes against revoke's UPDATE auth_version.
+  const issue = async (res, user) => {
     if (
       user.status !== "active" ||
       (user.mfa_enabled === 1 && !user.mfa_secret)
@@ -116,35 +120,50 @@ export function createAuth({ db, config }) {
     const value = token(),
       csrf = token(),
       now = Date.now();
-    db.sql
-      .prepare(
-        "INSERT INTO sessions(hash,user_id,csrf,expires_at,created_at,activity_at,strong_at,auth_version) VALUES(?,?,?,?,?,?,?,?)",
-      )
-      .run(
-        digest(value),
-        user.id,
-        csrf,
-        now + sessionMs,
-        now,
-        now,
-        now,
-        user.auth_version,
+    await db.transaction(async (client) => {
+      const {
+        rows: [current],
+      } = await client.query(
+        "SELECT auth_version,status,mfa_enabled,(mfa_secret IS NOT NULL) AS has_secret FROM users WHERE id=$1 FOR SHARE",
+        [user.id],
       );
+      if (
+        !current ||
+        current.auth_version !== user.auth_version ||
+        current.status !== "active" ||
+        (current.mfa_enabled === 1 && !current.has_secret)
+      )
+        throw new HttpError(401, "Entre novamente para continuar.");
+      await client.query(
+        "INSERT INTO sessions(hash,user_id,csrf,expires_at,created_at,activity_at,strong_at,auth_version) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
+        [
+          digest(value),
+          user.id,
+          csrf,
+          now + sessionMs,
+          now,
+          now,
+          now,
+          current.auth_version,
+        ],
+      );
+    });
     cookie(res, value);
     return { user: publicUser(user), csrfToken: csrf, setupRequired: false };
   };
-  const middleware = (req, _res, next) => {
+  const middleware = async (req, _res, next) => {
     const raw = req.headers.cookie
       ?.split(";")
       .map((x) => x.trim())
       .find((x) => x.startsWith(`${name}=`))
       ?.slice(name.length + 1);
     if (raw && /^[\w-]{43}$/.test(raw)) {
-      const row = db.sql
-        .prepare(
-          "SELECT u.*,s.csrf,s.hash AS session_hash,s.strong_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.hash=? AND s.expires_at>? AND s.activity_at>? AND s.auth_version=u.auth_version AND u.status='active' AND (u.mfa_enabled=0 OR u.mfa_secret IS NOT NULL)",
-        )
-        .get(digest(raw), Date.now(), Date.now() - 30 * 60000);
+      const {
+        rows: [row],
+      } = await db.query(
+        "SELECT u.*,s.csrf,s.hash AS session_hash,s.strong_at::double precision AS strong_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.hash=$1 AND s.expires_at>$2 AND s.activity_at>$3 AND s.auth_version=u.auth_version AND u.status='active' AND (u.mfa_enabled=0 OR u.mfa_secret IS NOT NULL)",
+        [digest(raw), Date.now(), Date.now() - 30 * 60000],
+      );
       if (row) {
         req.user = publicUser(row);
         req.session = {
@@ -169,23 +188,27 @@ export function createAuth({ db, config }) {
         ? next()
         : next(new HttpError(403, "Reautentique para continuar."));
     },
-    session(req) {
+    async session(req) {
+      const {
+        rows: [{ n }],
+      } = await db.query("SELECT COUNT(*)::int n FROM users");
       return {
         user: req.user ?? null,
         csrfToken: req.session?.csrf ?? null,
-        setupRequired:
-          db.sql.prepare("SELECT COUNT(*) n FROM users").get().n === 0,
+        setupRequired: n === 0,
       };
     },
-    logout(req, res) {
+    async logout(req, res) {
       if (req.session)
-        db.sql
-          .prepare("DELETE FROM sessions WHERE hash=?")
-          .run(req.session.hash);
+        await db.query("DELETE FROM sessions WHERE hash=$1", [req.session.hash]);
       cookie(res, "", 0);
     },
-    revoke(id) {
-      db.sql.prepare("DELETE FROM sessions WHERE user_id=?").run(id);
+    async revoke(id) {
+      await db.query(
+        "UPDATE users SET auth_version=auth_version+1,credentials_at=$1 WHERE id=$2",
+        [Date.now(), id],
+      );
+      await db.query("DELETE FROM sessions WHERE user_id=$1", [id]);
     },
   };
 }

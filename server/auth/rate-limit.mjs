@@ -9,30 +9,34 @@ export function createLimits(db) {
   const ttl = 15 * 60000;
   const key = (scope, subject) => digest(`${scope}:${subject}`);
   const clean = () =>
-    db.sql
-      .prepare("DELETE FROM auth_limits WHERE expires_at<?")
-      .run(Date.now());
+    db.query("DELETE FROM auth_limits WHERE expires_at<$1", [Date.now()]);
   return {
-    check(scope, subject, max = 5) {
-      clean();
-      const row = db.sql
-        .prepare("SELECT count,expires_at FROM auth_limits WHERE key=?")
-        .get(key(scope, subject));
-      if (row?.count >= max)
+    async check(scope, subject, max = 5) {
+      await clean();
+      const {
+        rows: [row],
+      } = await db.query(
+        "SELECT count,expires_at FROM auth_limits WHERE key=$1",
+        [key(scope, subject)],
+      );
+      if (row && Number(row.count) >= max)
         throw new HttpError(429, "Muitas tentativas. Aguarde 15 minutos.");
     },
-    hit(scope, subject) {
-      clean();
-      return db.sql
-        .prepare(
-          "INSERT INTO auth_limits VALUES(?,1,?) ON CONFLICT(key) DO UPDATE SET count=count+1 RETURNING count",
-        )
-        .get(key(scope, subject), Date.now() + ttl).count;
+    async hit(scope, subject) {
+      await clean();
+      // Atomic upsert: concurrent failures add up instead of losing counts.
+      const {
+        rows: [row],
+      } = await db.query(
+        "INSERT INTO auth_limits(key,count,expires_at) VALUES($1,1,$2) ON CONFLICT(key) DO UPDATE SET count=auth_limits.count+1 RETURNING count",
+        [key(scope, subject), Date.now() + ttl],
+      );
+      return Number(row.count);
     },
-    clear(scope, subject) {
-      db.sql
-        .prepare("DELETE FROM auth_limits WHERE key=?")
-        .run(key(scope, subject));
+    async clear(scope, subject) {
+      await db.query("DELETE FROM auth_limits WHERE key=$1", [
+        key(scope, subject),
+      ]);
     },
   };
 }

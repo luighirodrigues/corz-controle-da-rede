@@ -2,7 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { generate } from "otplib";
 import { fixture, password } from "./auth-fixture.mjs";
-import { migrateSecurity } from "../server/migrations/security.mjs";
 import { recoverAdmin } from "../scripts/recover-admin.mjs";
 const setup = (request) =>
   request("/setup", {
@@ -51,7 +50,7 @@ test("optional enrollment requires password, remains disabled until confirmed, c
     401,
   );
   const second = await request("/auth/mfa/enable", { password });
-  db.sql.prepare("UPDATE auth_challenges SET expires_at=0").run();
+  await db.query("UPDATE auth_challenges SET expires_at=0");
   assert.equal(
     (
       await request("/auth/mfa/confirm", {
@@ -84,7 +83,7 @@ test("confirmation rotates sessions and disable requires fresh password and unre
     ).status,
     401,
   );
-  db.sql.prepare("UPDATE users SET mfa_step=-1").run();
+  await db.query("UPDATE users SET mfa_step=-1");
   assert.equal(
     (
       await request("/auth/mfa/disable", {
@@ -96,7 +95,7 @@ test("confirmation rotates sessions and disable requires fresh password and unre
   );
   assert.equal((await request("/overview")).status, 401);
   assert.equal(
-    db.sql.prepare("SELECT COUNT(*) n FROM recovery_codes").get().n,
+    (await db.query("SELECT COUNT(*)::int n FROM recovery_codes")).rows[0].n,
     0,
   );
   assert.equal(
@@ -123,61 +122,37 @@ test("enabled missing seed and pending accounts fail closed; generic PATCH canno
     ).status,
     400,
   );
-  db.sql.prepare("UPDATE users SET mfa_enabled=1,mfa_secret=NULL").run();
+  await db.query("UPDATE users SET mfa_enabled=1,mfa_secret=NULL");
   assert.equal(
     (await request("/login", { username: "admin", password })).status,
     401,
   );
-  db.sql.prepare("UPDATE users SET mfa_enabled=0,status='pending'").run();
+  await db.query("UPDATE users SET mfa_enabled=0,status='pending'");
   assert.equal(
     (await request("/login", { username: "admin", password })).status,
     401,
   );
 });
-
-test("v1 migration preserves confirmed and pending MFA policy idempotently", async (t) => {
+test("initial PostgreSQL schema keeps invitations pending and optional MFA disabled", async (t) => {
   const { request, db } = await fixture(t);
-  await setup(request);
-  db.sql.exec(
-    "ALTER TABLE users DROP COLUMN mfa_enabled; PRAGMA user_version=1; UPDATE users SET mfa_secret='encrypted-existing-factor'; INSERT INTO users(name,username,password_hash,role,created_at,status) VALUES('Recovery Pending','recovering','valid-password-hash','viewer','fixture','pending'); INSERT INTO users(name,username,password_hash,role,created_at,status) VALUES('New Invite','invited','pending','viewer','fixture','pending');",
+  const row = (
+    await db.query(
+      "INSERT INTO users(name,username,password_hash,role,created_at) VALUES($1,$2,'pending','viewer',$3) RETURNING *",
+      ["Invited Reader", "invited", new Date().toISOString()],
+    )
+  ).rows[0];
+  assert.equal(row.status, "pending");
+  assert.equal(row.mfa_enabled, 0);
+  assert.equal(row.auth_version, 1);
+  assert.equal(
+    (await request("/login", { username: "invited", password })).status,
+    401,
   );
-  migrateSecurity(db.sql);
-  migrateSecurity(db.sql);
-  assert.deepEqual(
-    db.sql
-      .prepare(
-        "SELECT username,mfa_enabled,status,mfa_secret FROM users ORDER BY id",
-      )
-      .all()
-      .map((r) => ({ ...r })),
-    [
-      {
-        username: "admin",
-        mfa_enabled: 1,
-        status: "active",
-        mfa_secret: "encrypted-existing-factor",
-      },
-      {
-        username: "recovering",
-        mfa_enabled: 1,
-        status: "pending",
-        mfa_secret: null,
-      },
-      {
-        username: "invited",
-        mfa_enabled: 0,
-        status: "pending",
-        mfa_secret: null,
-      },
-    ],
-  );
-  assert.equal(db.sql.prepare("PRAGMA user_version").get().user_version, 2);
 });
-
 test("operational recovery preserves optional MFA policy and requires a new invitation", async (t) => {
   const { request, db } = await fixture(t);
   await setup(request);
-  const invite = recoverAdmin(
+  const invite = await recoverAdmin(
     db,
     "admin",
     "Identity verified locally ticket fixture-91",
@@ -188,7 +163,7 @@ test("operational recovery preserves optional MFA policy and requires a new invi
     401,
   );
   assert.equal(
-    db.sql.prepare("SELECT mfa_enabled FROM users").get().mfa_enabled,
+    (await db.query("SELECT mfa_enabled FROM users")).rows[0].mfa_enabled,
     0,
   );
   const activated = await request("/auth/activate", {

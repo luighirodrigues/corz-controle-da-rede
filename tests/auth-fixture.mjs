@@ -1,12 +1,31 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { generate } from "otplib";
-import { openDatabase } from "../server/db.mjs";
+import { createTestDatabase } from "./postgres-fixture.mjs";
 import { createApp } from "../server/app.mjs";
 export const origin = "http://localhost:3080",
   password = "unique fixture password 4291";
+// Auth tests run against a real PostgreSQL schema. DNS handlers belong to the
+// next port wave; their read-only surfaces are stubbed so auth flows can be
+// exercised before that integration lands.
+const resolverSurface = {
+  clients: () => [],
+  overview: () => ({ totals: {}, series: [], topDomains: [], topBlocked: [] }),
+  insights: () => ({}),
+  latency: () => ({}),
+  clientActivity: () => ({}),
+  clientDay: () => ({}),
+  hiddenDomains: () => [],
+  domains: () => ({ items: [], total: 0 }),
+  siteClients: () => ({ items: [], totals: {}, domain: "" }),
+  getState: () => null,
+  setHiddenDomains: (items) => items,
+  setClientAlias: () => ({}),
+  audit: () => [],
+};
 export async function fixture(t) {
-  const db = openDatabase(":memory:");
+  const database = await createTestDatabase();
+  const db = { ...database, ...resolverSurface };
   const config = {
     nodeEnv: "test",
     appOrigin: origin,
@@ -50,9 +69,9 @@ export async function fixture(t) {
   };
   t.after(async () => {
     await new Promise((r) => server.close(r));
-    db.close();
+    await database.close();
   });
-  return { db, config, request, server };
+  return { db: database, config, request, server };
 }
 export async function activate(request) {
   const setup = await request("/setup", {
