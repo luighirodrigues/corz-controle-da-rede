@@ -1,6 +1,8 @@
 import { isIP } from "node:net";
 import { readFileSync } from "node:fs";
 import { databaseUrlFromEnv } from "./database-url.mjs";
+import { isForbiddenCidr, parseCidr } from "./routers/network.mjs";
+import { buildHttpsTrustOptions } from "./routers/adapters/mikrotik-routeros.mjs";
 
 // Literal private IPs only (RFC 1918, CGNAT/VPN overlay, IPv6 ULA); hostnames could resolve anywhere.
 function privateAddress(host) {
@@ -19,7 +21,13 @@ function privateAddress(host) {
 
 export function loadConfig(env = process.env) {
   env = { ...env };
-  for (const name of ["MFA_KEY", "RESOLVER_PASSWORD", "SETUP_TOKEN"])
+  for (const name of [
+    "MFA_KEY",
+    "RESOLVER_PASSWORD",
+    "SETUP_TOKEN",
+    "ROUTER_CREDENTIAL_KEY",
+    "ROUTER_HTTPS_TRUST_PROFILES",
+  ])
     if (env[`${name}_FILE`])
       env[name] = readFileSync(env[`${name}_FILE`], "utf8").trim();
   const integer = (name, fallback, min, max) => {
@@ -105,6 +113,87 @@ export function loadConfig(env = process.env) {
   const trustedProxies = (env.TRUSTED_PROXIES ?? "").split(",").filter(Boolean);
   if (trustedProxies.some((ip) => !isIP(ip)))
     throw new Error("TRUSTED_PROXIES exige endereços IP explícitos.");
+
+  let routerCredentialKey = null;
+  if (env.ROUTER_CREDENTIAL_KEY !== undefined && env.ROUTER_CREDENTIAL_KEY !== "") {
+    if (
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(env.ROUTER_CREDENTIAL_KEY) ||
+      Buffer.from(env.ROUTER_CREDENTIAL_KEY, "base64").length !== 32
+    )
+      throw new Error(
+        "Configure ROUTER_CREDENTIAL_KEY_FILE com chave base64 de 32 bytes.",
+      );
+    routerCredentialKey = env.ROUTER_CREDENTIAL_KEY;
+  } else if (env.ROUTER_CREDENTIAL_KEY_FILE) {
+    throw new Error(
+      "Configure ROUTER_CREDENTIAL_KEY_FILE com chave base64 de 32 bytes.",
+    );
+  }
+
+  const routerManagementCidrs = (env.ROUTER_MANAGEMENT_CIDRS ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((entry) => {
+      const parsed = parseCidr(entry, {
+        allowHostBits: false,
+        allowDefaultRoute: false,
+        label: "ROUTER_MANAGEMENT_CIDRS",
+      });
+      if (isForbiddenCidr(parsed))
+        throw new Error("ROUTER_MANAGEMENT_CIDRS não pode incluir faixas especiais proibidas.");
+      return parsed.canonical;
+    });
+
+  let routerHttpsTrustProfiles = {};
+  if (env.ROUTER_HTTPS_TRUST_PROFILES) {
+    let rawProfiles;
+    try {
+      rawProfiles = JSON.parse(env.ROUTER_HTTPS_TRUST_PROFILES);
+    } catch {
+      throw new Error("ROUTER_HTTPS_TRUST_PROFILES inválido.");
+    }
+    if (!rawProfiles || typeof rawProfiles !== "object" || Array.isArray(rawProfiles))
+      throw new Error("ROUTER_HTTPS_TRUST_PROFILES inválido.");
+    for (const [name, spec] of Object.entries(rawProfiles)) {
+      if (!/^[a-zA-Z0-9._-]{1,64}$/.test(name) || !spec || typeof spec !== "object" || Array.isArray(spec))
+        throw new Error("ROUTER_HTTPS_TRUST_PROFILES inválido.");
+      const normalized = { ...spec };
+      if (typeof normalized.caFile === "string" && normalized.caFile) {
+        normalized.caPem = readFileSync(normalized.caFile, "utf8");
+      }
+      buildHttpsTrustOptions(normalized);
+      routerHttpsTrustProfiles[name] = normalized;
+    }
+  }
+
+  let routerCompanyRoutes = {};
+  if (env.ROUTER_COMPANY_ROUTES) {
+    let rawRoutes;
+    try {
+      rawRoutes = JSON.parse(env.ROUTER_COMPANY_ROUTES);
+    } catch {
+      throw new Error("ROUTER_COMPANY_ROUTES inválido.");
+    }
+    if (!rawRoutes || typeof rawRoutes !== "object" || Array.isArray(rawRoutes))
+      throw new Error("ROUTER_COMPANY_ROUTES inválido.");
+    for (const [companyKey, entry] of Object.entries(rawRoutes)) {
+      if (!/^[1-9]\d*$/.test(companyKey) || !entry || typeof entry !== "object" || Array.isArray(entry))
+        throw new Error("ROUTER_COMPANY_ROUTES inválido.");
+      if (typeof entry.routeId !== "string" || !entry.routeId.trim() || entry.routeId.length > 64)
+        throw new Error("ROUTER_COMPANY_ROUTES inválido.");
+      const cidrs = Array.isArray(entry.cidrs)
+        ? entry.cidrs.map((c) => {
+            const parsed = parseCidr(c, { label: "ROUTER_COMPANY_ROUTES" });
+            if (isForbiddenCidr(parsed))
+              throw new Error("ROUTER_COMPANY_ROUTES não pode incluir faixas proibidas.");
+            return parsed.canonical;
+          })
+        : [];
+      routerCompanyRoutes[companyKey] = { routeId: entry.routeId.trim(), cidrs };
+    }
+  }
+
   return {
     nodeEnv,
     mfaKey,
@@ -121,5 +210,10 @@ export function loadConfig(env = process.env) {
     syncIntervalSeconds: integer("SYNC_INTERVAL_SECONDS", 30, 5, 86400),
     retentionDays: integer("RETENTION_DAYS", 90, 1, 3650),
     requestTimeoutMs: 8000,
+    routerCredentialKey,
+    routerManagementCidrs,
+    routerConnectTimeoutMs: integer("ROUTER_CONNECT_TIMEOUT_MS", 5000, 500, 30000),
+    routerHttpsTrustProfiles,
+    routerCompanyRoutes,
   };
 }
