@@ -1,28 +1,30 @@
-import { createDecipheriv } from "node:crypto";
-import {
-  createReadStream,
-  createWriteStream,
-  readFileSync,
-  openSync,
-  readSync,
-  closeSync,
-  existsSync,
-} from "node:fs";
-import { mkdtemp, rm, chmod } from "node:fs/promises";
+import { createDecipheriv, createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { open } from "node:fs/promises";
+import { Transform, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createPostgres } from "../server/postgres.mjs";
 import {
   validateDatabaseUrl,
   databaseUrlFromEnv,
+  databaseIdentity,
+  sameDatabase,
+  sameEffectiveDatabase,
+  postgresProcessEnv,
 } from "../server/database-url.mjs";
-import { runPostgresTool, readBackupKey } from "./backup.mjs";
+import { readBackupKey } from "./backup.mjs";
+
+export { databaseIdentity, sameDatabase };
 
 const CIPHER_AAD = Buffer.from("corz-backup-v1");
+const HEADER_SIZE = 36;
 const SYSTEM_DATABASES = new Set(["postgres", "template0", "template1"]);
 const QUARANTINE_KEY = "restoreQuarantine";
+const READY_MARKER = "CORZ_RESTORE_READY";
+const EMPTY_MARKER = "CORZ_RESTORE_TARGET_NOT_EMPTY";
 
 function fail(message) {
   const error = new Error(message);
@@ -30,26 +32,18 @@ function fail(message) {
   return error;
 }
 
-export function databaseIdentity(value) {
-  const url = new URL(validateDatabaseUrl(value));
-  return {
-    host: url.hostname.toLowerCase().replace(/^\[|\]$/g, ""),
-    port: url.port || "5432",
-    database: decodeURIComponent(url.pathname.replace(/^\//, "")),
-  };
+function toolError(program, error) {
+  const failure =
+    error?.code === "ENOENT"
+      ? new Error(
+          `${program} não encontrado. Instale os clientes PostgreSQL 17 (psql, pg_dump e pg_restore) no PATH.`,
+        )
+      : new Error(`${program} não pôde ser executado.`);
+  failure.restorePublic = true;
+  return failure;
 }
 
-// Host, port and database only: changing the user does not make the destination
-// different from the origin or from the active panel connection.
-export function sameDatabase(left, right) {
-  return (
-    left.host === right.host &&
-    left.port === right.port &&
-    left.database === right.database
-  );
-}
-
-export function assertDisposableDestination({
+export async function assertDisposableDestination({
   destinationUrl,
   sourceUrl,
   panelUrl,
@@ -59,7 +53,9 @@ export function assertDisposableDestination({
     throw fail(
       "Informe o destino descartável em RESTORE_DATABASE_URL ou RESTORE_DATABASE_URL_FILE.",
     );
-  const destinationValue = validateDatabaseUrl(destinationUrl);
+  const destinationValue = validateDatabaseUrl(destinationUrl, {
+    variable: "RESTORE_DATABASE_URL",
+  });
   if (!confirm)
     throw fail(
       "Confirme explicitamente o destino descartável com --confirm antes de restaurar.",
@@ -67,10 +63,12 @@ export function assertDisposableDestination({
   const identity = databaseIdentity(destinationValue);
   if (SYSTEM_DATABASES.has(identity.database.toLowerCase()))
     throw fail("O destino do restauro não pode ser uma base de sistema.");
-  if (sourceUrl && sameDatabase(identity, databaseIdentity(sourceUrl)))
-    throw fail("O destino do restauro é igual à origem do backup.");
-  if (panelUrl && sameDatabase(identity, databaseIdentity(panelUrl)))
+  // Compare the effective endpoint, not the textual URL: loopback aliases,
+  // trailing dots and hostnames resolving to the same address are refused.
+  if (panelUrl && (await sameEffectiveDatabase(identity, databaseIdentity(panelUrl))))
     throw fail("O destino do restauro é o banco do painel em uso.");
+  if (sourceUrl && (await sameEffectiveDatabase(identity, databaseIdentity(sourceUrl))))
+    throw fail("O destino do restauro é igual à origem do backup.");
   return identity;
 }
 
@@ -83,9 +81,11 @@ export function restoreDatabaseUrl(env = process.env) {
     } catch {
       throw fail("Não foi possível ler RESTORE_DATABASE_URL_FILE.");
     }
-    return validateDatabaseUrl(value);
+    return validateDatabaseUrl(value, { variable: "RESTORE_DATABASE_URL" });
   }
-  return validateDatabaseUrl(env.RESTORE_DATABASE_URL);
+  return validateDatabaseUrl(env.RESTORE_DATABASE_URL, {
+    variable: "RESTORE_DATABASE_URL",
+  });
 }
 
 export function panelDatabaseUrl(env = process.env) {
@@ -96,85 +96,332 @@ export function panelDatabaseUrl(env = process.env) {
   return databaseUrlFromEnv(env);
 }
 
-async function assertEmptyDatabase(query) {
-  let rows;
-  try {
-    ({ rows } = await query(
-      "SELECT count(*)::int AS n FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','p','v','m','f','S') AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp_%'",
-    ));
-  } catch {
-    throw fail("Não foi possível verificar se o destino do restauro está vazio.");
-  }
-  if (Number(rows[0]?.n) !== 0)
-    throw fail(
-      "O destino do restauro não está vazio. Use uma base descartável recém-criada.",
-    );
+// A backup drill normally restores the panel's own backup. RESTORE_SOURCE_URL is
+// only for a backup produced by another database and must be explicit.
+export function restoreSourceUrl(env = process.env, panelUrl) {
+  if (env.RESTORE_SOURCE_URL)
+    return validateDatabaseUrl(env.RESTORE_SOURCE_URL, {
+      variable: "RESTORE_SOURCE_URL",
+    });
+  return panelUrl ?? panelDatabaseUrl(env);
 }
 
-export async function quarantineRestoredDatabase(db) {
-  await db.transaction(async (client) => {
-    await client.query("DELETE FROM sessions");
-    await client.query("DELETE FROM auth_challenges");
-    await client.query("DELETE FROM recovery_codes");
-    await client.query("DELETE FROM auth_limits");
-    await client.query(
-      "UPDATE users SET status='pending',mfa_enabled=1,password_hash='recovery-required',mfa_secret=NULL,mfa_step=-1,auth_version=auth_version+1",
-    );
-    await client.query(
-      "INSERT INTO state(key,value) VALUES($1,$2::jsonb) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value",
-      [
-        QUARANTINE_KEY,
-        JSON.stringify({
-          at: new Date().toISOString(),
-          identityReconciliationRequired: true,
-        }),
-      ],
-    );
+const EMPTY_CHECK_SQL = `
+BEGIN;
+DO $corz$
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('corz:restore-empty:' || current_database()));
+  IF EXISTS (
+    SELECT 1 FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE c.relkind IN ('r','p','v','m','f','S')
+       AND n.nspname NOT IN ('pg_catalog','information_schema')
+       AND n.nspname NOT LIKE 'pg_toast%'
+       AND n.nspname NOT LIKE 'pg_temp_%'
+    UNION ALL
+    SELECT 1 FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace
+     WHERE n.nspname NOT IN ('pg_catalog','information_schema')
+       AND n.nspname NOT LIKE 'pg_toast%'
+       AND n.nspname NOT LIKE 'pg_temp_%'
+    UNION ALL
+    SELECT 1 FROM pg_type t
+      JOIN pg_namespace n ON n.oid = t.typnamespace
+     WHERE t.typtype IN ('c','d','e','r','m')
+       AND n.nspname NOT IN ('pg_catalog','information_schema')
+       AND n.nspname NOT LIKE 'pg_toast%'
+       AND n.nspname NOT LIKE 'pg_temp_%'
+    UNION ALL
+    SELECT 1 FROM pg_extension e
+     WHERE e.extname <> 'plpgsql'
+    UNION ALL
+    SELECT 1 FROM pg_largeobject_metadata
+    UNION ALL
+    SELECT 1 FROM pg_namespace n
+     WHERE n.nspname NOT IN ('pg_catalog','information_schema','public')
+       AND n.nspname NOT LIKE 'pg_toast%'
+       AND n.nspname NOT LIKE 'pg_temp_%'
+  ) THEN
+    RAISE EXCEPTION '${EMPTY_MARKER}';
+  END IF;
+END
+$corz$;
+\\echo ${READY_MARKER}
+`;
+
+const QUARANTINE_SQL = `
+SET LOCAL search_path = public;
+DELETE FROM sessions;
+DELETE FROM auth_challenges;
+DELETE FROM recovery_codes;
+DELETE FROM auth_limits;
+UPDATE users SET status='pending',mfa_enabled=1,password_hash='recovery-required',mfa_secret=NULL,mfa_step=-1,auth_version=auth_version+1;
+INSERT INTO state(key,value) VALUES(
+  '${QUARANTINE_KEY}',
+  jsonb_build_object(
+    'at',
+    to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+    'identityReconciliationRequired',
+    true
+  )
+) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+COMMIT;
+`;
+
+function startPsql(databaseUrl) {
+  const env = postgresProcessEnv(databaseUrl);
+  let child;
+  try {
+    child = spawn("psql", ["-X", "-q", "-w", "-v", "ON_ERROR_STOP=1"], {
+      env,
+      windowsHide: true,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+  } catch {
+    throw toolError("psql");
+  }
+  child.stdin.on("error", () => {});
+  child.stdout.on("error", () => {});
+  let stderr = "";
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk) => {
+    if (stderr.length < 8192) stderr += chunk.slice(0, 8192 - stderr.length);
+  });
+  const exit = new Promise((resolveExit, rejectExit) => {
+    child.once("error", (error) => rejectExit(toolError("psql", error)));
+    child.once("close", (code) => resolveExit(code));
+  });
+  exit.catch(() => {});
+  return { child, exit, stderr: () => stderr };
+}
+
+function waitForReady(psql) {
+  return new Promise((resolveReady, rejectReady) => {
+    let output = "";
+    const cleanup = () => {
+      psql.child.stdout.removeListener("data", onData);
+      psql.child.removeListener("close", onClose);
+      psql.child.removeListener("error", onError);
+    };
+    const onData = (chunk) => {
+      output += chunk.toString("utf8");
+      if (!output.includes(READY_MARKER)) return;
+      cleanup();
+      psql.child.stdout.resume();
+      resolveReady();
+    };
+    const onClose = () => {
+      cleanup();
+      if (psql.stderr().includes(EMPTY_MARKER))
+        rejectReady(
+          fail(
+            "O destino do restauro não está vazio. Use uma base descartável recém-criada.",
+          ),
+        );
+      else
+        rejectReady(fail("Destino do restauro indisponível ou inválido."));
+    };
+    const onError = (error) => {
+      cleanup();
+      rejectReady(error);
+    };
+    psql.child.stdout.on("data", onData);
+    psql.child.once("close", onClose);
+    psql.child.once("error", onError);
   });
 }
 
-async function decryptToFile(source, destination, key) {
-  let input;
+async function decryptPass(source, key, output, { signal } = {}) {
+  let handle;
   try {
-    input = openSync(source, "r");
-    const header = Buffer.alloc(36);
+    handle = await open(source, "r");
+  } catch {
+    throw fail("O arquivo de backup não existe.");
+  }
+  try {
+    const header = Buffer.alloc(HEADER_SIZE);
+    const { bytesRead } = await handle.read(header, 0, HEADER_SIZE, 0);
     if (
-      readSync(input, header, 0, 36, null) !== 36 ||
+      bytesRead !== HEADER_SIZE ||
       header.subarray(0, 8).toString() !== "CORZBK01"
     )
       throw fail("Formato de backup inválido.");
-    const cipher = createDecipheriv("aes-256-gcm", key, header.subarray(8, 20));
-    cipher.setAAD(CIPHER_AAD);
-    cipher.setAuthTag(header.subarray(20, 36));
-    await pipeline(
-      createReadStream(source, { start: 36 }),
-      cipher,
-      createWriteStream(destination, { flags: "wx", mode: 0o600 }),
-    );
-    await chmod(destination, 0o600).catch(() => {});
-  } catch (error) {
-    if (error.restorePublic) throw error;
-    throw fail("Não foi possível decifrar o backup. Verifique a chave e a integridade do arquivo.");
+    const hash = createHash("sha256").update(header);
+    const decipher = createDecipheriv("aes-256-gcm", key, header.subarray(8, 20));
+    decipher.setAAD(CIPHER_AAD);
+    decipher.setAuthTag(header.subarray(20, 36));
+    const hashing = new Transform({
+      transform(chunk, _encoding, callback) {
+        hash.update(chunk);
+        callback(null, chunk);
+      },
+    });
+    const input = handle.createReadStream({ start: HEADER_SIZE, autoClose: false });
+    await pipeline(input, hashing, decipher, output, signal ? { signal } : {});
+    return hash.digest("hex");
   } finally {
-    if (input !== undefined) closeSync(input);
+    await handle.close().catch(() => {});
   }
 }
 
-async function failClosed(destinationUrl) {
+// Authenticate the ciphertext before a single byte of SQL reaches psql. The
+// second pass repeats the authentication and the ciphertext hash comparison so
+// a file changed between passes cannot be committed.
+async function authenticateBackup(source, key) {
+  try {
+    return await decryptPass(
+      source,
+      key,
+      new Writable({
+        write(_chunk, _encoding, callback) {
+          callback();
+        },
+      }),
+    );
+  } catch (error) {
+    if (error.restorePublic) throw error;
+    throw fail(
+      "Não foi possível decifrar o backup. Verifique a chave e a integridade do arquivo.",
+    );
+  }
+}
+
+async function verifyQuarantine(databaseUrl) {
   let db;
   try {
     db = createPostgres({
-      databaseUrl: destinationUrl,
-      applicationName: "corz-restore-cleanup",
+      databaseUrl,
+      applicationName: "corz-restore-verify",
     });
-    await db.query("DROP SCHEMA IF EXISTS public CASCADE");
-    await db.query("CREATE SCHEMA public");
-    return true;
+    const { rows } = await db.query(
+      "SELECT EXISTS(SELECT 1 FROM state WHERE key=$1) AS quarantined, (SELECT count(*) FROM sessions)::int AS sessions",
+      [QUARANTINE_KEY],
+    );
+    return rows[0]?.quarantined === true && Number(rows[0]?.sessions) === 0;
   } catch {
     return false;
   } finally {
     await db?.close().catch(() => {});
   }
+}
+
+async function restoreInTransaction({
+  databaseUrl,
+  backupFile,
+  key,
+  expectedHash,
+  identity,
+}) {
+  const psql = startPsql(databaseUrl);
+  let restoreProcess;
+  let commitAttempted = false;
+  let failure;
+
+  // If psql dies mid-restore, abort the decrypt stream instead of blocking on
+  // backpressure from a dead destination.
+  const abort = new AbortController();
+  psql.exit.then(
+    () => {
+      if (!commitAttempted) abort.abort();
+    },
+    () => abort.abort(),
+  );
+
+  try {
+    psql.child.stdin.write(EMPTY_CHECK_SQL);
+    await waitForReady(psql);
+
+    try {
+      restoreProcess = spawn(
+        "pg_restore",
+        [
+          "--format=custom",
+          "--no-owner",
+          "--no-privileges",
+          "--exit-on-error",
+          "--no-password",
+          "-f",
+          "-",
+        ],
+        {
+          env: postgresProcessEnv(databaseUrl),
+          windowsHide: true,
+          stdio: ["pipe", "pipe", "pipe"],
+        },
+      );
+    } catch {
+      throw toolError("pg_restore");
+    }
+    restoreProcess.stdin.on("error", () => {});
+    restoreProcess.stdout.on("error", () => {});
+    restoreProcess.stderr.resume();
+    const restoreExit = new Promise((resolveExit, rejectExit) => {
+      restoreProcess.once("error", (error) =>
+        rejectExit(toolError("pg_restore", error)),
+      );
+      restoreProcess.once("close", (code) => resolveExit(code));
+    });
+    let restoreFailure;
+    restoreExit.catch((error) => {
+      restoreFailure = error;
+    });
+
+    // pg_restore writes SQL to stdout; psql applies it inside the transaction
+    // that already holds the empty-check lock.
+    restoreProcess.stdout.pipe(psql.child.stdin, { end: false });
+
+    let hash;
+    try {
+      hash = await decryptPass(backupFile, key, restoreProcess.stdin, {
+        signal: abort.signal,
+      });
+    } catch (error) {
+      if (error.restorePublic) throw error;
+      if (restoreFailure) throw restoreFailure;
+      throw fail(
+        "Falha ao gerar a restauração com pg_restore; nenhuma alteração foi confirmada.",
+      );
+    }
+    const code = await restoreExit;
+    if (code !== 0)
+      throw fail(
+        "Falha ao gerar a restauração com pg_restore; nenhuma alteração foi confirmada.",
+      );
+    if (hash !== expectedHash)
+      throw fail(
+        "O backup mudou durante a restauração; nenhuma alteração foi confirmada.",
+      );
+
+    commitAttempted = true;
+    psql.child.stdin.end(QUARANTINE_SQL);
+  } catch (error) {
+    failure = error;
+  } finally {
+    if (!commitAttempted) {
+      // Never send COMMIT after a failed generation: close psql so PostgreSQL
+      // aborts the open transaction. No DROP SCHEMA cleanup is involved.
+      psql.child.stdin.destroy();
+      if (
+        restoreProcess &&
+        restoreProcess.exitCode === null &&
+        !restoreProcess.killed
+      )
+        restoreProcess.kill();
+      if (psql.child.exitCode === null) psql.child.kill();
+    }
+    await psql.exit.catch(() => {});
+  }
+
+  if (commitAttempted) {
+    // A lost COMMIT acknowledgement is resolved by reading the destination:
+    // success is reported only when quarantine is actually visible.
+    if (await verifyQuarantine(databaseUrl))
+      return { database: identity.database, quarantined: true };
+    throw fail(
+      "A restauração não pôde ser colocada em quarentena; nenhuma alteração foi confirmada.",
+    );
+  }
+  throw failure ?? fail("Falha ao restaurar o backup no destino descartável.");
 }
 
 export async function restoreBackup(
@@ -184,66 +431,29 @@ export async function restoreBackup(
   if (!existsSync(backupFile)) throw fail("O arquivo de backup não existe.");
   if (!Buffer.isBuffer(key) || key.length !== 32)
     throw fail("Chave de backup exige 32 bytes.");
-  const identity = assertDisposableDestination({
+  if (!panelUrl)
+    throw fail(
+      "Configure DATABASE_URL ou DATABASE_URL_FILE para provar que o destino não é a conexão ativa.",
+    );
+  // A backup from another database must say so; the panel is the default origin.
+  const effectiveSource = sourceUrl ?? panelUrl;
+  const identity = await assertDisposableDestination({
     destinationUrl,
-    sourceUrl,
+    sourceUrl: effectiveSource,
     panelUrl,
     confirm,
   });
-  const destination = validateDatabaseUrl(destinationUrl);
-  const dir = await mkdtemp(join(tmpdir(), "corz-restore-"));
-  await chmod(dir, 0o700).catch(() => {});
-  let db;
-  try {
-    try {
-      db = createPostgres({
-        databaseUrl: destination,
-        applicationName: "corz-restore",
-      });
-    } catch {
-      throw fail("Destino do restauro indisponível ou inválido.");
-    }
-    await assertEmptyDatabase(db.query);
-    const plain = join(dir, "snapshot.dump");
-    await decryptToFile(backupFile, plain, key);
-    try {
-      await db.query("CREATE SCHEMA IF NOT EXISTS public");
-    } catch {
-      throw fail("Destino do restauro indisponível ou inválido.");
-    }
-    await runPostgresTool(
-      "pg_restore",
-      [
-        "--format=custom",
-        "--exit-on-error",
-        "--no-owner",
-        "--no-privileges",
-        "--single-transaction",
-        "--dbname",
-        identity.database,
-        plain,
-      ],
-      destination,
-    );
-    try {
-      await quarantineRestoredDatabase(db);
-    } catch {
-      const cleaned = await failClosed(destination);
-      throw fail(
-        cleaned
-          ? "A restauração não pôde ser colocada em quarentena; o destino descartável foi limpo. Verifique o backup e tente novamente."
-          : "A restauração não pôde ser colocada em quarentena e o destino não pôde ser limpo. Não use essa base; descarte-a antes de qualquer acesso.",
-      );
-    }
-    return { database: identity.database, quarantined: true };
-  } catch (error) {
-    if (error.restorePublic || error?.message?.startsWith("pg_restore"))
-      throw error;
-    throw fail("Falha ao restaurar o backup no destino descartável.");
-  } finally {
-    await db?.close().catch(() => {});
-    await rm(dir, { recursive: true, force: true });
-  }
+  const destination = validateDatabaseUrl(destinationUrl, {
+    variable: "RESTORE_DATABASE_URL",
+  });
+  const expectedHash = await authenticateBackup(backupFile, key);
+  return restoreInTransaction({
+    databaseUrl: destination,
+    backupFile,
+    key,
+    expectedHash,
+    identity,
+  });
 }
 
 if (
@@ -257,9 +467,7 @@ if (
       );
     const destinationUrl = restoreDatabaseUrl();
     const panelUrl = panelDatabaseUrl();
-    const sourceUrl = process.env.RESTORE_SOURCE_URL
-      ? validateDatabaseUrl(process.env.RESTORE_SOURCE_URL)
-      : undefined;
+    const sourceUrl = restoreSourceUrl(process.env, panelUrl);
     await restoreBackup(process.argv[2], {
       destinationUrl,
       panelUrl,

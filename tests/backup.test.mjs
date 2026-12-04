@@ -4,6 +4,7 @@ import pg from "pg";
 import { mkdtemp, writeFile, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { randomBytes, createCipheriv, createDecipheriv } from "node:crypto";
 import { createEncryptedBackup } from "../scripts/backup.mjs";
 import {
   restoreBackup,
@@ -69,7 +70,20 @@ async function withClient(url, callback) {
   }
 }
 
+// A reset is destructive; only the two dedicated bases named by this round are
+// eligible. An ambiguous configuration can never drop the panel or another DB.
 async function resetDatabase(url) {
+  const { source, destination } = testUrls();
+  const identity = databaseIdentity(url);
+  const eligible =
+    identity.database.startsWith("corz_backup_") &&
+    [source, destination].some((candidate) =>
+      sameDatabase(databaseIdentity(candidate), identity),
+    );
+  if (!eligible)
+    throw new Error(
+      "Reset recusado: use apenas as bases dedicadas corz_backup_* desta rodada.",
+    );
   await withClient(url, async (client) => {
     await client.query("DROP SCHEMA IF EXISTS public CASCADE");
     await client.query("CREATE SCHEMA public");
@@ -124,6 +138,80 @@ async function count(url, table) {
     const { rows } = await client.query(`SELECT count(*)::int AS n FROM ${table}`);
     return rows[0].n;
   });
+}
+
+async function userObjectCount(url) {
+  return withClient(url, async (client) => {
+    const { rows } = await client.query(`
+      SELECT count(*)::int AS n FROM (
+        SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE c.relkind IN ('r','p','v','m','f','S')
+           AND n.nspname NOT IN ('pg_catalog','information_schema')
+           AND n.nspname NOT LIKE 'pg_toast%'
+           AND n.nspname NOT LIKE 'pg_temp_%'
+        UNION ALL
+        SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname NOT IN ('pg_catalog','information_schema')
+           AND n.nspname NOT LIKE 'pg_toast%'
+           AND n.nspname NOT LIKE 'pg_temp_%'
+        UNION ALL
+        SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+         WHERE t.typtype IN ('c','d','e','r','m')
+           AND n.nspname NOT IN ('pg_catalog','information_schema')
+           AND n.nspname NOT LIKE 'pg_toast%'
+           AND n.nspname NOT LIKE 'pg_temp_%'
+        UNION ALL
+        SELECT 1 FROM pg_extension WHERE extname <> 'plpgsql'
+        UNION ALL
+        SELECT 1 FROM pg_largeobject_metadata
+      ) objects
+    `);
+    return rows[0].n;
+  });
+}
+
+async function publicOid(url) {
+  return withClient(url, async (client) => {
+    const { rows } = await client.query(
+      "SELECT oid::int AS oid FROM pg_namespace WHERE nspname = 'public'",
+    );
+    return rows[0].oid;
+  });
+}
+
+async function hasPlpgsql(url) {
+  return withClient(url, async (client) => {
+    const { rows } = await client.query(
+      "SELECT count(*)::int AS n FROM pg_extension WHERE extname = 'plpgsql'",
+    );
+    return rows[0].n === 1;
+  });
+}
+
+async function decryptBackupToBuffer(file, key) {
+  const bytes = await readFile(file);
+  assert.equal(bytes.subarray(0, 8).toString(), "CORZBK01");
+  const decipher = createDecipheriv("aes-256-gcm", key, bytes.subarray(8, 20));
+  decipher.setAAD(Buffer.from("corz-backup-v1"));
+  decipher.setAuthTag(bytes.subarray(20, 36));
+  return Buffer.concat([decipher.update(bytes.subarray(36)), decipher.final()]);
+}
+
+async function encryptBufferToFile(buffer, file, key) {
+  const nonce = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, nonce);
+  cipher.setAAD(Buffer.from("corz-backup-v1"));
+  const ciphertext = Buffer.concat([cipher.update(buffer), cipher.final()]);
+  await writeFile(
+    file,
+    Buffer.concat([
+      Buffer.from("CORZBK01"),
+      nonce,
+      cipher.getAuthTag(),
+      ciphertext,
+    ]),
+    { mode: 0o600 },
+  );
 }
 
 test("encrypted pg_dump backup restores into an empty disposable database and repeats cleanly", async () => {
@@ -217,6 +305,18 @@ test("encrypted pg_dump backup restores into an empty disposable database and re
     // A second restore into the now non-empty destination is refused.
     await assert.rejects(() => restoreBackup(encrypted, options), /não está vazio/);
 
+    // The empty check also sees non-relational objects (function and type).
+    await resetDatabase(destination);
+    await withClient(destination, async (client) => {
+      await client.query(
+        "CREATE FUNCTION public.marcador_sintetico() RETURNS integer LANGUAGE sql AS 'SELECT 1'",
+      );
+      await client.query(
+        "CREATE TYPE public.marcador_sintetico_tipo AS ENUM ('a')",
+      );
+    });
+    await assert.rejects(() => restoreBackup(encrypted, options), /não está vazio/);
+
     // Repetition after an explicit reset works and leaves the same quarantine.
     await resetDatabase(destination);
     await restoreBackup(encrypted, options);
@@ -229,22 +329,145 @@ test("encrypted pg_dump backup restores into an empty disposable database and re
       );
     });
 
-    // Tampering fails before touching the destination and leaves it empty.
+    // Tampering fails during authentication, before any SQL reaches psql, and
+    // leaves the destination exactly as it was.
     const tampered = join(dir, "tampered.enc");
     const copy = Buffer.from(bytes);
     copy[copy.length - 1] ^= 1;
     await writeFile(tampered, copy);
     await resetDatabase(destination);
+    const beforeOid = await publicOid(destination);
     await assert.rejects(
       () => restoreBackup(tampered, options),
       /decifrar|Formato/,
     );
+    assert.equal(await publicOid(destination), beforeOid);
+    assert.equal(await userObjectCount(destination), 0);
+  } finally {
+    await resetDatabase(destination).catch(() => {});
+    await resetDatabase(source).catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("two concurrent restores serialize the empty check and only one commits", async () => {
+  const { source, destination } = testUrls();
+  const panelUrl = "postgres://painel:segredo-sintetico@127.0.0.1:1/painel";
+  const dir = await mkdtemp(join(tmpdir(), "corz-backup-race-"));
+  const encrypted = join(dir, "corz.enc");
+  const key = Buffer.alloc(32, 21);
+  const options = {
+    destinationUrl: destination,
+    sourceUrl: source,
+    panelUrl,
+    key,
+    confirm: true,
+  };
+  try {
+    await resetDatabase(source);
+    await migrate(source);
+    await seed(source);
+    await resetDatabase(destination);
+    await createEncryptedBackup(source, encrypted, key);
+
+    const results = await Promise.allSettled([
+      restoreBackup(encrypted, options),
+      restoreBackup(encrypted, options),
+    ]);
+    const fulfilled = results.filter((result) => result.status === "fulfilled");
+    const rejected = results.filter((result) => result.status === "rejected");
+    assert.equal(fulfilled.length, 1);
+    assert.equal(rejected.length, 1);
+    assert.match(rejected[0].reason.message, /não está vazio/);
+    assert.equal(await count(destination, "sessions"), 0);
+    assert.equal(await count(destination, "queries"), 1);
+
     await withClient(destination, async (client) => {
-      const { rows } = await client.query(
-        "SELECT count(*)::int AS n FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','p','v','m','f') AND n.nspname = 'public'",
-      );
-      assert.equal(rows[0].n, 0);
+      const quarantine = (
+        await client.query(
+          "SELECT value FROM state WHERE key='restoreQuarantine'",
+        )
+      ).rows[0].value;
+      assert.equal(quarantine.identityReconciliationRequired, true);
     });
+  } finally {
+    await resetDatabase(destination).catch(() => {});
+    await resetDatabase(source).catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("quarantine failure rolls back restored data without dropping preexisting objects", async () => {
+  const { source, destination } = testUrls();
+  const panelUrl = "postgres://painel:segredo-sintetico@127.0.0.1:1/painel";
+  const dir = await mkdtemp(join(tmpdir(), "corz-backup-quarantine-"));
+  const encrypted = join(dir, "corz.enc");
+  const key = Buffer.alloc(32, 31);
+  const options = {
+    destinationUrl: destination,
+    sourceUrl: source,
+    panelUrl,
+    key,
+    confirm: true,
+  };
+  try {
+    await resetDatabase(source);
+    await migrate(source);
+    await seed(source);
+    // An authenticated dump without `state` restores successfully but makes the
+    // quarantine INSERT fail, exercising rollback after SQL was applied.
+    await withClient(source, (client) => client.query("DROP TABLE state"));
+    await resetDatabase(destination);
+    const beforeOid = await publicOid(destination);
+    assert.equal(await hasPlpgsql(destination), true);
+    await createEncryptedBackup(source, encrypted, key);
+
+    await assert.rejects(
+      () => restoreBackup(encrypted, options),
+      /quarentena|confirmada/,
+    );
+    assert.equal(await publicOid(destination), beforeOid);
+    assert.equal(await userObjectCount(destination), 0);
+    assert.equal(await hasPlpgsql(destination), true);
+  } finally {
+    await resetDatabase(destination).catch(() => {});
+    await resetDatabase(source).catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a generation failure after authentication never commits partial SQL", async () => {
+  const { source, destination } = testUrls();
+  const panelUrl = "postgres://painel:segredo-sintetico@127.0.0.1:1/painel";
+  const dir = await mkdtemp(join(tmpdir(), "corz-backup-generation-"));
+  const encrypted = join(dir, "corz.enc");
+  const broken = join(dir, "broken.enc");
+  const key = Buffer.alloc(32, 41);
+  const options = {
+    destinationUrl: destination,
+    sourceUrl: source,
+    panelUrl,
+    key,
+    confirm: true,
+  };
+  try {
+    await resetDatabase(source);
+    await migrate(source);
+    await seed(source);
+    await resetDatabase(destination);
+    await createEncryptedBackup(source, encrypted, key);
+
+    // Authenticate a valid dump, then re-encrypt a truncated copy. The GCM tag is
+    // valid, so the failure must come from pg_restore SQL generation.
+    const plain = await decryptBackupToBuffer(encrypted, key);
+    await encryptBufferToFile(plain.subarray(0, plain.length - 1), broken, key);
+    const beforeOid = await publicOid(destination);
+    await assert.rejects(
+      () => restoreBackup(broken, options),
+      /pg_restore|gerar a restauração|restaurar/,
+    );
+    assert.equal(await publicOid(destination), beforeOid);
+    assert.equal(await userObjectCount(destination), 0);
   } finally {
     await resetDatabase(destination).catch(() => {});
     await resetDatabase(source).catch(() => {});

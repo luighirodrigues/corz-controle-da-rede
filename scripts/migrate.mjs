@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import pg from "pg";
-import { databaseUrlFromEnv } from "../server/database-url.mjs";
+import { databaseUrlFromEnv, pgConnectionConfig } from "../server/database-url.mjs";
 import { migrateSchema, MIGRATIONS_DIR } from "../server/migrations/runner.mjs";
 
 const { Client } = pg;
@@ -16,8 +16,10 @@ export async function runMigration({
   env = process.env,
   migrationsDir = MIGRATIONS_DIR,
 } = {}) {
-  const connectionString = databaseUrl ?? databaseUrlFromEnv(env);
-  const client = new Client({ connectionString, application_name: "corz-migrate" });
+  const value = databaseUrl ?? databaseUrlFromEnv(env);
+  const client = new Client(
+    pgConnectionConfig(value, { applicationName: "corz-migrate" }),
+  );
   try {
     await client.connect();
     return await migrateSchema({ client, migrationsDir });

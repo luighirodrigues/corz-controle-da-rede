@@ -6,7 +6,7 @@ Login próprio com senha e MFA TOTP opcional por conta. Administrador gerencia r
 
 ## Instalação
 
-Requer Node **24.22.1 ou superior da série 24** e **PostgreSQL 17** (servidor e clientes `pg_dump`/`pg_restore`). Nesta entrega o painel roda com **uma única instância ativa**; sincronização e bloqueios ainda usam coordenação em memória. Docker fixa imagem/digest no Dockerfile.
+Requer Node **24.22.1 ou superior da série 24** e **PostgreSQL 17** (servidor e clientes `psql`/`pg_dump`/`pg_restore`). Nesta entrega o painel roda com **uma única instância ativa**; sincronização e bloqueios ainda usam coordenação em memória. Docker fixa imagem/digest no Dockerfile.
 
 ```sh
 npm ci
@@ -40,14 +40,15 @@ Desenvolvimento isolado: `NODE_ENV=development`, `APP_ORIGIN=http://localhost:30
 | `RESOLVER_PRIVATE_HTTP` | `true` aceita HTTP em produção somente com IP privado literal (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7) alcançado por VPN. Senha resolvedor DNS e consultas trafegam sem TLS nos trechos de rede local. |
 | `RESOLVER_USERNAME`, `RESOLVER_PASSWORD_FILE` | Conta dedicada e arquivo privado da senha; variável direta também é aceita. |
 | `MFA_KEY_FILE` | Chave base64 de 32 bytes, separada do PostgreSQL/backups; `MFA_KEY` também é aceita. |
-| `DATABASE_URL_FILE`, `DATABASE_URL` | URL do PostgreSQL; o arquivo tem precedência. Mensagens nunca ecoam a URL ou credenciais. |
+| `DATABASE_URL_FILE`, `DATABASE_URL` | URL do PostgreSQL; o arquivo tem precedência. Mensagens nunca ecoam a URL ou credenciais. Parâmetros de query string que redirecionam o alvo (`host`, `port`, `hostaddr`, `user`, `password`, `dbname`, `service`, `passfile`, `options`) são recusados. |
 | `SYNC_INTERVAL_SECONDS`, `RETENTION_DAYS` | Padrões 30 segundos e 90 dias. |
 | `BACKUP_DIR`, `BACKUP_KEY_FILE` | Destino externo privado e chave independente de backup. |
-| `RESTORE_DATABASE_URL_FILE`, `RESTORE_DATABASE_URL` | Destino descartável e vazio do ensaio de restauração; nunca o banco do painel. |
+| `RESTORE_DATABASE_URL_FILE`, `RESTORE_DATABASE_URL` | Destino descartável e vazio do ensaio de restauração; nunca a origem ou o banco do painel. |
+| `RESTORE_SOURCE_URL` | Somente quando o backup vem de outra base; por padrão a origem é o banco do painel. |
 | `TEST_DATABASE_URL` | PostgreSQL descartável para testes; nunca o banco do painel. |
 | `TEST_BACKUP_SOURCE_URL`, `TEST_BACKUP_DESTINATION_URL` | Bases descartáveis separadas para os testes de backup e restauração. |
 
-Nunca use `VITE_*` para segredos. Instale CA interna nos dispositivos e no Node com `NODE_EXTRA_CA_CERTS`, quando necessário; não desative validação TLS.
+Nunca use `VITE_*` para segredos. Instale CA interna nos dispositivos e no Node com `NODE_EXTRA_CA_CERTS`, quando necessário; não desative validação TLS. PostgreSQL em host não loopback exige `sslmode=verify-full` na URL; loopback usa `sslmode=disable` por padrão. Informe `sslrootcert` quando a CA não estiver no repositório padrão dos clientes.
 
 ## Docker e backup
 
@@ -59,7 +60,7 @@ npm run backup
 node --env-file-if-exists=.env scripts/restore-check.mjs /backup/corz.enc --confirm
 ```
 
-Backup usa `pg_dump --format=custom` e cifra o dump com AES-256-GCM no envelope `CORZBK01`. A restauração exige destino explícito, vazio, diferente da origem e do banco do painel (inclusive quando só o usuário muda), confirma com `--confirm` e usa `pg_restore`. Depois do ensaio, **todas as contas ficam pendentes**, sessões/desafios/códigos/limites são apagados e senhas/fatores antigos são invalidados; os demais dados sintéticos são preservados. Reconciliar identidades e revogações com registro externo confiável é obrigatório. Não substitua banco em uso nem use `docker compose down -v` em atualizações.
+Backup usa `pg_dump --format=custom` e cifra o dump com AES-256-GCM no envelope `CORZBK01`; o dump é transmitido por pipe e nunca grava texto claro em disco. A restauração autentica o envelope antes de gerar SQL, exige destino explícito, vazio, diferente da origem e do banco do painel (mesmo por alias de loopback, nome resolvido ou quando só o usuário muda), confirma com `--confirm` e usa `pg_restore` + `psql -X`. O check de vazio, a carga e a quarentena rodam na mesma transação com `ON_ERROR_STOP` e trava de sessão: falha intermediária não confirma dados restaurados e não executa `DROP SCHEMA`. Depois do ensaio, **todas as contas ficam pendentes**, sessões/desafios/códigos/limites são apagados e senhas/fatores antigos são invalidados; os demais dados sintéticos são preservados. Reconciliar identidades e revogações com registro externo confiável é obrigatório. Não substitua banco em uso nem use `docker compose down -v` em atualizações.
 
 ## Dados e limites
 

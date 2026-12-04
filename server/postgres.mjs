@@ -1,5 +1,5 @@
 import pg from "pg";
-import { validateDatabaseUrl } from "./database-url.mjs";
+import { pgConnectionConfig } from "./database-url.mjs";
 
 const { Pool } = pg;
 
@@ -36,20 +36,21 @@ export function postgresFromPool(pool, { logger = console } = {}) {
 export function createPostgres({
   databaseUrl,
   max = 10,
-  connectionTimeoutMillis = 5000,
+  connectionTimeoutMillis,
   idleTimeoutMillis = 30000,
   applicationName = "corz",
   options,
   logger = console,
 } = {}) {
-  const connectionString = validateDatabaseUrl(databaseUrl);
+  // The pool uses the same normalized host/port/database/user/password/TLS as
+  // pg_dump, pg_restore and psql; query-string overrides cannot redirect it.
+  const config = pgConnectionConfig(databaseUrl, { applicationName, options });
   const pool = new Pool({
-    connectionString,
+    ...config,
     max,
-    connectionTimeoutMillis,
+    connectionTimeoutMillis:
+      connectionTimeoutMillis ?? config.connectionTimeoutMillis ?? 5000,
     idleTimeoutMillis,
-    application_name: applicationName,
-    ...(options ? { options } : {}),
   });
   return postgresFromPool(pool, { logger });
 }
