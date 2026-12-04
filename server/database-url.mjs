@@ -3,7 +3,9 @@
 import { readFileSync } from "node:fs";
 import { isIP } from "node:net";
 import { lookup } from "node:dns/promises";
-import { userInfo } from "node:os";
+import { randomBytes } from "node:crypto";
+import { userInfo, tmpdir } from "node:os";
+import { join } from "node:path";
 
 const POSTGRES_PROTOCOLS = new Set(["postgres:", "postgresql:"]);
 
@@ -207,10 +209,11 @@ function sslOptions(config) {
   return ssl;
 }
 
-// node-postgres rejects TLS by default and does not read libpq's environment.
-// Building its options from the same normalized configuration keeps both
-// clients on the same endpoint and TLS policy. The OS user and an explicit
-// password value mirror libpq after every inherited PG* override is removed.
+// node-postgres rejects TLS by default, does not read libpq's environment and
+// never consults ~/.pgpass. Building its options from the same normalized
+// configuration keeps both clients on the same endpoint, credential source and
+// TLS policy. The OS user and the configured password (empty when absent) are
+// the only credential inputs the pool uses.
 function osUser() {
   try {
     return userInfo().username;
@@ -249,8 +252,16 @@ export function postgresProcessEnv(databaseUrl, extra = {}) {
   env.PGPORT = config.port;
   env.PGDATABASE = config.database;
   if (config.user !== undefined) env.PGUSER = config.user;
-  // An explicit empty password prevents libpq from silently reading ~/.pgpass.
-  env.PGPASSWORD = config.password ?? "";
+  if (config.password !== undefined) env.PGPASSWORD = config.password;
+  // libpq treats a missing or empty PGPASSWORD as permission to read
+  // PGPASSFILE/~/.pgpass (fe-connect.c). Point PGPASSFILE at a per-process path
+  // that is never created, so a host/user/database match in the operator's
+  // password file cannot silently supply a credential the pool does not use.
+  // The tools run with --no-password/-w and therefore fail closed.
+  env.PGPASSFILE = join(
+    tmpdir(),
+    `corz-no-pgpass-${process.pid}-${randomBytes(12).toString("hex")}`,
+  );
   env.PGSSLMODE = config.sslmode;
   if (config.sslrootcert) env.PGSSLROOTCERT = config.sslrootcert;
   if (config.sslcert) env.PGSSLCERT = config.sslcert;

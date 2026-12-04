@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -202,7 +203,8 @@ test("TLS policy and PG* environment share one normalized configuration", () => 
     assert.equal(env.PGPASSWORD, "senha-sintetica");
     assert.equal(env.PGSSLMODE, "disable");
     assert.equal(env.PGOPTIONS, undefined);
-    assert.equal(env.PGPASSFILE, undefined);
+    assert.notEqual(env.PGPASSFILE, "arquivo-herdado");
+    assert.equal(existsSync(env.PGPASSFILE), false);
     assert.equal(env.PGAPPNAME, "corz-restore");
     assert.equal(env.PGCONNECT_TIMEOUT, "7");
 
@@ -251,6 +253,32 @@ test("TLS policy and PG* environment share one normalized configuration", () => 
       ),
     /certificados/,
   );
+});
+
+test("libpq password-file fallback is disabled by explicit configuration", () => {
+  const previous = {
+    PGPASSFILE: process.env.PGPASSFILE,
+    PGPASSWORD: process.env.PGPASSWORD,
+  };
+  process.env.PGPASSFILE = "arquivo-do-operador";
+  process.env.PGPASSWORD = "senha-herdada";
+  try {
+    const env = postgresProcessEnv("postgres://app@127.0.0.1:5432/corz");
+    assert.equal(env.PGPASSWORD, undefined);
+    assert.notEqual(env.PGPASSFILE, process.env.PGPASSFILE);
+    assert.equal(existsSync(env.PGPASSFILE), false);
+    assert.equal(env.PGPASSFILE.includes(".pgpass"), false);
+
+    const config = pgConnectionConfig("postgres://app@127.0.0.1:5432/corz");
+    // node-postgres never reads ~/.pgpass; the pool only receives the empty
+    // configured password.
+    assert.equal(config.password, "");
+  } finally {
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
 });
 
 test("restore destination comes from an explicit file before a direct variable", async () => {

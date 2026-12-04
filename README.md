@@ -48,7 +48,7 @@ Desenvolvimento isolado: `NODE_ENV=development`, `APP_ORIGIN=http://localhost:30
 | `TEST_DATABASE_URL` | PostgreSQL descartável para testes; nunca o banco do painel. |
 | `TEST_BACKUP_SOURCE_URL`, `TEST_BACKUP_DESTINATION_URL` | Bases descartáveis separadas para os testes de backup e restauração. |
 
-Nunca use `VITE_*` para segredos. Instale CA interna nos dispositivos e no Node com `NODE_EXTRA_CA_CERTS`, quando necessário; não desative validação TLS. PostgreSQL em host não loopback exige `sslmode=verify-full` na URL; loopback usa `sslmode=disable` por padrão. Informe `sslrootcert` quando a CA não estiver no repositório padrão dos clientes.
+Nunca use `VITE_*` para segredos. Instale CA interna nos dispositivos e no Node com `NODE_EXTRA_CA_CERTS`, quando necessário; não desative validação TLS. PostgreSQL em host não loopback exige `sslmode=verify-full` na URL; loopback usa `sslmode=disable` por padrão. Para host remoto, informe `sslrootcert` com o mesmo bundle de CA na URL: o pool Node e as ferramentas `pg_dump`/`pg_restore`/`psql` leem esse mesmo arquivo por `postgresProcessEnv`. Não dependa da CA padrão do Node nem de `~/.postgresql/root.crt`, que podem divergir entre os clientes, e não desative a verificação.
 
 ## Docker e backup
 

@@ -1,13 +1,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import pg from "pg";
-import { mkdtemp, writeFile, readFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomBytes, createCipheriv, createDecipheriv } from "node:crypto";
-import { createEncryptedBackup } from "../scripts/backup.mjs";
+import {
+  createEncryptedBackup,
+  postgresProcessEnv,
+} from "../scripts/backup.mjs";
 import {
   restoreBackup,
+  restoreAuthenticatedBackup,
+  authenticateBackup,
+  verifiedBackupChunks,
   databaseIdentity,
   sameDatabase,
 } from "../scripts/restore-check.mjs";
@@ -471,6 +479,145 @@ test("a generation failure after authentication never commits partial SQL", asyn
   } finally {
     await resetDatabase(destination).catch(() => {});
     await resetDatabase(source).catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// Defensive regression: authenticate one backup, then swap the path with a
+// distinct valid backup (same key) before the second pass. No byte of the
+// unauthenticated replacement may reach the decipher or pg_restore.
+test("a backup replaced between passes never reaches the interpreter", async () => {
+  const { source, destination } = testUrls();
+  const panelUrl = "postgres://painel:segredo-sintetico@127.0.0.1:1/painel";
+  const dir = await mkdtemp(join(tmpdir(), "corz-backup-swap-"));
+  const first = join(dir, "first.enc");
+  const second = join(dir, "second.enc");
+  const key = Buffer.alloc(32, 51);
+  try {
+    await resetDatabase(source);
+    await migrate(source);
+    await seed(source);
+    await createEncryptedBackup(source, first, key);
+    const firstBytes = await readFile(first);
+    // A second synthetic dump that differs from the first.
+    await withClient(source, (client) =>
+      client.query(
+        "INSERT INTO audit(action,domain,rule,actor,status,created_at,detail) VALUES('fixture','example.test','rule','fixture','ok','2026-01-02T00:00:00.000Z','SINTETICO-SEGUNDO-BACKUP')",
+      ),
+    );
+    await createEncryptedBackup(source, second, key);
+    const secondBytes = await readFile(second);
+
+    await resetDatabase(destination);
+    const beforeOid = await publicOid(destination);
+    const snapshot = await authenticateBackup(first, key);
+
+    // Replace the authenticated path with the other valid backup.
+    await writeFile(first, secondBytes);
+    const iterator = verifiedBackupChunks(first, snapshot, key);
+    await assert.rejects(() => iterator.next(), /mudou durante a restauração/);
+
+    // The full path also refuses before committing anything to the destination.
+    await assert.rejects(
+      () =>
+        restoreAuthenticatedBackup(first, snapshot, {
+          destinationUrl: destination,
+          sourceUrl: source,
+          panelUrl,
+          key,
+          confirm: true,
+        }),
+      /mudou durante a restauração/,
+    );
+    assert.equal(await publicOid(destination), beforeOid);
+    assert.equal(await userObjectCount(destination), 0);
+
+    // Same original header and length, one divergent ciphertext block: the
+    // per-block digest must stop it before decryption. Synthetic corruption.
+    const mutated = Buffer.from(firstBytes);
+    mutated[36] ^= 1;
+    await writeFile(first, mutated);
+    const blockIterator = verifiedBackupChunks(first, snapshot, key);
+    await assert.rejects(
+      () => blockIterator.next(),
+      /mudou durante a restauração/,
+    );
+    assert.equal(await publicOid(destination), beforeOid);
+
+    // Sanity: the replacement is a valid backup that restores when it is the
+    // file actually authenticated.
+    await writeFile(first, secondBytes);
+    await restoreBackup(first, {
+      destinationUrl: destination,
+      sourceUrl: source,
+      panelUrl,
+      key,
+      confirm: true,
+    });
+    assert.equal(await count(destination, "sessions"), 0);
+  } finally {
+    await resetDatabase(destination).catch(() => {});
+    await resetDatabase(source).catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// The libpq tools must not fall back to an operator password file when the
+// normalized configuration has no password. The synthetic pgpass proves the
+// fallback is real in libpq and that PGPASSFILE closes it.
+test("libpq does not silently read the operator password file", async () => {
+  const { source } = testUrls();
+  const parsed = new URL(source);
+  const password = decodeURIComponent(parsed.password);
+  assert.notEqual(password, "");
+  const dir = await mkdtemp(join(tmpdir(), "corz-pgpass-"));
+  const operatorFile = join(dir, "operator.pgpass");
+  const escape = (value) =>
+    String(value).replaceAll("\\", "\\\\").replaceAll(":", "\\:");
+  const database = decodeURIComponent(parsed.pathname.replace(/^\//, ""));
+  const user = decodeURIComponent(parsed.username);
+  const line = [
+    escape(parsed.hostname),
+    escape(parsed.port || "5432"),
+    escape(database),
+    escape(user),
+    escape(password),
+  ].join(":");
+  const psql = (env) =>
+    spawnSync("psql", ["-X", "-w", "-q", "-t", "-A", "-c", "select 1"], {
+      env,
+      windowsHide: true,
+      stdio: "ignore",
+    }).status;
+  try {
+    await mkdir(dir, { recursive: true });
+    await writeFile(operatorFile, `${line}\n`, { mode: 0o600 });
+
+    // A valid operator password file is inherited by the process, but the
+    // normalized environment replaces it with a nonexistent sentinel.
+    const noPassword = new URL(source);
+    noPassword.password = "";
+    const env = postgresProcessEnv(noPassword.toString(), {
+      PGPASSFILE: operatorFile,
+    });
+    assert.equal(env.PGPASSWORD, undefined);
+    assert.notEqual(env.PGPASSFILE, operatorFile);
+    assert.equal(existsSync(env.PGPASSFILE), false);
+    assert.notEqual(
+      psql(env),
+      0,
+      "psql must fail closed when no password is configured",
+    );
+
+    // Control: the same synthetic file satisfies libpq when it is actually
+    // passed as PGPASSFILE, proving the credential would otherwise be used.
+    const control = { ...env, PGPASSFILE: operatorFile };
+    assert.equal(
+      psql(control),
+      0,
+      "the synthetic password file must be valid for the control connection",
+    );
+  } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });

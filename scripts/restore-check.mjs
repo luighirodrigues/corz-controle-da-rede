@@ -1,8 +1,8 @@
-import { createDecipheriv, createHash } from "node:crypto";
+import { createDecipheriv, createHash, timingSafeEqual } from "node:crypto";
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { open } from "node:fs/promises";
-import { Transform, Writable } from "node:stream";
+import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -21,6 +21,10 @@ export { databaseIdentity, sameDatabase };
 
 const CIPHER_AAD = Buffer.from("corz-backup-v1");
 const HEADER_SIZE = 36;
+// Ciphertext is authenticated and re-verified in deterministic fixed-size
+// blocks. Only the header and one SHA-256 digest per block are retained between
+// the two passes: no ciphertext buffer, plaintext or temporary file.
+const CIPHERTEXT_BLOCK_SIZE = 64 * 1024;
 const SYSTEM_DATABASES = new Set(["postgres", "template0", "template1"]);
 const QUARANTINE_KEY = "restoreQuarantine";
 const READY_MARKER = "CORZ_RESTORE_READY";
@@ -106,6 +110,10 @@ export function restoreSourceUrl(env = process.env, panelUrl) {
   return panelUrl ?? panelDatabaseUrl(env);
 }
 
+// Scope follows what this product can create: relations, functions, user
+// types, extensions, large objects and user schemas. Exotic catalogs (event
+// triggers, publications, FDW, operators) are intentionally out of scope for a
+// restore drill into a freshly created dedicated database.
 const EMPTY_CHECK_SQL = `
 BEGIN;
 DO $corz$
@@ -231,58 +239,179 @@ function waitForReady(psql) {
   });
 }
 
-async function decryptPass(source, key, output, { signal } = {}) {
-  let handle;
+async function openBackup(source) {
   try {
-    handle = await open(source, "r");
+    return await open(source, "r");
   } catch {
     throw fail("O arquivo de backup não existe.");
   }
+}
+
+// FileHandle.read may return a short read. Read exactly `length` bytes, or stop
+// at EOF so callers can distinguish a truncated file from a complete one.
+async function readFully(handle, buffer, length, position) {
+  let offset = 0;
+  while (offset < length) {
+    const { bytesRead } = await handle.read(
+      buffer,
+      offset,
+      length - offset,
+      position + offset,
+    );
+    if (bytesRead === 0) break;
+    offset += bytesRead;
+  }
+  return offset;
+}
+
+function backupChanged() {
+  return fail(
+    "O backup mudou durante a restauração; nenhuma alteração foi confirmada.",
+  );
+}
+
+function abortRestore() {
+  const error = new Error("A restauração foi interrompida.");
+  error.name = "AbortError";
+  return error;
+}
+
+function authenticateBackupCryptoError() {
+  return fail(
+    "Não foi possível decifrar o backup. Verifique a chave e a integridade do arquivo.",
+  );
+}
+
+// First pass: validate the complete AES-256-GCM envelope (including final()) and
+// retain only the authenticated header, the ciphertext length and one SHA-256
+// digest per deterministic block. Hashes are returned only after final()
+// succeeds, so callers cannot use them before the tag is proven.
+export async function authenticateBackup(source, key) {
+  const handle = await openBackup(source);
   try {
-    const header = Buffer.alloc(HEADER_SIZE);
-    const { bytesRead } = await handle.read(header, 0, HEADER_SIZE, 0);
-    if (
-      bytesRead !== HEADER_SIZE ||
-      header.subarray(0, 8).toString() !== "CORZBK01"
-    )
+    const { size } = await handle.stat();
+    if (!Number.isSafeInteger(size) || size < HEADER_SIZE)
       throw fail("Formato de backup inválido.");
-    const hash = createHash("sha256").update(header);
-    const decipher = createDecipheriv("aes-256-gcm", key, header.subarray(8, 20));
-    decipher.setAAD(CIPHER_AAD);
-    decipher.setAuthTag(header.subarray(20, 36));
-    const hashing = new Transform({
-      transform(chunk, _encoding, callback) {
-        hash.update(chunk);
-        callback(null, chunk);
-      },
-    });
-    const input = handle.createReadStream({ start: HEADER_SIZE, autoClose: false });
-    await pipeline(input, hashing, decipher, output, signal ? { signal } : {});
-    return hash.digest("hex");
+    const header = Buffer.alloc(HEADER_SIZE);
+    if ((await readFully(handle, header, HEADER_SIZE, 0)) !== HEADER_SIZE)
+      throw fail("Formato de backup inválido.");
+    if (header.subarray(0, 8).toString() !== "CORZBK01")
+      throw fail("Formato de backup inválido.");
+
+    const ciphertextLength = size - HEADER_SIZE;
+    const blockHashes = [];
+    const block = Buffer.allocUnsafe(CIPHERTEXT_BLOCK_SIZE);
+    let position = HEADER_SIZE;
+    let remaining = ciphertextLength;
+    try {
+      const decipher = createDecipheriv(
+        "aes-256-gcm",
+        key,
+        header.subarray(8, 20),
+      );
+      decipher.setAAD(CIPHER_AAD);
+      decipher.setAuthTag(header.subarray(20, 36));
+      while (remaining > 0) {
+        const length = Math.min(CIPHERTEXT_BLOCK_SIZE, remaining);
+        if ((await readFully(handle, block, length, position)) !== length)
+          throw fail("Formato de backup inválido.");
+        const chunk = block.subarray(0, length);
+        blockHashes.push(createHash("sha256").update(chunk).digest());
+        // The plaintext is deliberately discarded: only the authentication is
+        // performed here.
+        decipher.update(chunk);
+        position += length;
+        remaining -= length;
+      }
+      decipher.final();
+    } catch (error) {
+      if (error.restorePublic) throw error;
+      throw authenticateBackupCryptoError();
+    }
+    return {
+      header: Buffer.from(header),
+      ciphertextLength,
+      blockHashes,
+    };
   } finally {
     await handle.close().catch(() => {});
   }
 }
 
-// Authenticate the ciphertext before a single byte of SQL reaches psql. The
-// second pass repeats the authentication and the ciphertext hash comparison so
-// a file changed between passes cannot be committed.
-async function authenticateBackup(source, key) {
+// Second pass: before a chunk reaches the decipher (and therefore pg_restore),
+// compare the header, the exact length, and the SHA-256 digest of every block
+// against the snapshot authenticated in the first pass. A replaced or in-place
+// modified file fails on the first divergent block and emits nothing past it.
+export async function* verifiedBackupChunks(
+  source,
+  snapshot,
+  key,
+  { signal } = {},
+) {
+  if (
+    !snapshot ||
+    !Buffer.isBuffer(snapshot.header) ||
+    snapshot.header.length !== HEADER_SIZE ||
+    !Number.isSafeInteger(snapshot.ciphertextLength) ||
+    snapshot.ciphertextLength < 0 ||
+    !Array.isArray(snapshot.blockHashes) ||
+    snapshot.blockHashes.length !==
+      Math.ceil(snapshot.ciphertextLength / CIPHERTEXT_BLOCK_SIZE)
+  )
+    throw fail("Snapshot de backup inválido.");
+
+  const handle = await openBackup(source);
   try {
-    return await decryptPass(
-      source,
+    if (signal?.aborted) throw abortRestore();
+    const header = Buffer.alloc(HEADER_SIZE);
+    if (
+      (await readFully(handle, header, HEADER_SIZE, 0)) !== HEADER_SIZE ||
+      !header.equals(snapshot.header)
+    )
+      throw backupChanged();
+    const { size } = await handle.stat();
+    if (size !== HEADER_SIZE + snapshot.ciphertextLength) throw backupChanged();
+
+    const decipher = createDecipheriv(
+      "aes-256-gcm",
       key,
-      new Writable({
-        write(_chunk, _encoding, callback) {
-          callback();
-        },
-      }),
+      snapshot.header.subarray(8, 20),
     );
-  } catch (error) {
-    if (error.restorePublic) throw error;
-    throw fail(
-      "Não foi possível decifrar o backup. Verifique a chave e a integridade do arquivo.",
-    );
+    decipher.setAAD(CIPHER_AAD);
+    decipher.setAuthTag(snapshot.header.subarray(20, 36));
+    const block = Buffer.allocUnsafe(CIPHERTEXT_BLOCK_SIZE);
+    let position = HEADER_SIZE;
+    let remaining = snapshot.ciphertextLength;
+    for (let index = 0; index < snapshot.blockHashes.length; index += 1) {
+      if (signal?.aborted) throw abortRestore();
+      const length = Math.min(CIPHERTEXT_BLOCK_SIZE, remaining);
+      if ((await readFully(handle, block, length, position)) !== length)
+        throw backupChanged();
+      const chunk = block.subarray(0, length);
+      const digest = createHash("sha256").update(chunk).digest();
+      const expected = snapshot.blockHashes[index];
+      if (
+        !Buffer.isBuffer(expected) ||
+        expected.length !== digest.length ||
+        !timingSafeEqual(digest, expected)
+      )
+        throw backupChanged();
+      // Only bytes proven identical to the authenticated snapshot are decrypted
+      // and yielded to the caller.
+      const plaintext = decipher.update(chunk);
+      position += length;
+      remaining -= length;
+      if (plaintext.length) yield plaintext;
+    }
+    // Re-read beyond the expected end: a file that grew after the snapshot has
+    // extra bytes and is refused before pg_restore receives any tail.
+    const extra = Buffer.alloc(1);
+    if ((await readFully(handle, extra, 1, position)) !== 0)
+      throw backupChanged();
+    const tail = decipher.final();
+    if (tail.length) yield tail;
+  } finally {
+    await handle.close().catch(() => {});
   }
 }
 
@@ -309,7 +438,7 @@ async function restoreInTransaction({
   databaseUrl,
   backupFile,
   key,
-  expectedHash,
+  snapshot,
   identity,
 }) {
   const psql = startPsql(databaseUrl);
@@ -370,11 +499,17 @@ async function restoreInTransaction({
     // that already holds the empty-check lock.
     restoreProcess.stdout.pipe(psql.child.stdin, { end: false });
 
-    let hash;
     try {
-      hash = await decryptPass(backupFile, key, restoreProcess.stdin, {
-        signal: abort.signal,
-      });
+      // The readable only yields blocks already matched against the snapshot
+      // authenticated in the first pass; a divergence throws before its bytes
+      // are decrypted or written to pg_restore.
+      await pipeline(
+        Readable.from(verifiedBackupChunks(backupFile, snapshot, key), {
+          objectMode: false,
+        }),
+        restoreProcess.stdin,
+        { signal: abort.signal },
+      );
     } catch (error) {
       if (error.restorePublic) throw error;
       if (restoreFailure) throw restoreFailure;
@@ -386,10 +521,6 @@ async function restoreInTransaction({
     if (code !== 0)
       throw fail(
         "Falha ao gerar a restauração com pg_restore; nenhuma alteração foi confirmada.",
-      );
-    if (hash !== expectedHash)
-      throw fail(
-        "O backup mudou durante a restauração; nenhuma alteração foi confirmada.",
       );
 
     commitAttempted = true;
@@ -424,13 +555,12 @@ async function restoreInTransaction({
   throw failure ?? fail("Falha ao restaurar o backup no destino descartável.");
 }
 
-export async function restoreBackup(
-  backupFile,
-  { destinationUrl, sourceUrl, panelUrl, key, confirm } = {},
-) {
-  if (!existsSync(backupFile)) throw fail("O arquivo de backup não existe.");
-  if (!Buffer.isBuffer(key) || key.length !== 32)
-    throw fail("Chave de backup exige 32 bytes.");
+async function validatedDestination({
+  destinationUrl,
+  sourceUrl,
+  panelUrl,
+  confirm,
+}) {
   if (!panelUrl)
     throw fail(
       "Configure DATABASE_URL ou DATABASE_URL_FILE para provar que o destino não é a conexão ativa.",
@@ -446,12 +576,53 @@ export async function restoreBackup(
   const destination = validateDatabaseUrl(destinationUrl, {
     variable: "RESTORE_DATABASE_URL",
   });
-  const expectedHash = await authenticateBackup(backupFile, key);
+  return { identity, destination };
+}
+
+export async function restoreBackup(
+  backupFile,
+  { destinationUrl, sourceUrl, panelUrl, key, confirm } = {},
+) {
+  if (!existsSync(backupFile)) throw fail("O arquivo de backup não existe.");
+  if (!Buffer.isBuffer(key) || key.length !== 32)
+    throw fail("Chave de backup exige 32 bytes.");
+  const { identity, destination } = await validatedDestination({
+    destinationUrl,
+    sourceUrl,
+    panelUrl,
+    confirm,
+  });
+  const snapshot = await authenticateBackup(backupFile, key);
   return restoreInTransaction({
     databaseUrl: destination,
     backupFile,
     key,
-    expectedHash,
+    snapshot,
+    identity,
+  });
+}
+
+// Separated so a test can authenticate one file and then replace it before the
+// second pass, proving the verifier refuses diverging bytes. It enforces the
+// same destination guard as restoreBackup.
+export async function restoreAuthenticatedBackup(
+  backupFile,
+  snapshot,
+  { destinationUrl, sourceUrl, panelUrl, key, confirm } = {},
+) {
+  if (!Buffer.isBuffer(key) || key.length !== 32)
+    throw fail("Chave de backup exige 32 bytes.");
+  const { identity, destination } = await validatedDestination({
+    destinationUrl,
+    sourceUrl,
+    panelUrl,
+    confirm,
+  });
+  return restoreInTransaction({
+    databaseUrl: destination,
+    backupFile,
+    key,
+    snapshot,
     identity,
   });
 }
