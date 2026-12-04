@@ -4,9 +4,9 @@ Avaliação: há bons controles de autenticação e autorização, mas o conjunt
 
 ## Escopo e método
 
-Revisão de server/, autenticação, banco, integração AdGuard, Docker, configuração local, permissões Windows e pontos de renderização no frontend. Execução dos 33 testes existentes, npm audit e verificações HTTP em instância isolada com banco em memória e usuário fictício. Nenhum usuário ou bloqueio real foi alterado. Nenhuma credencial é reproduzida neste relatório.
+Revisão de server/, autenticação, banco, integração resolvedor DNS, Docker, configuração local, permissões Windows e pontos de renderização no frontend. Execução dos 33 testes existentes, npm audit e verificações HTTP em instância isolada com banco em memória e usuário fictício. Nenhum usuário ou bloqueio real foi alterado. Nenhuma credencial é reproduzida neste relatório.
 
-Não havia listener na porta 3080 no momento da inspeção. Portanto, os testes HTTP reproduziram os caminhos de execução localmente em porta temporária. Não foram examinados firewall externo, proxy implantado, imagem Docker com scanner de SO ou a segurança interna do AdGuard; não foi feito teste de carga.
+Não havia listener na porta 3080 no momento da inspeção. Portanto, os testes HTTP reproduziram os caminhos de execução localmente em porta temporária. Não foram examinados firewall externo, proxy implantado, imagem Docker com scanner de SO ou a segurança interna do resolvedor DNS; não foi feito teste de carga.
 
 ## Achados prioritários
 
@@ -26,13 +26,13 @@ Get-Acl confirmou BUILTIN/Usuários com leitura e Usuários autenticados com mod
 
 Correção: ACL restrita à conta que executa o serviço e administradores, incluindo arquivos do banco, WAL e backups. A exclusão do Git e do contexto Docker está correta, mas não protege acesso pelo sistema de arquivos.
 
-### 3. Alta — conexão com AdGuard usa HTTP e Basic Auth
+### 3. Alta — conexão com resolvedor DNS usa HTTP e Basic Auth
 
-A configuração local usa http: para um endereço que não é loopback. server/adguard.mjs:3 envia Basic Auth: base64 não fornece criptografia. Um agente com capacidade de observar ou alterar esse tráfego pode obter credenciais e histórico ou adulterar respostas. Não foi realizada interceptação.
+A configuração local usa http: para um endereço que não é loopback. server/resolver.mjs:3 envia Basic Auth: base64 não fornece criptografia. Um agente com capacidade de observar ou alterar esse tráfego pode obter credenciais e histórico ou adulterar respostas. Não foi realizada interceptação.
 
 O painel está configurado para http://localhost:3080, COOKIE_SECURE=false e HOST=127.0.0.1. Isso limita a exposição local, mas não deve ser simplesmente aberto à LAN/Internet.
 
-Correção: HTTPS validado para AdGuard ou túnel autenticado; HTTPS no acesso remoto ao painel com configuração de cookie correspondente.
+Correção: HTTPS validado para resolvedor DNS ou túnel autenticado; HTTPS no acesso remoto ao painel com configuração de cookie correspondente.
 
 ### 4. Alta prioridade — runtime Node com correções de segurança pendentes
 
@@ -61,7 +61,7 @@ Correção: política que combine IP e conta, falhas consecutivas, armazenamento
 - Sessão dura 12 horas; não há MFA nem expiração por inatividade. Priorizar MFA para administradores e acesso remoto.
 - Auditoria registra bloqueios, mas não cobre login, criação/remoção de usuários e mudanças de perfil/senha.
 - Consultas SQLite síncronas e agregação de todos os domínios antes da paginação podem afetar disponibilidade com volume elevado. Não foi feito teste de carga.
-- O limite de 20 MB da resposta do AdGuard é verificado após response.text(); não limita a memória durante o recebimento. Considerar leitura com limite progressivo.
+- O limite de 20 MB da resposta do resolvedor DNS é verificado após response.text(); não limita a memória durante o recebimento. Considerar leitura com limite progressivo.
 - Backups contêm dados sensíveis e não recebem criptografia pela aplicação; verificar proteção do volume e política de retenção.
 
 ## Controles positivos verificados
@@ -79,7 +79,7 @@ Correção: política que combine IP e conta, falhas consecutivas, armazenamento
 ## Ordem sugerida
 
 1. Fechar exposição do modo dev e restringir ACLs/segredos locais.
-2. Proteger transporte com AdGuard e atualizar Node/imagem.
+2. Proteger transporte com resolvedor DNS e atualizar Node/imagem.
 3. Definir escopo de leitura, corrigir rate limit e ampliar auditoria.
 
 Esta entrega é uma análise: não foram aplicadas correções de segurança, alteradas ACLs ou trocadas credenciais.

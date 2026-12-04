@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 async function fixture(t,{rules:initial=[],delay=0,timeout=false,external=false,onRead,failWrite=false}={}) {
-  const {openDatabase}=await import('../server/db.mjs');const {createAdGuard}=await import('../server/adguard.mjs');const {createBlocks}=await import('../server/blocks.mjs');
+  const {openDatabase}=await import('../server/db.mjs');const {createResolver}=await import('../server/resolver.mjs');const {createBlocks}=await import('../server/blocks.mjs');
   const db=openDatabase(':memory:');let rules=[...initial],writes=0,appliedAt=0,reads=0;const state={offline:false,checkDown:false};
   const server=createServer(async(req,res)=>{const url=new URL(req.url,'http://a');
     if(state.offline){res.writeHead(503);res.end('{}');return;}
@@ -11,10 +11,10 @@ async function fixture(t,{rules:initial=[],delay=0,timeout=false,external=false,
     if(url.pathname==='/control/filtering/check_host'){if(state.checkDown){res.writeHead(503);res.end('{}');return;}const blocked=Date.now()-appliedAt>=delay&&(rules.some(x=>x.includes('example.com'))||external);res.setHeader('content-type','application/json');res.end(JSON.stringify({reason:blocked?'FilteredBlackList':'NotFilteredNotFound'}));return;}
     res.writeHead(404);res.end();
   });server.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));
-  const adguard=createAdGuard({adguardUrl:`http://127.0.0.1:${server.address().port}`,adguardUsername:'u',adguardPassword:'p',requestTimeoutMs:80});
-  const blocks=createBlocks({db,adguard,pollIntervalMs:10,convergenceTimeoutMs:120});
+  const resolver=createResolver({resolverUrl:`http://127.0.0.1:${server.address().port}`,resolverUsername:'u',resolverPassword:'p',requestTimeoutMs:80});
+  const blocks=createBlocks({db,resolver,pollIntervalMs:10,convergenceTimeoutMs:120});
   t.after(async()=>{await new Promise(r=>server.close(r));db.close();});
-  return {db,blocks,adguard,state,rules:()=>rules,writes:()=>writes};
+  return {db,blocks,resolver,state,rules:()=>rules,writes:()=>writes};
 }
 test('serial block writes preserve foreign rules, are idempotent and wait for filter convergence',async t=>{
   const {blocks,db,rules,writes}=await fixture(t,{rules:['! untouched','@@||safe.com^'],delay:30});
@@ -48,10 +48,10 @@ test('native rule edits observed before write are preserved',async t=>{
   assert.deepEqual(rules(),['! original','||native.com^','||example.com^']);
 });
 test('pending audit survives service recreation and reconciles when check_host recovers',async t=>{
-  const {blocks,db,adguard,state}=await fixture(t);state.checkDown=true;
+  const {blocks,db,resolver,state}=await fixture(t);state.checkDown=true;
   assert.equal((await blocks.add('example.com',{id:1,name:'Admin'})).confirmed,false);assert.equal(db.audit()[0].status,'pending');
   state.checkDown=false;const {createBlocks}=await import('../server/blocks.mjs');
-  const recreated=createBlocks({db,adguard,pollIntervalMs:5,convergenceTimeoutMs:30});
+  const recreated=createBlocks({db,resolver,pollIntervalMs:5,convergenceTimeoutMs:30});
   assert.equal((await recreated.list()).items[0].managed,true);assert.equal(db.audit()[0].status,'confirmed');
 });
 test('unconfirmed filter effects remain pending; rejected writes are audited as failed',async t=>{
@@ -60,8 +60,8 @@ test('unconfirmed filter effects remain pending; rejected writes are audited as 
   const rejected=await fixture(t,{failWrite:true});await assert.rejects(rejected.blocks.add('example.com',{id:1,name:'Admin'}));assert.equal(rejected.db.audit()[0].status,'failed');
 });
 test('identical duplicate rules do not invent individual authorship after external edits or removal',async t=>{
-  const {blocks,adguard}=await fixture(t);await blocks.add('example.com',{id:1,name:'Admin'});
-  await adguard.setRules(['||example.com^','||example.com^']);
+  const {blocks,resolver}=await fixture(t);await blocks.add('example.com',{id:1,name:'Admin'});
+  await resolver.setRules(['||example.com^','||example.com^']);
   assert.equal((await blocks.list()).items.every(row=>!row.managed&&row.createdBy===null),true);
   await blocks.remove('example.com','||example.com^',{id:1,name:'Admin'});
   assert.equal((await blocks.list()).items[0].managed,false);

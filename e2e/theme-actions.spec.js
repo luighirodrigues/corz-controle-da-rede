@@ -8,7 +8,7 @@ test('tema persiste e bloqueios exigem confirmação antes de enviar', async ({ 
     if (route.request().method() !== 'GET') { writes.push(path); return route.fulfill({ json: { confirmed: true } }); }
     const payloads = {
       '/api/session': { user: { id: 1, name: 'Teste', role: 'admin' }, csrfToken: 'test' },
-      '/api/status': { adguard: { connected: true, protectionEnabled: true }, sync: { complete: true } },
+      '/api/status': { resolver: { connected: true, protectionEnabled: true }, sync: { complete: true } },
       '/api/clients': { items: [] },
       '/api/blocks': { items: [{ domain: 'bloqueado.test', rule: '||bloqueado.test^' }] },
       '/api/domains': { items: [{ domain: 'livre.test', queries: 10 }], total: 1 },

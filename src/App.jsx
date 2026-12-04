@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Activity, Check, Globe, Info, LayoutDashboard, LayoutGrid, LogOut, Menu, Monitor, Plus, RefreshCw, ShieldBan, UsersRound, X } from 'lucide-react';
+import { Activity, Check, Globe, Info, LayoutDashboard, Gauge, LayoutGrid, LogOut, Menu, Monitor, Plus, RefreshCw, ShieldBan, UsersRound, X } from 'lucide-react';
 import { api, dateTime, queryString, roleLabel, setSession } from './api';
 import { useResource } from './hooks';
 import Auth from './Auth';
@@ -8,6 +8,7 @@ import { BlockDialog, ErrorBox, Loading, Logo, Modal } from './components';
 import Dashboard from './pages/Dashboard';
 import Overview from './pages/Overview';
 import Clients from './pages/Clients';
+import Performance from './pages/Performance';
 import Sites from './pages/Sites';
 import Blocks from './pages/Blocks';
 import Users from './pages/Users';
@@ -18,6 +19,7 @@ const pages = {
   overview: { title: 'Ranking', icon: LayoutDashboard },
   clients: { title: 'Por usuário', icon: Monitor },
   site: { title: 'Por site', icon: Globe },
+  performance: { title: 'Desempenho', icon: Gauge },
   blocks: { title: 'Bloqueados', icon: ShieldBan },
   users: { title: 'Usuários', icon: UsersRound },
 };
@@ -36,26 +38,44 @@ function currentPage() {
 const ranges = ['24h', '7d', '30d', 'custom'];
 const isDate = (value) => /^\d{4}-\d{2}-\d{2}$/.test(value ?? '');
 
-function siteFiltersFromHash(base) {
+const isTime = (value) => /^([01]\d|2[0-3]):[0-5]\d$/.test(value ?? '');
+
+// Reads the filters a page keeps in its hash (#key?range=7d&...). Without params the current state is kept.
+function filtersFromHash(page, base) {
   const { key, params } = parseHash();
-  if (key !== 'site' || !params.size) return base;
+  if (key !== page || !params.size) return base;
   const range = params.get('range');
-  return {
+  const next = {
     ...base,
     range: ranges.includes(range) ? range : base.range,
     from: isDate(params.get('from')) ? params.get('from') : base.from,
     to: isDate(params.get('to')) ? params.get('to') : base.to,
-    site: (params.get('domain') ?? '').trim().toLowerCase().slice(0, 253),
   };
+  if (page === 'site') next.site = (params.get('domain') ?? '').trim().toLowerCase().slice(0, 253);
+  if (page === 'dashboard' || page === 'clients') {
+    const both = isTime(params.get('hourFrom')) && isTime(params.get('hourTo'));
+    next.hourFrom = both ? params.get('hourFrom') : '';
+    next.hourTo = both ? params.get('hourTo') : '';
+  }
+  if (page === 'performance' || page === 'clients') next.client = (params.get('client') ?? '').slice(0, 256);
+  if (page === 'clients') next.day = isDate(params.get('day')) ? params.get('day') : '';
+  return next;
 }
+const siteFiltersFromHash = (base) => filtersFromHash('site', base);
 
 function siteHash({ site, range, from, to }) {
   return `#site${queryString({ domain: site, range, ...(range === 'custom' ? { from, to } : {}) })}`.replace(/\?$/, '');
 }
 
+function pageHash(page, { range, from, to, client, hourFrom, hourTo, day }) {
+  const custom = range === 'custom' ? { from, to } : {};
+  const hours = (page === 'dashboard' || page === 'clients') && isTime(hourFrom) && isTime(hourTo) && hourFrom !== hourTo ? { hourFrom, hourTo } : {};
+  return `#${page}${queryString({ range, ...custom, ...hours, ...(page === 'performance' || page === 'clients' ? { client } : {}), ...(page === 'clients' && isDate(day) ? { day } : {}) })}`;
+}
+
 function initialFilters() {
   const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
-  return { range: '24h', client: '', site: '', from: today, to: today };
+  return { range: '24h', client: '', site: '', from: today, to: today, hourFrom: '', hourTo: '', day: '' };
 }
 
 function Shell({ session, onLoggedOut, onAuthenticated }) {
@@ -63,8 +83,9 @@ function Shell({ session, onLoggedOut, onAuthenticated }) {
   const [page, setPage] = useState(currentPage);
   const [menuOpen, setMenuOpen] = useState(false);
   const [filters, setFilters] = useState(initialFilters);
-  const [clientFilters, setClientFilters] = useState(initialFilters);
-  const [dashboardFilters, setDashboardFilters] = useState(initialFilters);
+  const [clientFilters, setClientFilters] = useState(() => filtersFromHash('clients', initialFilters()));
+  const [dashboardFilters, setDashboardFilters] = useState(() => filtersFromHash('dashboard', initialFilters()));
+  const [performanceFilters, setPerformanceFilters] = useState(() => filtersFromHash('performance', initialFilters()));
   const [siteFilters, setSiteFilters] = useState(() => siteFiltersFromHash(initialFilters()));
   const [revision, setRevision] = useState(0);
   const [block, setBlock] = useState(null);
@@ -83,7 +104,7 @@ function Shell({ session, onLoggedOut, onAuthenticated }) {
   const clientsResource = useResource('/clients', revision, 30000);
   const blocksResource = useResource('/blocks', revision, 30000);
   const status = statusResource.data;
-  const connected = status?.adguard.connected;
+  const connected = status?.resolver.connected;
   const blocked = new Set((blocksResource.data?.items ?? []).map((item) => item.domain));
   const changed = () => setRevision((value) => value + 1);
 
@@ -96,7 +117,7 @@ function Shell({ session, onLoggedOut, onAuthenticated }) {
     }
   }, [status?.sync.lastSuccess]);
   useEffect(() => {
-    const onHash = () => { setPage(currentPage()); setSiteFilters(siteFiltersFromHash); setMenuOpen(false); };
+    const onHash = () => { setPage(currentPage()); setSiteFilters(siteFiltersFromHash); setClientFilters((base) => filtersFromHash('clients', base)); setDashboardFilters((base) => filtersFromHash('dashboard', base)); setPerformanceFilters((base) => filtersFromHash('performance', base)); setMenuOpen(false); };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
@@ -124,6 +145,9 @@ function Shell({ session, onLoggedOut, onAuthenticated }) {
   }, [menuOpen]);
 
   function changeSiteFilters(next) { setSiteFilters(next); history.replaceState(null, '', siteHash(next)); }
+  function changeDashboardFilters(next) { setDashboardFilters(next); history.replaceState(null, '', pageHash('dashboard', next)); }
+  function changeClientFilters(next) { setClientFilters(next); history.replaceState(null, '', pageHash('clients', next)); }
+  function changePerformanceFilters(next) { setPerformanceFilters(next); history.replaceState(null, '', pageHash('performance', next)); }
   function closeMenu() { setMenuOpen(false); menuButton.current?.focus(); }
   function onNavigate() { setMenuOpen(false); requestAnimationFrame(() => document.getElementById('main-content')?.focus()); }
   function openBlock(item) { setBlockError(null); setBlock(item); }
@@ -149,7 +173,7 @@ function Shell({ session, onLoggedOut, onAuthenticated }) {
     try { await api('/logout', { method: 'POST', body: {} }); onLoggedOut(); }
     catch (failure) { setActionError(failure); }
   }
-  const pageProps = { filters, onFilters: setFilters, clients: clientsResource.data?.items ?? [], revision, admin, onBlock: openBlock, blocked, onManual: openManual };
+  const pageProps = { filters, onFilters: setFilters, clients: clientsResource.data?.items ?? [], revision, admin, onBlock: openBlock, blocked, onManual: openManual, syncedAt: status?.sync.lastSuccess ?? null };
   return <div className="app-layout">
     <a className="skip-link" href="#main-content" onClick={(event) => { event.preventDefault(); document.getElementById('main-content').focus(); }}>Pular para o conteúdo</a>
     {menuOpen ? <button className="sidebar-scrim" aria-label="Fechar menu" onClick={closeMenu}/> : null}
@@ -159,15 +183,15 @@ function Shell({ session, onLoggedOut, onAuthenticated }) {
       <div className="sidebar-bottom"><div className="sidebar-user"><span className="profile-avatar">{session.user.name.slice(0, 2).toUpperCase()}</span><div><strong>{session.user.name}</strong><span>{roleLabel(session.user.role)}</span></div><button className="icon-button" onClick={logout} aria-label="Sair do painel" title="Sair"><LogOut size={18}/></button></div></div>
     </aside>
     <div className="workspace">
-      <header className="topbar"><button ref={menuButton} className="icon-button mobile-menu-button" aria-label="Abrir menu" aria-expanded={menuOpen} aria-controls="main-navigation" onClick={() => setMenuOpen(true)}><Menu size={22}/></button><span className="workspace-name">Minha rede</span><div className="topbar-end"><button className="button button-secondary" onClick={()=>setSecurity(true)}>Segurança</button><ThemeToggle/><span className="topbar-protection"><span className={`status-dot ${connected && status?.adguard.protectionEnabled ? 'status-green' : 'status-amber'}`}/>{!status ? 'Conectando…' : connected ? status.adguard.protectionEnabled ? 'Proteção ligada' : 'Proteção desligada' : 'Sem conexão'}</span><span className="topbar-avatar" title={session.user.name}>{session.user.name.slice(0, 1).toUpperCase()}</span></div></header>
+      <header className="topbar"><button ref={menuButton} className="icon-button mobile-menu-button" aria-label="Abrir menu" aria-expanded={menuOpen} aria-controls="main-navigation" onClick={() => setMenuOpen(true)}><Menu size={22}/></button><span className="workspace-name">Minha rede</span><div className="topbar-end"><button className="button button-secondary" onClick={()=>setSecurity(true)}>Segurança</button><ThemeToggle/><span className="topbar-protection"><span className={`status-dot ${connected && status?.resolver.protectionEnabled ? 'status-green' : 'status-amber'}`}/>{!status ? 'Conectando…' : connected ? status.resolver.protectionEnabled ? 'Proteção ligada' : 'Proteção desligada' : 'Sem conexão'}</span><span className="topbar-avatar" title={session.user.name}>{session.user.name.slice(0, 1).toUpperCase()}</span></div></header>
       <main id="main-content" className="main-content" tabIndex={-1}>
         <div className="page-heading"><h1>{pages[activePage].title}</h1><button className="button button-secondary refresh-button" onClick={refresh} disabled={syncing || status?.sync.running}><RefreshCw size={16} className={syncing || status?.sync.running ? 'spin' : undefined}/>{syncing || status?.sync.running ? 'Atualizando…' : 'Atualizar'}</button></div>
         <ErrorBox error={actionError}/><ErrorBox error={statusResource.error} onRetry={statusResource.retry}/>
-        {['overview', 'clients'].includes(activePage) ? <ErrorBox error={clientsResource.error ? 'Não foi possível carregar os dispositivos.' : null} onRetry={clientsResource.retry}/> : null}
-        {status && (!connected || status.sync.lastError) ? <div className="alert alert-warning" role="status"><Info size={18}/><span>{!connected ? 'AdGuard indisponível. Exibindo histórico.' : 'Falha ao atualizar. Tente novamente.'}</span></div> : null}
+        {['overview', 'clients', 'performance'].includes(activePage) ? <ErrorBox error={clientsResource.error ? 'Não foi possível carregar os dispositivos.' : null} onRetry={clientsResource.retry}/> : null}
+        {status && (!connected || status.sync.lastError) ? <div className="alert alert-warning" role="status"><Info size={18}/><span>{!connected ? 'resolvedor DNS indisponível. Exibindo histórico.' : 'Falha ao atualizar. Tente novamente.'}</span></div> : null}
         {status && !status.sync.complete ? <div className="sync-notice" role="status"><Activity size={17}/><span>{status.sync.running ? 'Atualizando consultas…' : 'Atualização pendente.'}</span></div> : null}
-        {activePage === 'dashboard' ? <Dashboard {...pageProps} filters={dashboardFilters} onFilters={setDashboardFilters}/> : activePage === 'overview' ? <Overview {...pageProps}/> : activePage === 'site' ? <Sites {...pageProps} filters={siteFilters} onFilters={changeSiteFilters}/> : activePage === 'clients' ? <Clients {...pageProps} filters={clientFilters} onFilters={setClientFilters} clientsLoading={clientsResource.loading}/> : activePage === 'blocks' ? <Blocks {...pageProps} blocksResource={blocksResource}/> : <Users currentUser={session.user} revision={revision} onChanged={changed} notify={setToast}/>}
-        <footer className="workspace-footer"><details className="data-details"><summary><Info size={13}/>{status?.sync.running ? 'Atualizando…' : status?.sync.lastSuccess ? `Atualizado ${dateTime(status.sync.lastSuccess)}` : 'Sobre os dados'}</summary><div><p>Consultas DNS, não visitas a páginas. Horários de Brasília.</p><p>{status?.sync.oldestQuery ? `Histórico desde ${dateTime(status.sync.oldestQuery)}. ` : ''}Retenção: {status?.retentionDays ?? 90} dias.</p>{status?.sync.gaps?.map((gap) => <p key={gap}>{gap}</p>)}{status?.sync.lastError || status?.adguard.error ? <p>{status.sync.lastError || status.adguard.error}</p> : null}</div></details></footer>
+        {activePage === 'dashboard' ? <Dashboard {...pageProps} filters={dashboardFilters} onFilters={changeDashboardFilters}/> : activePage === 'overview' ? <Overview {...pageProps}/> : activePage === 'site' ? <Sites {...pageProps} filters={siteFilters} onFilters={changeSiteFilters}/> : activePage === 'performance' ? <Performance {...pageProps} filters={performanceFilters} onFilters={changePerformanceFilters}/> : activePage === 'clients' ? <Clients {...pageProps} filters={clientFilters} onFilters={changeClientFilters} clientsLoading={clientsResource.loading} onChanged={changed} notify={setToast}/> : activePage === 'blocks' ? <Blocks {...pageProps} blocksResource={blocksResource}/> : <Users currentUser={session.user} revision={revision} onChanged={changed} notify={setToast}/>}
+        <footer className="workspace-footer"><details className="data-details"><summary><Info size={13}/>{status?.sync.running ? 'Atualizando…' : status?.sync.lastSuccess ? `Atualizado ${dateTime(status.sync.lastSuccess)}` : 'Sobre os dados'}</summary><div><p>Consultas DNS, não visitas a páginas. Horários de Brasília.</p><p>{status?.sync.oldestQuery ? `Histórico desde ${dateTime(status.sync.oldestQuery)}. ` : ''}Retenção: {status?.retentionDays ?? 90} dias.</p>{status?.sync.gaps?.map((gap) => <p key={gap}>{gap}</p>)}{status?.sync.lastError || status?.resolver.error ? <p>{status.sync.lastError || status.resolver.error}</p> : null}</div></details></footer>
       </main>
     </div>
     {security?<SecuritySettings onAuthenticated={onAuthenticated} currentUser={session.user} onClose={()=>setSecurity(false)} onLoggedOut={onLoggedOut}/>:null}

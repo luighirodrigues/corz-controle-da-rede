@@ -63,7 +63,7 @@ Dispositivos da casa (192.168.112.x), com DNS = 192.168.112.1
 
 ```
 Dispositivos ──DNS──► Servidor na rede 192.168.112.x
-                      ├── AdGuard Home (DNS + histórico + bloqueio)
+                      ├── resolvedor DNS (DNS + histórico + bloqueio)
                       └── Painel web (login, usuários, dashboard, bloqueios)
                                │
                                └── SSH ──► AR280 (DHCP e ACL)
@@ -80,7 +80,7 @@ Só serão feitas quando você autorizar:
 
 É pelo DNS: o domínio bloqueado para de resolver, incluindo todos os subdomínios.
 
-## 3. API do AdGuard Home
+## 3. API do resolvedor DNS
 
 Todos os caminhos começam com `/control`. A autenticação é HTTP Basic, ou `POST /control/login` com nome e senha.
 
@@ -113,7 +113,7 @@ Desbloquear é tirar a regra da lista e gravar de novo.
 
 ## 4. O que fica por conta do painel
 
-1. **Usuários e permissões.** O AdGuard só tem contas de administrador, sem níveis de acesso. O painel cuida do login, dos usuários e dos perfis (admin, só leitura) e conversa com o AdGuard usando uma conta de serviço.
+1. **Usuários e permissões.** O resolvedor DNS só tem contas de administrador, sem níveis de acesso. O painel cuida do login, dos usuários e dos perfis (admin, só leitura) e conversa com o resolvedor DNS usando uma conta de serviço.
 2. **Agrupar pelo domínio principal.** O `/stats` traz o nome completo (`www.youtube.com`, `rr3---sn-xyz.googlevideo.com`) e só os primeiros colocados. O painel lê o `/querylog` de tempos em tempos, agrupa usando a lista oficial de sufixos de domínio (biblioteca `tldts`) e salva num SQLite próprio. Assim dá pra filtrar por período e por dispositivo sem limite de quantidade.
 3. **Histórico de bloqueios.** Quem bloqueou cada domínio e quando, registrado no banco do painel.
 
@@ -127,7 +127,7 @@ Desbloquear é tirar a regra da lista e gravar de novo.
 
 ### Stack sugerida
 
-Node.js + SQLite + AdGuard Home, tudo num `docker compose`.
+Node.js + SQLite + resolvedor DNS, tudo num `docker compose`.
 
 ## 5. Limitações conhecidas
 

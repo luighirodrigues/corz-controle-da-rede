@@ -5,7 +5,7 @@ test('server starts same-origin API, runs initial sync and closes cleanly with p
   source.listen(0,'127.0.0.1');await new Promise(r=>source.once('listening',r));
   const dir=mkdtempSync(join(tmpdir(),'corz-start-'));
   let running;
-  try{running=await startServer({dev:false,config:{port:0,host:'127.0.0.1',appOrigin:'http://localhost:3080',nodeEnv:'test',cookieSecure:false,mfaKey:Buffer.alloc(32,1).toString('base64'),setupToken:'test-install-token-long-enough',dbPath:join(dir,'db.sqlite'),adguardUrl:`http://127.0.0.1:${source.address().port}`,adguardUsername:'u',adguardPassword:'p',requestTimeoutMs:200,syncIntervalSeconds:30,retentionDays:90},logger:{info(){},error(){}}});
+  try{running=await startServer({dev:false,config:{port:0,host:'127.0.0.1',appOrigin:'http://localhost:3080',nodeEnv:'test',cookieSecure:false,mfaKey:Buffer.alloc(32,1).toString('base64'),setupToken:'test-install-token-long-enough',dbPath:join(dir,'db.sqlite'),resolverUrl:`http://127.0.0.1:${source.address().port}`,resolverUsername:'u',resolverPassword:'p',requestTimeoutMs:200,syncIntervalSeconds:30,retentionDays:90},logger:{info(){},error(){}}});
     const response=await fetch(`http://127.0.0.1:${running.server.address().port}/api/session`);assert.equal(response.status,200);assert.equal((await response.json()).setupRequired,true);
     await running.sync.run();assert.equal(running.sync.status().complete,true);
     await running.close();assert.equal(running.server.listening,false);running=null;

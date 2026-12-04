@@ -18,7 +18,7 @@ export async function fixture(t) {
   const app = createApp({
     config,
     db,
-    adguard: {
+    resolver: {
       status: async () => ({ version: "test", protection_enabled: true }),
     },
     sync: { status: () => ({}), run: async () => {} },

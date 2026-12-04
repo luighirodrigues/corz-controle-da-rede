@@ -4,7 +4,7 @@ import {pathToFileURL} from 'node:url';
 import {existsSync} from 'node:fs';
 import {loadConfig} from './config.mjs';
 import {openDatabase} from './db.mjs';
-import {createAdGuard} from './adguard.mjs';
+import {createResolver} from './resolver.mjs';
 import {createSync} from './sync.mjs';
 import {createBlocks} from './blocks.mjs';
 import {createApp} from './app.mjs';
@@ -12,9 +12,9 @@ import {publicAssetPath} from './static-security.mjs';
 
 export async function startServer({config=loadConfig(),dev=process.argv.includes('--dev'),logger=console,sourceRoot=process.cwd()}={}){
   if(dev&&config.nodeEnv==='production')throw new Error('production + --dev é proibido.');
-  const db=openDatabase(config.dbPath),adguard=createAdGuard(config);
-  const sync=createSync({db,adguard,retentionDays:config.retentionDays}),blocks=createBlocks({db,adguard});
-  const app=createApp({config,db,adguard,sync,blocks});let vite=null,server=null,interval=null,closing=null;
+  const db=openDatabase(config.dbPath),resolver=createResolver(config);
+  const sync=createSync({db,resolver,retentionDays:config.retentionDays}),blocks=createBlocks({db,resolver});
+  const app=createApp({config,db,resolver,sync,blocks});let vite=null,server=null,interval=null,closing=null;
   try{
     app.use((req,res,next)=>publicAssetPath(req.path,{dev})?next():res.sendStatus(404));
     if(dev){const {createServer}=await import('vite');vite=await createServer({root:sourceRoot,server:{middlewareMode:true},appType:'spa'});app.use(vite.middlewares);}
@@ -23,10 +23,10 @@ export async function startServer({config=loadConfig(),dev=process.argv.includes
     const run=()=>sync.run().catch(()=>logger.error('Falha na sincronização. Consulte o estado no painel.'));
     run();interval=setInterval(run,config.syncIntervalSeconds*1000);interval.unref();
     logger.info(`Painel Corz: ${config.appOrigin}`);
-  }catch(error){if(interval)clearInterval(interval);adguard.close();await sync.close();await blocks.close();await vite?.close();db.close();throw error;}
-  const close=()=>{if(closing)return closing;closing=(async()=>{clearInterval(interval);adguard.close();const stopped=new Promise((resolve,reject)=>server.close(error=>error?reject(error):resolve()));const force=setTimeout(()=>server.closeAllConnections(),5000);force.unref();await Promise.all([stopped,sync.close(),blocks.close()]);clearTimeout(force);await vite?.close();db.close();})();return closing;};
-  return {app,server,db,adguard,sync,blocks,close};
+  }catch(error){if(interval)clearInterval(interval);resolver.close();await sync.close();await blocks.close();await vite?.close();db.close();throw error;}
+  const close=()=>{if(closing)return closing;closing=(async()=>{clearInterval(interval);resolver.close();const stopped=new Promise((resolve,reject)=>server.close(error=>error?reject(error):resolve()));const force=setTimeout(()=>server.closeAllConnections(),5000);force.unref();await Promise.all([stopped,sync.close(),blocks.close()]);clearTimeout(force);await vite?.close();db.close();})();return closing;};
+  return {app,server,db,resolver,sync,blocks,close};
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
-  try{const running=await startServer();let stopping=false;const stop=()=>{if(stopping)return;stopping=true;running.close().catch(()=>{console.error('Falha ao encerrar o painel.');process.exitCode=1;});};process.once('SIGINT',stop);process.once('SIGTERM',stop);}catch(error){console.error(error.message?.startsWith('Configure ')||/^(NODE_ENV|APP_ORIGIN|ADGUARD_URL|PORT|HOST|COOKIE_SECURE|DB_PATH|SYNC_INTERVAL_SECONDS|RETENTION_DAYS|SETUP_TOKEN)/.test(error.message)?error.message:'Não foi possível iniciar o painel. Verifique a configuração e a porta.');process.exitCode=1;}
+  try{const running=await startServer();let stopping=false;const stop=()=>{if(stopping)return;stopping=true;running.close().catch(()=>{console.error('Falha ao encerrar o painel.');process.exitCode=1;});};process.once('SIGINT',stop);process.once('SIGTERM',stop);}catch(error){console.error(error.message?.startsWith('Configure ')||/^(NODE_ENV|APP_ORIGIN|RESOLVER_URL|PORT|HOST|COOKIE_SECURE|DB_PATH|SYNC_INTERVAL_SECONDS|RETENTION_DAYS|SETUP_TOKEN)/.test(error.message)?error.message:'Não foi possível iniciar o painel. Verifique a configuração e a porta.');process.exitCode=1;}
 }

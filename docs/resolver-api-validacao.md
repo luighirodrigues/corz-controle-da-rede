@@ -1,4 +1,4 @@
-# Validação direta da API do AdGuard Home
+# Validação direta da API do resolvedor DNS
 
 Data: 21/10/2026. Instância: `http://srv-thanos.corz.net.br:3000`.
 Autenticação: HTTP Basic com a conta fornecida pelo usuário; credencial não registrada neste documento.
@@ -35,4 +35,4 @@ A primeira checagem imediata retornou estados antigos após a gravação; uma co
 - Bloqueio e desbloqueio foram validados pela API de avaliação do filtro, incluindo subdomínio. Não foi testada resolução DNS direta pela porta 53 nem navegação de dispositivos da rede.
 - Escrita de configurações, clientes e serviços não foi testada.
 - A paginação foi verificada em duas páginas reais; testes de sincronização contínua, retomada e deduplicação ainda dependem do aplicativo.
-- As únicas alterações no AdGuard foram adição e remoção da regra temporária autorizada; o estado original foi restaurado. DHCP e roteador não foram alterados.
+- As únicas alterações no resolvedor DNS foram adição e remoção da regra temporária autorizada; o estado original foi restaurado. DHCP e roteador não foram alterados.
