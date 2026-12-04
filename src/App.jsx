@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Activity, Check, Globe, Info, LayoutDashboard, Gauge, LayoutGrid, LogOut, Menu, Monitor, Plus, RefreshCw, ShieldBan, UsersRound, X } from 'lucide-react';
+import { Activity, Building2, Check, Globe, Info, LayoutDashboard, Gauge, LayoutGrid, LogOut, Menu, Monitor, Plus, RefreshCw, Router as RouterIcon, ShieldBan, UsersRound, X } from 'lucide-react';
 import { api, dateTime, queryString, roleLabel, setSession } from './api';
 import { useResource } from './hooks';
 import Auth from './Auth';
@@ -11,6 +11,8 @@ import Clients from './pages/Clients';
 import Performance from './pages/Performance';
 import Sites from './pages/Sites';
 import Blocks from './pages/Blocks';
+import Companies from './pages/Companies';
+import Routers from './pages/Routers';
 import Users from './pages/Users';
 import SecuritySettings from './SecuritySettings';
 
@@ -21,6 +23,8 @@ const pages = {
   site: { title: 'Por site', icon: Globe },
   performance: { title: 'Desempenho', icon: Gauge },
   blocks: { title: 'Bloqueados', icon: ShieldBan },
+  companies: { title: 'Empresas', icon: Building2 },
+  routers: { title: 'Equipamentos', icon: RouterIcon },
   users: { title: 'Usuários', icon: UsersRound },
 };
 
@@ -99,10 +103,18 @@ function Shell({ session, onLoggedOut, onAuthenticated }) {
   const sidebar = useRef(null);
   const lastObservedSuccess = useRef(null);
   const admin = session.user.role === 'admin';
-  const activePage = page === 'users' && !admin ? 'dashboard' : page;
-  const statusResource = useResource('/status', revision, 15000);
-  const clientsResource = useResource('/clients', revision, 30000);
-  const blocksResource = useResource('/blocks', revision, 30000);
+  const companyMember = session.user.role === 'company_member';
+  const dnsUser = !companyMember;
+  const canAccessPage = (key) => {
+    if (companyMember) return key === 'routers';
+    if (admin) return true;
+    return !['companies', 'routers', 'users'].includes(key);
+  };
+  const activePage = companyMember ? 'routers' : canAccessPage(page) ? page : 'dashboard';
+  const dnsPage = dnsUser && !['companies', 'routers', 'users'].includes(activePage);
+  const statusResource = useResource(dnsUser ? '/status' : null, revision, 15000);
+  const clientsResource = useResource(dnsUser ? '/clients' : null, revision, 30000);
+  const blocksResource = useResource(dnsUser ? '/blocks' : null, revision, 30000);
   const status = statusResource.data;
   const connected = status?.resolver.connected;
   const blocked = new Set((blocksResource.data?.items ?? []).map((item) => item.domain));
@@ -162,7 +174,7 @@ function Shell({ session, onLoggedOut, onAuthenticated }) {
     } catch (failure) { setBlockError(failure); changed(); } finally { setBusy(false); }
   }
   async function refresh() {
-    if (!admin) { changed(); return; }
+    if (!admin || !dnsPage) { changed(); return; }
     setSyncing(true); setActionError(null);
     try { await api('/sync', { method: 'POST', body: {} }); changed(); setToast('Atualização solicitada.'); }
     catch (failure) { setActionError(failure); changed(); }
@@ -179,25 +191,25 @@ function Shell({ session, onLoggedOut, onAuthenticated }) {
     {menuOpen ? <button className="sidebar-scrim" aria-label="Fechar menu" onClick={closeMenu}/> : null}
     <aside ref={sidebar} id="main-navigation" className={`sidebar ${menuOpen ? 'sidebar-open' : ''}`} aria-label="Menu principal">
       <div className="sidebar-brand"><Logo/><button className="icon-button mobile-menu-close" aria-label="Fechar menu" onClick={closeMenu}><X size={20}/></button></div>
-      <nav>{Object.entries(pages).filter(([key]) => admin || key !== 'users').map(([key, item]) => <a href={`#${key}`} key={key} className={`nav-link ${activePage === key ? 'nav-link-active' : ''}`} aria-current={activePage === key ? 'page' : undefined} onClick={onNavigate}><item.icon size={19}/><span>{item.title}</span></a>)}</nav>
+      <nav>{Object.entries(pages).filter(([key]) => canAccessPage(key)).map(([key, item]) => <a href={`#${key}`} key={key} className={`nav-link ${activePage === key ? 'nav-link-active' : ''}`} aria-current={activePage === key ? 'page' : undefined} onClick={onNavigate}><item.icon size={19}/><span>{item.title}</span></a>)}</nav>
       <div className="sidebar-bottom"><div className="sidebar-user"><span className="profile-avatar">{session.user.name.slice(0, 2).toUpperCase()}</span><div><strong>{session.user.name}</strong><span>{roleLabel(session.user.role)}</span></div><button className="icon-button" onClick={logout} aria-label="Sair do painel" title="Sair"><LogOut size={18}/></button></div></div>
     </aside>
     <div className="workspace">
-      <header className="topbar"><button ref={menuButton} className="icon-button mobile-menu-button" aria-label="Abrir menu" aria-expanded={menuOpen} aria-controls="main-navigation" onClick={() => setMenuOpen(true)}><Menu size={22}/></button><span className="workspace-name">Minha rede</span><div className="topbar-end"><button className="button button-secondary" onClick={()=>setSecurity(true)}>Segurança</button><ThemeToggle/><span className="topbar-protection"><span className={`status-dot ${connected && status?.resolver.protectionEnabled ? 'status-green' : 'status-amber'}`}/>{!status ? 'Conectando…' : connected ? status.resolver.protectionEnabled ? 'Proteção ligada' : 'Proteção desligada' : 'Sem conexão'}</span><span className="topbar-avatar" title={session.user.name}>{session.user.name.slice(0, 1).toUpperCase()}</span></div></header>
+      <header className="topbar"><button ref={menuButton} className="icon-button mobile-menu-button" aria-label="Abrir menu" aria-expanded={menuOpen} aria-controls="main-navigation" onClick={() => setMenuOpen(true)}><Menu size={22}/></button><span className="workspace-name">{companyMember ? 'Equipamentos' : 'Minha rede'}</span><div className="topbar-end"><button className="button button-secondary" onClick={()=>setSecurity(true)}>Segurança</button><ThemeToggle/>{dnsUser ? <span className="topbar-protection"><span className={`status-dot ${connected && status?.resolver.protectionEnabled ? 'status-green' : 'status-amber'}`}/>{!status ? 'Conectando…' : connected ? status.resolver.protectionEnabled ? 'Proteção ligada' : 'Proteção desligada' : 'Sem conexão'}</span> : null}<span className="topbar-avatar" title={session.user.name}>{session.user.name.slice(0, 1).toUpperCase()}</span></div></header>
       <main id="main-content" className="main-content" tabIndex={-1}>
-        <div className="page-heading"><h1>{pages[activePage].title}</h1><button className="button button-secondary refresh-button" onClick={refresh} disabled={syncing || status?.sync.running}><RefreshCw size={16} className={syncing || status?.sync.running ? 'spin' : undefined}/>{syncing || status?.sync.running ? 'Atualizando…' : 'Atualizar'}</button></div>
-        <ErrorBox error={actionError}/><ErrorBox error={statusResource.error} onRetry={statusResource.retry}/>
-        {['overview', 'clients', 'performance'].includes(activePage) ? <ErrorBox error={clientsResource.error ? 'Não foi possível carregar os dispositivos.' : null} onRetry={clientsResource.retry}/> : null}
-        {status && (!connected || status.sync.lastError) ? <div className="alert alert-warning" role="status"><Info size={18}/><span>{!connected ? 'resolvedor DNS indisponível. Exibindo histórico.' : 'Falha ao atualizar. Tente novamente.'}</span></div> : null}
-        {status && !status.sync.complete ? <div className="sync-notice" role="status"><Activity size={17}/><span>{status.sync.running ? 'Atualizando consultas…' : 'Atualização pendente.'}</span></div> : null}
-        {activePage === 'dashboard' ? <Dashboard {...pageProps} filters={dashboardFilters} onFilters={changeDashboardFilters}/> : activePage === 'overview' ? <Overview {...pageProps}/> : activePage === 'site' ? <Sites {...pageProps} filters={siteFilters} onFilters={changeSiteFilters}/> : activePage === 'performance' ? <Performance {...pageProps} filters={performanceFilters} onFilters={changePerformanceFilters}/> : activePage === 'clients' ? <Clients {...pageProps} filters={clientFilters} onFilters={changeClientFilters} clientsLoading={clientsResource.loading} onChanged={changed} notify={setToast}/> : activePage === 'blocks' ? <Blocks {...pageProps} blocksResource={blocksResource}/> : <Users currentUser={session.user} revision={revision} onChanged={changed} notify={setToast}/>}
-        <footer className="workspace-footer"><details className="data-details"><summary><Info size={13}/>{status?.sync.running ? 'Atualizando…' : status?.sync.lastSuccess ? `Atualizado ${dateTime(status.sync.lastSuccess)}` : 'Sobre os dados'}</summary><div><p>Consultas DNS, não visitas a páginas. Horários de Brasília.</p><p>{status?.sync.oldestQuery ? `Histórico desde ${dateTime(status.sync.oldestQuery)}. ` : ''}Retenção: {status?.retentionDays ?? 90} dias.</p>{status?.sync.gaps?.map((gap) => <p key={gap}>{gap}</p>)}{status?.sync.lastError || status?.resolver.error ? <p>{status.sync.lastError || status.resolver.error}</p> : null}</div></details></footer>
+        <div className="page-heading"><h1>{pages[activePage].title}</h1><button className="button button-secondary refresh-button" onClick={refresh} disabled={dnsPage && (syncing || status?.sync.running)}><RefreshCw size={16} className={dnsPage && (syncing || status?.sync.running) ? 'spin' : undefined}/>{dnsPage && (syncing || status?.sync.running) ? 'Atualizando…' : 'Atualizar'}</button></div>
+        <ErrorBox error={actionError}/>{dnsUser ? <ErrorBox error={statusResource.error} onRetry={statusResource.retry}/> : null}
+        {dnsUser && ['overview', 'clients', 'performance'].includes(activePage) ? <ErrorBox error={clientsResource.error ? 'Não foi possível carregar os dispositivos.' : null} onRetry={clientsResource.retry}/> : null}
+        {dnsUser && status && (!connected || status.sync.lastError) ? <div className="alert alert-warning" role="status"><Info size={18}/><span>{!connected ? 'resolvedor DNS indisponível. Exibindo histórico.' : 'Falha ao atualizar. Tente novamente.'}</span></div> : null}
+        {dnsUser && status && !status.sync.complete ? <div className="sync-notice" role="status"><Activity size={17}/><span>{status.sync.running ? 'Atualizando consultas…' : 'Atualização pendente.'}</span></div> : null}
+        {activePage === 'dashboard' ? <Dashboard {...pageProps} filters={dashboardFilters} onFilters={changeDashboardFilters}/> : activePage === 'overview' ? <Overview {...pageProps}/> : activePage === 'site' ? <Sites {...pageProps} filters={siteFilters} onFilters={changeSiteFilters}/> : activePage === 'performance' ? <Performance {...pageProps} filters={performanceFilters} onFilters={changePerformanceFilters}/> : activePage === 'clients' ? <Clients {...pageProps} filters={clientFilters} onFilters={changeClientFilters} clientsLoading={clientsResource.loading} onChanged={changed} notify={setToast}/> : activePage === 'blocks' ? <Blocks {...pageProps} blocksResource={blocksResource}/> : activePage === 'companies' ? <Companies currentUser={session.user} revision={revision} onChanged={changed} notify={setToast}/> : activePage === 'routers' ? <Routers currentUser={session.user} revision={revision} onChanged={changed} notify={setToast}/> : <Users currentUser={session.user} revision={revision} onChanged={changed} notify={setToast}/>}
+        {dnsUser ? <footer className="workspace-footer"><details className="data-details"><summary><Info size={13}/>{status?.sync.running ? 'Atualizando…' : status?.sync.lastSuccess ? `Atualizado ${dateTime(status.sync.lastSuccess)}` : 'Sobre os dados'}</summary><div><p>Consultas DNS, não visitas a páginas. Horários de Brasília.</p><p>{status?.sync.oldestQuery ? `Histórico desde ${dateTime(status.sync.oldestQuery)}. ` : ''}Retenção: {status?.retentionDays ?? 90} dias.</p>{status?.sync.gaps?.map((gap) => <p key={gap}>{gap}</p>)}{status?.sync.lastError || status?.resolver.error ? <p>{status.sync.lastError || status.resolver.error}</p> : null}</div></details></footer> : null}
       </main>
     </div>
     {security?<SecuritySettings onAuthenticated={onAuthenticated} currentUser={session.user} onClose={()=>setSecurity(false)} onLoggedOut={onLoggedOut}/>:null}
     {toast ? <div className="toast" role="status"><Check size={18}/><span>{toast}</span><button className="icon-button" aria-label="Fechar aviso" onClick={() => setToast(null)}><X size={16}/></button></div> : null}
-    {block ? <BlockDialog item={block} onClose={() => setBlock(null)} onConfirm={applyBlock} busy={busy} error={blockError}/> : null}
-    {manual ? <Modal title="Bloquear domínio" onClose={() => setManual(false)} busy={busy}><form className="form-stack" onSubmit={(event) => { event.preventDefault(); const domain = new FormData(event.currentTarget).get('domain').trim().toLowerCase(); setManual(false); openBlock({ domain, action: 'block' }); }}><label>Domínio<input name="domain" placeholder="exemplo.com.br" required maxLength={253} autoComplete="off" autoCapitalize="none" spellCheck="false" disabled={busy} aria-describedby="manual-domain-hint"/></label><span className="standalone-hint" id="manual-domain-hint">Inclui subdomínios.</span><ErrorBox error={blockError}/><div className="modal-actions"><button type="button" className="button button-secondary" onClick={() => setManual(false)} disabled={busy}>Cancelar</button><button className="button button-primary" disabled={busy}>Continuar</button></div></form></Modal> : null}
+    {dnsUser && block ? <BlockDialog item={block} onClose={() => setBlock(null)} onConfirm={applyBlock} busy={busy} error={blockError}/> : null}
+    {dnsUser && manual ? <Modal title="Bloquear domínio" onClose={() => setManual(false)} busy={busy}><form className="form-stack" onSubmit={(event) => { event.preventDefault(); const domain = new FormData(event.currentTarget).get('domain').trim().toLowerCase(); setManual(false); openBlock({ domain, action: 'block' }); }}><label>Domínio<input name="domain" placeholder="exemplo.com.br" required maxLength={253} autoComplete="off" autoCapitalize="none" spellCheck="false" disabled={busy} aria-describedby="manual-domain-hint"/></label><span className="standalone-hint" id="manual-domain-hint">Inclui subdomínios.</span><ErrorBox error={blockError}/><div className="modal-actions"><button type="button" className="button button-secondary" onClick={() => setManual(false)} disabled={busy}>Cancelar</button><button className="button button-primary" disabled={busy}>Continuar</button></div></form></Modal> : null}
   </div>;
 }
 

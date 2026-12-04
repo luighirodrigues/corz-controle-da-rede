@@ -24,6 +24,8 @@ export async function api(path, options = {}) {
     if (response.status === 401 && data.code !== 'AUTH_CREDENTIALS_INVALID' && path !== '/login') window.dispatchEvent(new Event('session-expired'));
     const error = new Error(data.error || 'Não foi possível concluir a solicitação. Tente novamente.');
     error.status = response.status;
+    error.code = data.code ?? null;
+    error.data = data;
     throw error;
   }
   return data;
@@ -70,4 +72,63 @@ export function presence(lastSeen, reference = Date.now()) {
   return { active: false, label: `Visto ${shortDate(lastSeen)}` };
 }
 
-export function roleLabel(role) { return role === 'admin' ? 'Administrador' : 'Leitor da rede'; }
+export function roleLabel(role) {
+  if (role === 'admin') return 'Administrador';
+  if (role === 'company_member') return 'Membro de empresa';
+  return 'Leitor da rede';
+}
+
+export function companyRoleLabel(role) {
+  if (role === 'admin') return 'Administrador';
+  if (role === 'operator') return 'Operador';
+  return 'Leitor';
+}
+
+export function isReauthError(error) {
+  return Boolean(
+    error &&
+    error.status === 403 &&
+    (error.code === 'REAUTH_REQUIRED' || /reautent/i.test(error.message ?? ''))
+  );
+}
+
+const CONNECTION_STATUSES = {
+  untested: { label: 'Não testado', tone: 'neutral' },
+  valid: { label: 'Conexão validada', tone: 'green' },
+  no_route: { label: 'Sem rota', tone: 'red' },
+  identity_mismatch: { label: 'Identidade divergente', tone: 'red' },
+  auth_failed: { label: 'Falha de autenticação', tone: 'red' },
+  unsupported_version: { label: 'Versão sem suporte', tone: 'amber' },
+  timeout: { label: 'Tempo esgotado', tone: 'amber' },
+  error: { label: 'Erro de conexão', tone: 'red' },
+};
+
+export function connectionStatusMeta(status) {
+  return CONNECTION_STATUSES[status] ?? { label: status || 'Desconhecido', tone: 'neutral' };
+}
+
+const OPERATION_TYPES = {
+  conntrack_clear: 'Limpar conntrack',
+  port_forward: 'Redirecionar porta',
+  dmz: 'Configurar DMZ',
+};
+
+export function operationTypeLabel(type) {
+  return OPERATION_TYPES[type] ?? type;
+}
+
+const OPERATION_STATUSES = {
+  running: { label: 'Em execução', tone: 'amber' },
+  confirmed: { label: 'Alteração confirmada', tone: 'green' },
+  failed: { label: 'Falhou', tone: 'red' },
+  inconclusive: { label: 'Resultado inconclusivo', tone: 'amber' },
+};
+
+export function operationStatusMeta(status) {
+  return OPERATION_STATUSES[status] ?? { label: status || 'Desconhecido', tone: 'neutral' };
+}
+
+export function newIdempotencyKey() {
+  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+  return `${Date.now().toString(16)}-${Math.random().toString(16).slice(2)}-${Math.random().toString(16).slice(2)}`;
+}

@@ -742,3 +742,53 @@ button.site-card .user-avatar { margin-bottom: 2px; }
   .presence { white-space: normal; text-align: right; max-width: 38%; }
   .day-button { flex-basis: calc((100% - 16px) / 3); }
 }
+
+/* ---- Empresas e equipamentos ---- */
+.checkbox-field { flex-direction: row !important; align-items: center; gap: 10px !important; cursor: pointer; }
+.checkbox-field input[type="checkbox"] { width: 17px; height: 17px; min-height: 17px; padding: 0; margin: 0; accent-color: var(--ink); }
+.field-block { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.field-block > label { color: var(--strong); font-size: 12px; font-weight: 600; }
+.form-grid-two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.form-grid-two > label { display: flex; flex-direction: column; gap: 8px; color: var(--strong); font-size: 12px; font-weight: 600; min-width: 0; }
+
+.membership-list { display: flex; flex-direction: column; gap: 10px; }
+.membership-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 13px; border: 1px solid var(--line); border-radius: 7px; background: var(--canvas); flex-wrap: wrap; }
+.membership-info { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.membership-info strong { font-size: 13px; }
+.membership-info span { font-size: 11px; color: var(--secondary); }
+.membership-row select { min-height: 36px; padding: 6px 10px; width: auto; }
+.membership-add { padding-top: 12px; border-top: 1px solid var(--line); }
+
+.router-section { margin-bottom: 20px; }
+.router-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; padding: 0 22px 20px; }
+.router-card-wrap { position: relative; display: flex; align-items: stretch; border: 1px solid var(--line); border-radius: 8px; background: var(--canvas); transition: border-color .12s ease, background-color .12s ease; }
+.router-card-wrap:hover { border-color: var(--faint); }
+.router-card-wrap.is-selected { border-color: var(--strong); background: var(--surface); box-shadow: 0 0 0 1px var(--strong); }
+.router-card { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; padding: 14px 15px; border: 0; background: transparent; text-align: left; }
+.router-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.router-card-top strong { font-size: 13px; font-weight: 650; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.router-card-meta { font-size: 11px; color: var(--secondary); overflow-wrap: anywhere; }
+.router-card-edit { align-self: flex-start; margin: 8px 8px 0 0; }
+
+.router-workspace { display: flex; flex-direction: column; }
+.router-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; padding: 0 23px 20px; }
+.router-facts > div { display: flex; flex-direction: column; gap: 4px; padding: 11px 13px; border: 1px solid var(--subtle); border-radius: 7px; background: var(--canvas); min-width: 0; }
+.router-facts span { font-size: 11px; }
+.router-facts strong { font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
+
+.router-action-body { padding: 0 23px 22px; display: flex; flex-direction: column; gap: 16px; }
+.action-tabs { display: flex; flex-wrap: wrap; gap: 8px; }
+.action-form { max-width: 620px; }
+.action-submit-row { display: flex; justify-content: flex-start; }
+.retry-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
+
+.alert-info-inline { color: var(--strong); border-color: var(--line-strong); background: var(--subtle); }
+.alert-success-inline { color: var(--green-text); border-color: #bddccc; background: var(--green-bg); }
+:root[data-theme="dark"] .alert-success-inline { border-color: #3a6350; }
+
+@media (max-width: 760px) {
+  .form-grid-two { grid-template-columns: 1fr; }
+  .router-grid { grid-template-columns: 1fr; padding: 0 16px 16px; }
+  .router-facts { grid-template-columns: 1fr; padding: 0 17px 17px; }
+  .router-action-body { padding: 0 17px 18px; }
+}
