@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {loadConfig} from '../server/config.mjs';
 import {startServer} from '../server/index.mjs';
 import {mkdtempSync,mkdirSync,writeFileSync,rmSync} from 'node:fs';import {tmpdir} from 'node:os';import {join} from 'node:path';import {createServer} from 'node:http';
-const env={RESOLVER_URL:'https://dns.internal',RESOLVER_USERNAME:'fixture',RESOLVER_PASSWORD:'fixture',SETUP_TOKEN:'fixture-install-token-long',MFA_KEY:Buffer.alloc(32,1).toString('base64')};
+const env={DATABASE_URL:'postgres://fixture:fixture@127.0.0.1:5432/fixture',RESOLVER_URL:'https://dns.internal',RESOLVER_USERNAME:'fixture',RESOLVER_PASSWORD:'fixture',SETUP_TOKEN:'fixture-install-token-long',MFA_KEY:Buffer.alloc(32,1).toString('base64')};
 test('production rejects insecure browser and resolvedor DNS transport',()=>{
   assert.throws(()=>loadConfig({...env,NODE_ENV:'production'}),/HTTPS/);
   assert.throws(()=>loadConfig({...env,NODE_ENV:'production',APP_ORIGIN:'https://panel.internal',RESOLVER_URL:'http://192.0.2.1'}),/RESOLVER_URL/);

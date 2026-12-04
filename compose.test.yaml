@@ -1,0 +1,6 @@
+# Publica o PostgreSQL apenas em loopback, para execução local de testes.
+# Uso: docker compose -f compose.yaml -f compose.test.yaml up postgres
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:${POSTGRES_TEST_PORT:-55432}:5432"

@@ -1,10 +1,54 @@
 import test from 'node:test';import assert from 'node:assert/strict';
+import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+
+const base={DATABASE_URL:'postgres://corz:senha-sintetica@127.0.0.1:5432/corz',MFA_KEY:Buffer.alloc(32,1).toString('base64'),RESOLVER_URL:'http://127.0.0.1:3000',RESOLVER_USERNAME:'service',RESOLVER_PASSWORD:'secret',SETUP_TOKEN:'a-very-long-install-token'};
+
 test('config validates URLs, ranges, cookie transport and never defaults service credentials',async()=>{
   const {loadConfig}=await import('../server/config.mjs');
-  const env={MFA_KEY:Buffer.alloc(32,1).toString('base64'),RESOLVER_URL:'http://127.0.0.1:3000',RESOLVER_USERNAME:'service',RESOLVER_PASSWORD:'secret',SETUP_TOKEN:'a-very-long-install-token'};
-  const config=loadConfig(env);assert.equal(config.port,3080);assert.equal(config.retentionDays,90);assert.equal(config.host,'127.0.0.1');
-  for(const change of [{PORT:'no'},{SYNC_INTERVAL_SECONDS:'0'},{RETENTION_DAYS:'0'},{APP_ORIGIN:'http://host/path'},{RESOLVER_URL:'file:///etc/passwd'},{COOKIE_SECURE:'true'},{SETUP_TOKEN:'short'},{SETUP_TOKEN:'x'.repeat(23)}])assert.throws(()=>loadConfig({...env,...change}));
-  assert.equal(loadConfig({...env,APP_ORIGIN:'https://dns.example.com'}).cookieSecure,true);
-  assert.throws(()=>loadConfig({...env,RESOLVER_PASSWORD:''}));
-  assert.throws(()=>loadConfig({...env,SETUP_TOKEN:undefined}));
+  const config=loadConfig(base);assert.equal(config.port,3080);assert.equal(config.retentionDays,90);assert.equal(config.host,'127.0.0.1');
+  assert.equal(config.databaseUrl,base.DATABASE_URL);
+  for(const change of [{PORT:'no'},{SYNC_INTERVAL_SECONDS:'0'},{RETENTION_DAYS:'0'},{APP_ORIGIN:'http://host/path'},{RESOLVER_URL:'file:///etc/passwd'},{COOKIE_SECURE:'true'},{SETUP_TOKEN:'short'},{SETUP_TOKEN:'x'.repeat(23)}])assert.throws(()=>loadConfig({...base,...change}));
+  assert.equal(loadConfig({...base,APP_ORIGIN:'https://dns.example.com'}).cookieSecure,true);
+  assert.throws(()=>loadConfig({...base,RESOLVER_PASSWORD:''}));
+  assert.throws(()=>loadConfig({...base,SETUP_TOKEN:undefined}));
+});
+
+test('config reads DATABASE_URL_FILE and trims the secret',async()=>{
+  const {loadConfig}=await import('../server/config.mjs');
+  const dir=mkdtempSync(join(tmpdir(),'corz-config-'));
+  try{
+    const file=join(dir,'database_url');
+    writeFileSync(file,'postgres://corz:senha-sintetica@127.0.0.1:5432/corz\n');
+    const config=loadConfig({...base,DATABASE_URL:undefined,DATABASE_URL_FILE:file});
+    assert.equal(config.databaseUrl,'postgres://corz:senha-sintetica@127.0.0.1:5432/corz');
+  }finally{rmSync(dir,{recursive:true,force:true});}
+});
+
+test('config rejects missing or invalid DATABASE_URL without leaking it',async()=>{
+  const {loadConfig}=await import('../server/config.mjs');
+  for(const value of [undefined,'',0,'mysql://corz:senha-sintetica@db:3306/corz','http://corz:senha-sintetica@db:5432/corz','postgres:///corz','postgres://db']){
+    assert.throws(()=>loadConfig({...base,DATABASE_URL:value}),(error)=>{
+      assert.match(error.message,/DATABASE_URL/);
+      assert.doesNotMatch(error.message,/senha-sintetica|mysql:|http:\/\/|postgres:\/\//);
+      return true;
+    });
+  }
+  assert.throws(()=>loadConfig({...base,DATABASE_URL:undefined,DATABASE_URL_FILE:join(tmpdir(),'corz-nao-existe',`${Date.now()}.url`)}),(error)=>{
+    assert.match(error.message,/DATABASE_URL_FILE/);
+    assert.doesNotMatch(error.message,/corz-nao-existe/);
+    return true;
+  });
+});
+
+test('config rejects a panel database URL with only the user changed',async()=>{
+  const {testDatabaseUrl}=await import('./postgres-fixture.mjs');
+  const panel='postgres://corz:senha-sintetica@db.interno:5432/corz';
+  assert.throws(()=>testDatabaseUrl({TEST_DATABASE_URL:'postgres://outro:senha-sintetica@db.interno:5432/corz',DATABASE_URL:panel}),(error)=>{
+    assert.match(error.message,/banco do painel/);
+    assert.doesNotMatch(error.message,/senha-sintetica/);
+    return true;
+  });
+  assert.throws(()=>testDatabaseUrl({}),/TEST_DATABASE_URL/);
 });

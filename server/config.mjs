@@ -1,7 +1,6 @@
-import { resolve } from "node:path";
 import { isIP } from "node:net";
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { databaseUrlFromEnv } from "./database-url.mjs";
 
 // Literal private IPs only (RFC 1918, CGNAT/VPN overlay, IPv6 ULA); hostnames could resolve anywhere.
 function privateAddress(host) {
@@ -83,9 +82,7 @@ export function loadConfig(env = process.env) {
       setupToken.length > 256)
   )
     throw new Error("SETUP_TOKEN exige entre 24 e 256 caracteres.");
-  const dbPath =
-    env.DB_PATH ?? resolve(homedir(), ".corz-private", "corz.sqlite");
-  if (!dbPath || dbPath.includes("\0")) throw new Error("DB_PATH inválido.");
+  const databaseUrl = databaseUrlFromEnv(env);
   const resolverUrl = url("RESOLVER_URL", undefined),
     resolverHost = new URL(resolverUrl).hostname;
   if (nodeEnv === "production" && !appOrigin.startsWith("https:"))
@@ -120,7 +117,7 @@ export function loadConfig(env = process.env) {
     resolverUsername,
     resolverPassword,
     setupToken,
-    dbPath: resolve(dbPath),
+    databaseUrl,
     syncIntervalSeconds: integer("SYNC_INTERVAL_SECONDS", 30, 5, 86400),
     retentionDays: integer("RETENTION_DAYS", 90, 1, 3650),
     requestTimeoutMs: 8000,
