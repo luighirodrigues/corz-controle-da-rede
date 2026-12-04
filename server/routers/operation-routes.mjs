@@ -1,5 +1,11 @@
 import { createSecurityAudit } from "../security-audit.mjs";
 
+function runGuard(middleware, req, res) {
+  return new Promise((resolve, reject) => {
+    middleware(req, res, (err) => (err ? reject(err) : resolve()));
+  });
+}
+
 export function installRouterOperationRoutes(
   api,
   { db, auth, operations, audit } = {},
@@ -34,7 +40,6 @@ export function installRouterOperationRoutes(
 
   api.post(
     "/companies/:companyId/routers/:routerId/operations",
-    auth.requireStrong,
     async (req, res) => {
       const { operation, created } = await operations.execute({
         user: req.user,
@@ -42,6 +47,7 @@ export function installRouterOperationRoutes(
         routerId: req.params.routerId,
         body: req.body,
         onAudit: runAudit(req),
+        requireStrong: () => runGuard(auth.requireStrong, req, res),
       });
       res.status(created ? 201 : 200).json(operation);
     },
@@ -49,14 +55,31 @@ export function installRouterOperationRoutes(
 
   api.post(
     "/operations/:operationId/resolve",
-    auth.requireAdmin,
-    auth.requireStrong,
     async (req, res) => {
       const resolved = await operations.resolve({
         user: req.user,
         operationId: req.params.operationId,
         body: req.body,
         onAudit: runAudit(req),
+        requireAdmin: () => runGuard(auth.requireAdmin, req, res),
+        requireStrong: () => runGuard(auth.requireStrong, req, res),
+      });
+      res.json(resolved);
+    },
+  );
+
+  api.post(
+    "/companies/:companyId/routers/:routerId/operations/:operationId/resolve",
+    async (req, res) => {
+      const resolved = await operations.resolve({
+        user: req.user,
+        companyId: req.params.companyId,
+        routerId: req.params.routerId,
+        operationId: req.params.operationId,
+        body: req.body,
+        onAudit: runAudit(req),
+        requireAdmin: () => runGuard(auth.requireAdmin, req, res),
+        requireStrong: () => runGuard(auth.requireStrong, req, res),
       });
       res.json(resolved);
     },

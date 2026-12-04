@@ -13,6 +13,8 @@ import {
   createRouterService,
   installRouterRoutes,
 } from "./routers/routes.mjs";
+import { createRouterOperations } from "./routers/operations.mjs";
+import { installRouterOperationRoutes } from "./routers/operation-routes.mjs";
 import { randomUUID } from "node:crypto";
 import { validateHiddenDomains } from "./insights.mjs";
 
@@ -24,6 +26,7 @@ export function createApp({
   blocks,
   routerAdapters = null,
   routerService = createRouterService({ db, config, adapters: routerAdapters }),
+  routerOperations = null,
   beforeRouterUpdate = null,
 }) {
   const app = express();
@@ -83,6 +86,9 @@ export function createApp({
   });
   const { audit } = installAuthRoutes(api, { auth, config, db });
   api.use(auth.requireUser);
+  const operations =
+    routerOperations ?? createRouterOperations({ db, routerService });
+  const routerUpdateGuard = beforeRouterUpdate ?? operations.beforeRouterUpdate;
   installCompanyRoutes(api, { auth, db, audit });
   installRouterRoutes(api, {
     db,
@@ -90,7 +96,13 @@ export function createApp({
     config,
     audit,
     routerService,
-    beforeRouterUpdate,
+    beforeRouterUpdate: routerUpdateGuard,
+  });
+  installRouterOperationRoutes(api, {
+    db,
+    auth,
+    operations,
+    audit,
   });
   api.get("/status", authorize("network.read"), async (_req, res) => {
     let connection;

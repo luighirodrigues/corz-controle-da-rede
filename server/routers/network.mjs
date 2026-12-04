@@ -292,7 +292,7 @@ export function checkNatCompatibility({ lanNetworks = [], wanTargets = [], obser
   if (!observedState || typeof observedState !== "object") {
     return { ready: true, divergent: false, reason: null };
   }
-  if (Array.isArray(observedState.wanTargets) && observedState.wanTargets.length > 0) {
+  if (Array.isArray(observedState.wanTargets)) {
     const observedSet = new Set(
       observedState.wanTargets.map((t) => (isIP(t) ? parseIpLiteral(t).canonical : String(t).trim())),
     );
@@ -307,7 +307,7 @@ export function checkNatCompatibility({ lanNetworks = [], wanTargets = [], obser
       }
     }
   }
-  if (Array.isArray(observedState.lanNetworks) && observedState.lanNetworks.length > 0) {
+  if (Array.isArray(observedState.lanNetworks)) {
     const observedCidrs = new Set();
     for (const net of observedState.lanNetworks) {
       try {
@@ -316,15 +316,13 @@ export function checkNatCompatibility({ lanNetworks = [], wanTargets = [], obser
         // Ignore unparseable entries from equipment discovery; check exact below.
       }
     }
-    if (observedCidrs.size > 0) {
-      for (const lan of lanNetworks) {
-        if (!observedCidrs.has(lan)) {
-          return {
-            ready: false,
-            divergent: true,
-            reason: "Redes LAN configuradas divergem do equipamento.",
-          };
-        }
+    for (const lan of lanNetworks) {
+      if (!observedCidrs.has(lan)) {
+        return {
+          ready: false,
+          divergent: true,
+          reason: "Redes LAN configuradas divergem do equipamento.",
+        };
       }
     }
   }

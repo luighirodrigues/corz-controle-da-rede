@@ -9,6 +9,22 @@ export const HUAWEI_AR280_SUPPORTED_FIRMWARE = "V600R025C10SPC200B833";
 const READ_ONLY_VERSION_CMD = "display version";
 const MAX_OUTPUT_BYTES = 256 * 1024;
 
+export class SshCommandError extends Error {
+  constructor(probeStatus, message, code = probeStatus?.toUpperCase?.() ?? "CONNECTION_ERROR") {
+    super(message);
+    this.name = "SshCommandError";
+    this.probeStatus = probeStatus;
+    this.code = code;
+  }
+}
+
+function combineSignals(primary, secondary) {
+  if (primary && secondary && typeof AbortSignal.any === "function") {
+    return AbortSignal.any([primary, secondary]);
+  }
+  return secondary ?? primary ?? undefined;
+}
+
 function sanitizeShortToken(value, maxLen = 64) {
   if (typeof value !== "string") return null;
   const clean = value.replace(/[\x00-\x1f\x7f]/g, "").trim();
@@ -129,9 +145,9 @@ function classifySshError(error, { hostMismatch, timedOut }) {
 function openSshSession({ sshClientFactory, host, port, username, password, expectedFingerprint, timeoutMs, signal }) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      const err = new Error("Aborted");
-      err.code = "ETIMEDOUT";
-      return reject({ status: "timeout", error: err });
+      return reject(
+        new SshCommandError("timeout", "Conexão SSH cancelada por tempo limite.", "TIMEOUT"),
+      );
     }
     const client = sshClientFactory();
     let settled = false;
@@ -150,7 +166,16 @@ function openSshSession({ sshClientFactory, host, port, username, password, expe
       try {
         client.destroy();
       } catch {}
-      reject({ status: classifySshError(err, { hostMismatch, timedOut }), error: err });
+      const probeStatus = classifySshError(err, { hostMismatch, timedOut });
+      reject(
+        new SshCommandError(
+          probeStatus,
+          probeStatus === "timeout"
+            ? "Tempo limite esgotado na conexão SSH."
+            : `Falha na sessão SSH (${probeStatus}).`,
+          probeStatus.toUpperCase(),
+        ),
+      );
     };
 
     const onAbort = () => {
@@ -192,7 +217,11 @@ function openSshSession({ sshClientFactory, host, port, username, password, expe
 
 function execReadOnlyCommand(client, command, timeoutMs, signal) {
   return new Promise((resolve, reject) => {
-    if (signal?.aborted) return reject({ status: "timeout" });
+    if (signal?.aborted) {
+      return reject(
+        new SshCommandError("timeout", "Tempo limite esgotado na leitura SSH.", "TIMEOUT"),
+      );
+    }
     let settled = false;
     let timedOut = false;
     const chunks = [];
@@ -207,7 +236,9 @@ function execReadOnlyCommand(client, command, timeoutMs, signal) {
       settled = true;
       timedOut = true;
       cleanup();
-      reject({ status: "timeout" });
+      reject(
+        new SshCommandError("timeout", "Tempo limite esgotado na leitura SSH.", "TIMEOUT"),
+      );
     };
     const timer = setTimeout(() => {
       timedOut = true;
@@ -221,7 +252,16 @@ function execReadOnlyCommand(client, command, timeoutMs, signal) {
         if (settled) return;
         settled = true;
         cleanup();
-        return reject({ status: timedOut ? "timeout" : "error" });
+        const status = timedOut ? "timeout" : "error";
+        return reject(
+          new SshCommandError(
+            status,
+            status === "timeout"
+              ? "Tempo limite esgotado na leitura SSH."
+              : "Falha ao executar leitura somente-leitura via SSH.",
+            status === "timeout" ? "TIMEOUT" : "CONNECTION_ERROR",
+          ),
+        );
       }
       stream.on("data", (chunk) => {
         bytes += chunk.length;
@@ -229,7 +269,13 @@ function execReadOnlyCommand(client, command, timeoutMs, signal) {
           if (!settled) {
             settled = true;
             cleanup();
-            reject({ status: "error" });
+            reject(
+              new SshCommandError(
+                "error",
+                "Resposta do comando SSH excedeu o limite permitido.",
+                "CONNECTION_ERROR",
+              ),
+            );
           }
           return;
         }
@@ -269,7 +315,9 @@ export function createHuaweiAr280Adapter({
       });
     } catch (failure) {
       return {
-        status: failure?.status ?? "error",
+        status:
+          failure?.probeStatus ??
+          (typeof failure?.status === "string" ? failure.status : "error"),
         firmware: null,
         identity: null,
         observedState: null,
@@ -307,7 +355,9 @@ export function createHuaweiAr280Adapter({
       };
     } catch (failure) {
       return {
-        status: failure?.status ?? "error",
+        status:
+          failure?.probeStatus ??
+          (typeof failure?.status === "string" ? failure.status : "error"),
         firmware: null,
         identity: null,
         observedState: null,
@@ -342,10 +392,13 @@ export function createHuaweiAr280Adapter({
             client.end();
           } catch {}
         }
-        throw new HttpError(
+        const err = new HttpError(
           status === "timeout" ? 504 : status === "unsupported_version" ? 422 : 502,
           `Falha ao abrir conexão segura com o roteador (${status}).`,
         );
+        err.code = status.toUpperCase();
+        err.preSend = true;
+        throw err;
       }
       let closed = false;
       const close = async () => {
@@ -356,13 +409,13 @@ export function createHuaweiAr280Adapter({
         } catch {}
       };
       return {
-        async readState() {
+        async readState(_context, options) {
           if (closed) throw new Error("Conexão com o roteador já encerrada.");
           const raw = await execReadOnlyCommand(
             client,
             READ_ONLY_VERSION_CMD,
             params.timeoutMs ?? connectTimeoutMs,
-            params.signal,
+            combineSignals(params.signal, options?.signal),
           );
           const parsed = parseHuaweiIdentity(raw);
           return {
@@ -373,10 +426,13 @@ export function createHuaweiAr280Adapter({
           };
         },
         async execute() {
-          throw new HttpError(
+          const err = new HttpError(
             501,
             "Escrita em produção no Huawei AR280 não habilitada sem homologação de bancada.",
           );
+          err.code = "UNSUPPORTED_VERSION";
+          err.preSend = true;
+          throw err;
         },
         async verify() {
           return { verified: false, readOnly: true };

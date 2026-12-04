@@ -91,7 +91,10 @@ test("incremental migration 003 preserves existing users/sessions and enforces c
     await client.query("COMMIT");
 
     const result = await migrateSchema({ client });
-    assert.deepEqual(result.applied, ["003-companies-and-routers.sql"]);
+    assert.deepEqual(result.applied, [
+      "003-companies-and-routers.sql",
+      "004-router-operations.sql",
+    ]);
 
     const persisted = await client.query(
       "SELECT u.role, s.hash FROM users u JOIN sessions s ON s.user_id = u.id WHERE u.id = $1",

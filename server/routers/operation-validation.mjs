@@ -148,13 +148,26 @@ export function isForbiddenTargetIp(parsed) {
     if (first >= 224) return true; // multicast (224/4) & reserved/broadcast (240/4)
     return false;
   }
-  // IPv6 unspecified (::), loopback (::1), link-local (fe80::/10), multicast (ff00::/8)
+  // IPv6 unspecified (::), loopback (::1), IPv4-mapped (::ffff:0:0/96),
+  // link-local (fe80::/10), site-local (fec0::/10), multicast (ff00::/8)
   if (parsed.value === 0n || parsed.value === 1n) return true;
+  if ((parsed.value >> 32n) === 0xffffn) return true;
   const top10 = parsed.value >> 118n;
-  if (top10 === 0x3fan) return true; // fe80::/10
+  if (top10 === 0x3fan || top10 === 0x3fbn) return true; // fe80::/10, fec0::/10
   const top8 = parsed.value >> 120n;
   if (top8 === 0xffn) return true; // ff00::/8
   return false;
+}
+
+function bigIntToIp(family, value) {
+  if (family === 4) {
+    return [24n, 16n, 8n, 0n].map((shift) => Number((value >> shift) & 0xffn)).join(".");
+  }
+  const groups = [];
+  for (let shift = 112n; shift >= 0n; shift -= 16n) {
+    groups.push(Number((value >> shift) & 0xffffn).toString(16));
+  }
+  return new URL(`http://[${groups.join(":")}]`).hostname.slice(1, -1);
 }
 
 export function parseCidr(raw) {
@@ -171,13 +184,14 @@ export function parseCidr(raw) {
   const hostBits = BigInt(maxBits - prefix);
   const allOnes = (1n << BigInt(maxBits)) - 1n;
   const mask = hostBits === 0n ? allOnes : (allOnes << hostBits) & allOnes;
+  const network = ip.value & mask;
   return {
     family: ip.family,
     prefix,
-    network: ip.value & mask,
+    network,
     mask,
     hostBits,
-    normalized: `${ip.normalized}/${prefix}`,
+    normalized: `${bigIntToIp(ip.family, network)}/${prefix}`,
   };
 }
 
@@ -370,15 +384,22 @@ export function sanitizeRouterLanNetworks(raw) {
   return result;
 }
 
+export function normalizeWanComparable(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 128 || /[\x00-\x1f]/.test(trimmed)) {
+    return null;
+  }
+  const ip = parseIpAddress(trimmed);
+  return ip ? ip.normalized : trimmed;
+}
+
 export function sanitizeRouterWanTargets(raw) {
   if (!Array.isArray(raw)) return [];
   const result = [];
   for (const entry of raw) {
-    if (typeof entry !== "string") continue;
-    const trimmed = entry.trim();
-    if (trimmed && trimmed.length <= 128 && !/[\x00-\x1f]/.test(trimmed)) {
-      result.push(trimmed);
-    }
+    const normalized = normalizeWanComparable(entry);
+    if (normalized) result.push(normalized);
   }
   return result;
 }

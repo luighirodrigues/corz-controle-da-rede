@@ -9,6 +9,12 @@ import { createRouterService } from "./service.mjs";
 
 export { createRouterService };
 
+function runGuard(middleware, req, res) {
+  return new Promise((resolve, reject) => {
+    middleware(req, res, (err) => (err ? reject(err) : resolve()));
+  });
+}
+
 export function installRouterRoutes(
   api,
   {
@@ -118,8 +124,15 @@ export function installRouterRoutes(
     res.json({ items });
   });
 
-  api.post("/companies/:companyId/routers", auth.requireStrong, async (req, res) => {
+  api.post("/companies/:companyId/routers", async (req, res) => {
     const companyId = parsePositiveId(req.params.companyId, "Empresa não encontrada.");
+    await authorizeCompanyScope({
+      req,
+      companyId,
+      allowedRoles: ["admin"],
+      requireActive: true,
+    });
+    await runGuard(auth.requireStrong, req, res);
     const created = await db.transaction(async (tx) => {
       await authorizeCompanyScope({
         req,
@@ -136,9 +149,16 @@ export function installRouterRoutes(
     res.status(201).json(created);
   });
 
-  api.patch("/companies/:companyId/routers/:routerId", auth.requireStrong, async (req, res) => {
+  api.patch("/companies/:companyId/routers/:routerId", async (req, res) => {
     const companyId = parsePositiveId(req.params.companyId, "Empresa não encontrada.");
     const routerId = parsePositiveId(req.params.routerId, "Equipamento não encontrado.");
+    await authorizeRouterScope({
+      req,
+      companyId,
+      routerId,
+      allowedRoles: ["admin"],
+    });
+    await runGuard(auth.requireStrong, req, res);
     const updated = await db.transaction(async (tx) => {
       await authorizeRouterScope({
         req,
@@ -167,12 +187,20 @@ export function installRouterRoutes(
     async (req, res) => {
       const companyId = parsePositiveId(req.params.companyId, "Empresa não encontrada.");
       const routerId = parsePositiveId(req.params.routerId, "Equipamento não encontrado.");
-      await authorizeRouterScope({
-        req,
-        companyId,
-        routerId,
-        allowedRoles: ["admin", "operator"],
-        requireActive: true,
+      await db.transaction(async (tx) => {
+        await authorizeRouterScope({
+          req,
+          tx,
+          companyId,
+          routerId,
+          allowedRoles: ["admin", "operator"],
+          requireActive: true,
+          companyLock: "share",
+          routerLock: "share",
+        });
+        if (typeof beforeRouterUpdate === "function") {
+          await beforeRouterUpdate({ tx, companyId, routerId });
+        }
       });
 
       const controller = new AbortController();
@@ -185,6 +213,7 @@ export function installRouterRoutes(
           companyId,
           routerId,
           signal: controller.signal,
+          beforeRouterUpdate,
         });
         await audit(
           req,

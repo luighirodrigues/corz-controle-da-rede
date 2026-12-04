@@ -51,6 +51,17 @@ export async function resolveCompanyScope(
   if (!["admin", "company_member"].includes(user.role)) {
     throw new HttpError(403, "Acesso não autorizado.");
   }
+  const {
+    rows: [dbUser],
+  } = await executor.query("SELECT role, status FROM users WHERE id=$1", [
+    user.id,
+  ]);
+  if (!dbUser || dbUser.status !== "active") {
+    throw new HttpError(401, "Entre novamente para continuar.");
+  }
+  if (dbUser.role !== user.role) {
+    throw new HttpError(403, "Acesso não autorizado.");
+  }
   const id = parsePositiveId(companyId, "Empresa não encontrada.");
   const clause = lockClause(lock);
 

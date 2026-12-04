@@ -10,19 +10,24 @@ import {createResolver} from './resolver.mjs';
 import {createSync} from './sync.mjs';
 import {createBlocks} from './blocks.mjs';
 import {createApp} from './app.mjs';
+import {createRouterService} from './routers/routes.mjs';
+import {createRouterOperations} from './routers/operations.mjs';
 import {publicAssetPath} from './static-security.mjs';
 
 export async function startServer({config=loadConfig(),dev=process.argv.includes('--dev'),logger=console,sourceRoot=process.cwd()}={}){
   if(dev&&config.nodeEnv==='production')throw new Error('production + --dev é proibido.');
   const postgres=createPostgres({databaseUrl:config.databaseUrl,options:config.databaseOptions}),db=openDatabase(postgres);
-  let resolver=null,sync=null,blocks=null,app=null,vite=null,server=null,interval=null,closing=null;
+  let resolver=null,sync=null,blocks=null,routerService=null,routerOperations=null,app=null,vite=null,server=null,interval=null,closing=null;
   try{
     // A reachable database without the current migrations must not accept requests.
     await assertSchemaCurrent(db);
     resolver=createResolver(config);
     sync=createSync({db,resolver,retentionDays:config.retentionDays});
     blocks=createBlocks({db,resolver});
-    app=createApp({config,db,resolver,sync,blocks});
+    routerService=createRouterService({db,config});
+    routerOperations=createRouterOperations({db,routerService});
+    await routerOperations.reconcileInterrupted();
+    app=createApp({config,db,resolver,sync,blocks,routerService,routerOperations});
     app.use((req,res,next)=>publicAssetPath(req.path,{dev})?next():res.sendStatus(404));
     if(dev){const {createServer}=await import('vite');vite=await createServer({root:sourceRoot,server:{middlewareMode:true},appType:'spa'});app.use(vite.middlewares);}
     else{const dist=resolve(sourceRoot,'dist');app.use(express.static(dist,{index:false}));app.get(/^(?!\/api(?:\/|$)).*/,(req,res)=>{if(!existsSync(resolve(dist,'index.html')))return res.status(503).send('Interface não compilada. Execute npm run build.');res.sendFile(resolve(dist,'index.html'));});}
@@ -53,7 +58,7 @@ export async function startServer({config=loadConfig(),dev=process.argv.includes
       await db.close();
     }
   })();return closing;};
-  return {app,server,db,resolver,sync,blocks,close};
+  return {app,server,db,resolver,sync,blocks,routerService,routerOperations,close};
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
   try{const running=await startServer();let stopping=false;const stop=()=>{if(stopping)return;stopping=true;running.close().catch(()=>{console.error('Falha ao encerrar o painel.');process.exitCode=1;});};process.once('SIGINT',stop);process.once('SIGTERM',stop);}catch(error){console.error(error.message?.startsWith('Configure ')||/^(NODE_ENV|APP_ORIGIN|RESOLVER_URL|PORT|HOST|COOKIE_SECURE|DATABASE_URL|SYNC_INTERVAL_SECONDS|RETENTION_DAYS|SETUP_TOKEN)/.test(error.message)?error.message:'Não foi possível iniciar o painel. Verifique a configuração e a porta.');process.exitCode=1;}

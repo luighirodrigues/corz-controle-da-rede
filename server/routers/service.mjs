@@ -305,13 +305,6 @@ export function createRouterService({ db, config, adapters = null, repository = 
         const nextModel = has("model") ? input.model : current.model;
         const { brand, model } = validateBrandAndModel(nextBrand, nextModel);
         const transport = has("transport") ? validateTransport(input.transport) : current.transport;
-        const managementHost = has("managementHost")
-          ? validateManagementHost(input.managementHost, { config, companyId })
-          : current.managementHost;
-        const managementPort = has("managementPort")
-          ? validateManagementPort(input.managementPort)
-          : current.managementPort;
-        const username = has("username") ? validateUsername(input.username) : current.username;
         let active = current.active;
         if (has("active")) {
           if (typeof input.active !== "boolean") {
@@ -319,6 +312,17 @@ export function createRouterService({ db, config, adapters = null, repository = 
           }
           active = input.active;
         }
+        const managementHost =
+          has("managementHost") || active
+            ? validateManagementHost(
+                has("managementHost") ? input.managementHost : current.managementHost,
+                { config, companyId },
+              )
+            : current.managementHost;
+        const managementPort = has("managementPort")
+          ? validateManagementPort(input.managementPort)
+          : current.managementPort;
+        const username = has("username") ? validateUsername(input.username) : current.username;
 
         let sshHostFingerprint = current.sshHostFingerprint;
         let httpsTrustProfile = current.httpsTrustProfile;
@@ -432,7 +436,7 @@ export function createRouterService({ db, config, adapters = null, repository = 
       return toRouterDto(updated, computeActions(updated));
     },
 
-    async testConnection({ companyId, routerId, signal }) {
+    async testConnection({ companyId, routerId, signal, beforeRouterUpdate = null }) {
       const rawRow = await repository.findById(db, { companyId, routerId });
       if (!rawRow) throw new HttpError(404, "Roteador não encontrado.");
       const router = normalizeRouterRow(rawRow);
@@ -509,6 +513,10 @@ export function createRouterService({ db, config, adapters = null, repository = 
           : [];
 
       const saved = await db.transaction(async (tx) => {
+        if (typeof beforeRouterUpdate === "function") {
+          await repository.findById(tx, { companyId, routerId, forUpdate: true });
+          await beforeRouterUpdate({ tx, companyId, routerId });
+        }
         const updated = await repository.saveConnectionTest(tx, {
           companyId,
           routerId,
@@ -530,21 +538,31 @@ export function createRouterService({ db, config, adapters = null, repository = 
       return toRouterDto(saved, actions);
     },
 
-    async openTarget(routerRow, { signal } = {}) {
+    async openTarget(routerRow, { signal, tx = null } = {}) {
+      const exec = tx ?? db;
       const r = normalizeRouterRow(routerRow);
       if (!r || !r.active) {
-        throw new HttpError(409, "Roteador inativo.");
+        const err = new HttpError(409, "Roteador inativo.");
+        err.code = "PRECONDITION_FAILED";
+        err.preSend = true;
+        throw err;
       }
       if (r.connectionStatus !== "valid" || r.connectionTestedVersion !== r.configVersion) {
-        throw new HttpError(409, "Teste de conexão válido e atualizado é obrigatório.");
+        const err = new HttpError(409, "Teste de conexão válido e atualizado é obrigatório.");
+        err.code = "PRECONDITION_FAILED";
+        err.preSend = true;
+        throw err;
       }
       if (signal?.aborted) {
-        throw new HttpError(504, "Operação cancelada antes de conectar.");
+        const err = new HttpError(504, "Operação cancelada antes de conectar.");
+        err.code = "TIMEOUT";
+        err.preSend = true;
+        throw err;
       }
 
       validateManagementHost(r.managementHost, { config, companyId: r.companyId });
       validateWanTargets(r.wanTargets, { managementHost: r.managementHost });
-      await assertNoActiveConflict(db, {
+      await assertNoActiveConflict(exec, {
         companyId: r.companyId,
         managementHost: r.managementHost,
         excludeRouterId: r.id,
@@ -557,12 +575,18 @@ export function createRouterService({ db, config, adapters = null, repository = 
         transport: r.transport,
       });
       if (!adapter || typeof adapter.open !== "function") {
-        throw new HttpError(422, "Adaptador indisponível para este equipamento.");
+        const err = new HttpError(422, "Adaptador indisponível para este equipamento.");
+        err.code = "UNSUPPORTED_VERSION";
+        err.preSend = true;
+        throw err;
       }
 
-      const encrypted = await repository.getEncryptedSecret(db, r.id);
+      const encrypted = await repository.getEncryptedSecret(exec, r.id);
       if (!encrypted) {
-        throw new HttpError(409, "Credencial do roteador não configurada.");
+        const err = new HttpError(409, "Credencial do roteador não configurada.");
+        err.code = "PRECONDITION_FAILED";
+        err.preSend = true;
+        throw err;
       }
       const password = getVault().open(encrypted, r.id);
 
@@ -584,17 +608,20 @@ export function createRouterService({ db, config, adapters = null, repository = 
       const allowedAtOpen = computeActions(routerRow);
 
       return {
-        async readState(context) {
-          return handle.readState(context);
+        async readState(context, options) {
+          return handle.readState(context, options);
         },
-        async execute(action) {
+        async execute(action, options) {
           if (!action || typeof action !== "object" || !allowedAtOpen.includes(action.type)) {
-            throw new HttpError(409, "Ação não autorizada ou incompatível com este roteador.");
+            const err = new HttpError(409, "Ação não autorizada ou incompatível com este roteador.");
+            err.code = "PRECONDITION_FAILED";
+            err.preSend = true;
+            throw err;
           }
-          return handle.execute(action);
+          return handle.execute(action, options);
         },
-        async verify(context) {
-          return handle.verify(context);
+        async verify(context, options) {
+          return handle.verify(context, options);
         },
         async close() {
           await handle.close();
