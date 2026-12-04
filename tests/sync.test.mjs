@@ -8,10 +8,12 @@ async function fixture(t,handler,options={}) {
   const {openDatabase}=await import('../server/db.mjs');
   const {createSync}=await import('../server/sync.mjs');
   const {createResolver}=await import('../server/resolver.mjs');
-  const db=openDatabase(await createTestDatabase(t));
+  const {instrument,...syncOptions}=options;
+  const postgres=await createTestDatabase(t);
+  const db=openDatabase(instrument?instrument(postgres):postgres);
   const server=createServer(handler);server.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));
   const resolver=createResolver({resolverUrl:`http://127.0.0.1:${server.address().port}`,resolverUsername:'service',resolverPassword:'secret',requestTimeoutMs:200});
-  const sync=createSync({db,resolver,retentionDays:90,pageSize:2,now:()=>new Date('2026-10-22T13:00:00Z'),...options});
+  const sync=createSync({db,resolver,retentionDays:90,pageSize:2,now:()=>new Date('2026-10-22T13:00:00Z'),...syncOptions});
   t.after(async()=>{await new Promise(r=>server.close(r));await db.close();});return {db,sync,resolver};
 }
 function respond(res,body,status=200){res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(body));}
@@ -25,6 +27,26 @@ test('imports exact duplicates, nanosecond events, PSL grouping and infrastructu
   assert.equal(Number((await db.query('SELECT COUNT(DISTINCT precise_time) AS n FROM queries')).rows[0].n),3);
   assert.equal((await sync.status()).complete,true);assert.equal((await sync.status()).importedCount,4);
 });
+test('a large page numbers distinct identities with one grouped staging query and skips empty pages',async t=>{
+  const rows=Array.from({length:12},(_,index)=>event(`h${index}.com`,String(123456789-index)));
+  let stagingQueries=0;
+  const {db,sync}=await fixture(t,(req,res)=>{const offset=Number(new URL(req.url,'http://a').searchParams.get('offset'));respond(res,{data:rows.slice(offset,offset+12),oldest:rows[offset+1]?.time??''});},{pageSize:12,instrument:postgres=>({...postgres,query:(text,params)=>{if(text.includes("FROM sync_staging WHERE payload ->> 'identity' = ANY"))stagingQueries++;return postgres.query(text,params);}})});
+  assert.deepEqual(await db.stageOccurrences([]),new Map(),'empty page does not query staging');
+  await sync.run();
+  assert.equal((await db.coverage()).importedCount,12);
+  assert.equal(stagingQueries,1,'one grouped count for all identities of the page');
+});
+test('repeated identities keep contiguous occurrences across staged pages and checkpoint resume',async t=>{
+  const rows=[event('a.com','123456789'),event('a.com','123456789'),event('b.com','123456788'),event('b.com','123456788'),event('a.com','123456789')];
+  const {db,sync}=await fixture(t,(req,res)=>{const offset=Number(new URL(req.url,'http://a').searchParams.get('offset'));respond(res,{data:rows.slice(offset,offset+2),oldest:rows[offset+1]?.time??''});},{maxPages:2});
+  await assert.rejects(sync.run());assert.equal((await db.getState('syncCheckpoint')).offset,4);
+  await sync.run();
+  const groups=(await db.query('SELECT hostname,COUNT(*) n,MIN(occurrence) lo,MAX(occurrence) hi,COUNT(DISTINCT occurrence) uniq FROM queries GROUP BY hostname ORDER BY hostname')).rows;
+  assert.deepEqual(groups.map(row=>({hostname:row.hostname,n:Number(row.n),lo:Number(row.lo),hi:Number(row.hi),uniq:Number(row.uniq)})),[
+    {hostname:'a.com',n:3,lo:1,hi:3,uniq:3},
+    {hostname:'b.com',n:2,lo:1,hi:2,uniq:2}]);
+  assert.equal((await sync.status()).complete,true);
+});
 test('partial failure restarts safely; no overlapping jobs; moving head retries without duplicate inflation',async t=>{
   let rows=[event('a.com'),event('b.com','123456788'),event('c.com','123456787')],failed=false,moved=false;
   const {db,sync}=await fixture(t,(req,res)=>{const offset=Number(new URL(req.url,'http://a').searchParams.get('offset'));if(offset===2&&!failed){failed=true;respond(res,{error:'down'},503);return;}if(offset===2&&!moved){moved=true;rows.unshift(event('new.com','123456790'));}respond(res,{data:rows.slice(offset,offset+2),oldest:rows[offset+1]?.time??''});});
@@ -32,6 +54,24 @@ test('partial failure restarts safely; no overlapping jobs; moving head retries 
   await Promise.all([sync.run(),sync.run()]);
   assert.equal((await db.overview({range:'24h'},new Date('2026-10-22T13:00:00Z'))).totals.queries,4);
   assert.equal((await sync.status()).complete,true);
+});
+test('retention failures reach lastError and gaps while rethrowing the original error',async t=>{
+  const {db,sync}=await fixture(t,(_req,res)=>respond(res,{data:[],oldest:''}));
+  db.retain=async()=>{throw new Error('retention store offline');};
+  await assert.rejects(sync.run(),/retention store offline/);
+  const status=await sync.status();
+  assert.equal(status.complete,false);
+  assert.equal(status.lastError,'A coleta não pôde ser concluída por um erro interno.');
+  assert.ok(status.gaps.length);
+});
+test('a failing status write does not hide the original collection error',async t=>{
+  const {db,sync}=await fixture(t,(_req,res)=>respond(res,{data:[],oldest:''}));
+  db.setState=async()=>{throw new Error('status store offline');};
+  await assert.rejects(sync.run(),/status store offline/);
+  const status=await sync.status();
+  assert.equal(status.complete,false);
+  assert.equal(status.lastError,'A coleta não pôde ser concluída por um erro interno.');
+  assert.ok(status.gaps.length);
 });
 test('non-progressing pagination is reported as a gap and cannot claim completeness',async t=>{
   const {sync}=await fixture(t,(_req,res)=>respond(res,{data:[event('a.com'),event('b.com')],oldest:`${at}123456789Z`}),{maxPages:4});
@@ -112,20 +152,6 @@ test('writes fill missing latency on existing rows without duplicating or overwr
   assert.equal(await db.importPage([row({elapsedMs:99,cached:true,upstream:'z'})],{}),0);
   assert.deepEqual(await latencyRows(db),[{hostname:'a.com',e:30,c:0,u:'8.8.8.8:53'}],'existing latency is kept');
   assert.equal(Number((await db.query('SELECT COUNT(*) n FROM queries')).rows[0].n),1);
-});
-test('latency backfill re-reads 7 days once, fills rows and clears the flag',async t=>{
-  const withLatency=(name,ns,extra={})=>event(name,ns,{elapsedMs:20,cached:false,upstream:'8.8.8.8:53',...extra});
-  let rows=[withLatency('now.com','123456789'),withLatency('old.com','800000001',{time:'2026-10-20T12:00:00Z'})];const seen=[];
-  const {db,sync}=await fixture(t,(req,res)=>{const offset=Number(new URL(req.url,'http://a').searchParams.get('offset'));seen.push(offset);respond(res,{data:rows.slice(offset,offset+2),oldest:rows[offset+1]?.time??''});});
-  await sync.run();assert.equal(await db.getState('latencyBackfill'),null);
-  // Simulate rows stored before the columns existed, plus a pending migration flag.
-  await db.query('UPDATE queries SET elapsed_ms=NULL,cached=NULL,upstream=NULL');await db.setState('latencyBackfill',{pending:true});
-  await sync.run();
-  assert.equal((await db.coverage()).importedCount,2,'no duplicates');assert.deepEqual((await latencyRows(db)).map(row=>row.e),[20,20],'old row beyond the 5 minute overlap was filled');
-  const done=await db.getState('latencyBackfill');assert.equal(done.pending,false);assert.ok(done.completedAt);
-  await db.query('UPDATE queries SET elapsed_ms=NULL');await sync.run();
-  assert.equal((await latencyRows(db)).find(row=>row.hostname==='old.com').e,null,'second run is incremental again');
-  assert.equal((await latencyRows(db)).find(row=>row.hostname==='now.com').e,20);
 });
 test('app catalog is fetched with the client directory at most daily and survives failures',async t=>{
   let clock=new Date('2026-10-22T13:00:00Z'),catalogRequests=0,catalogFails=false;

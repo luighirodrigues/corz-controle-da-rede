@@ -43,23 +43,26 @@ const publicError=error=>typeof error?.status==='number'||error?.expose===true?e
  * records can still change the remote set. Entries backdated beyond the overlap
  * can be missed. This is not a promise of exact-once import or a source snapshot.
  */
-export function createSync({db,resolver,retentionDays=90,pageSize=1000,maxPages=500,overlapMs=5*60000,latencyBackfillDays=7,catalogRefreshMs=86400000,now=()=>new Date()}){
+export function createSync({db,resolver,retentionDays=90,pageSize=1000,maxPages=500,overlapMs=5*60000,catalogRefreshMs=86400000,now=()=>new Date()}){
   let job=null;
   let state={lastSuccess:null,lastError:null,complete:false,gaps:[]};
   const status=async()=>{const coverage=await db.coverage();return {running:!!job,lastSuccess:state.lastSuccess,lastError:state.lastError,importedCount:coverage.importedCount,oldestQuery:coverage.oldestMs===null?null:new Date(coverage.oldestMs).toISOString(),latestQuery:coverage.latestMs===null?null:new Date(coverage.latestMs).toISOString(),complete:state.complete,gaps:state.gaps};};
   const save=(executor=db)=>db.setState('sync',state,executor);
   async function collect(){
-    state={...(await db.getState('sync',state)),complete:false,lastError:null};await save();
-    const cutoff=now().getTime()-retentionDays*86400000;await db.retain(cutoff);
-    const metadata=resolver.clients?.().then(async data=>{
-      const directory={};for(const client of data.auto_clients??[])if(typeof client.ip==='string'&&typeof client.name==='string')directory[client.ip]=client.name;
-      for(const client of data.clients??[])for(const id of client.ids??[])if(typeof id==='string'&&typeof client.name==='string')directory[id]=client.name;
-      await db.setState('clientDirectory',directory);
-    }).catch(()=>{});
-    // App catalog changes rarely: refresh at most daily and keep the previous one on failure.
-    const catalogAt=(await db.getState('serviceCatalog'))?.catalogAt;
-    const catalog=resolver.blockedServices&&(!catalogAt||now().getTime()-Date.parse(catalogAt)>=catalogRefreshMs)?resolver.blockedServices().then(list=>db.setState('serviceCatalog',buildServiceCatalog(list,now().toISOString()))).catch(()=>{}):null;
+    let metadata=null,catalog=null;
     try{
+      // Initial status writes, retention and helper reads all belong to the same
+      // failure domain so a transient database error still reaches lastError.
+      state={...(await db.getState('sync',state)),complete:false,lastError:null};await save();
+      const cutoff=now().getTime()-retentionDays*86400000;await db.retain(cutoff);
+      metadata=resolver.clients?.().then(async data=>{
+        const directory={};for(const client of data.auto_clients??[])if(typeof client.ip==='string'&&typeof client.name==='string')directory[client.ip]=client.name;
+        for(const client of data.clients??[])for(const id of client.ids??[])if(typeof id==='string'&&typeof client.name==='string')directory[id]=client.name;
+        await db.setState('clientDirectory',directory);
+      }).catch(()=>{});
+      // App catalog changes rarely: refresh at most daily and keep the previous one on failure.
+      const catalogAt=(await db.getState('serviceCatalog'))?.catalogAt;
+      catalog=resolver.blockedServices&&(!catalogAt||now().getTime()-Date.parse(catalogAt)>=catalogRefreshMs)?resolver.blockedServices().then(list=>db.setState('serviceCatalog',buildServiceCatalog(list,now().toISOString()))).catch(()=>{}):null;
       // Status refresh runs independently so an unavailable auxiliary endpoint
       // cannot suppress readable query history.
       resolver.status?.().catch(()=>{});
@@ -80,10 +83,9 @@ export function createSync({db,resolver,retentionDays=90,pageSize=1000,maxPages=
           const anchor=formatNs(head.data.map(row=>timestampNs(row.time)).reduce((a,b)=>a>b?a:b)+1n);
           first=await resolver.querylog({older_than:anchor,offset:0,limit:pageSize});
           const previousWatermark=state.retentionDays===retentionDays?(state.watermark??null):null;
-          const backfill=(await db.getState('latencyBackfill',{pending:false})).pending===true;
-          // One-off re-read so rows imported before latency columns existed are filled by the upsert.
-          const lowerBound=previousWatermark?Math.max(cutoff,backfill?now().getTime()-latencyBackfillDays*86400000:Number(timestampNs(previousWatermark)/1000000n)-overlapMs):cutoff;
-          checkpoint={anchor,offset:0,pageSize,retentionDays,firstSignature:canonical(first.data.map(normalize)),lowerBound,oldest:null,previousWatermark,latencyBackfill:backfill,completed:false};
+          // Re-read the overlap only: existing rows keep their latency and get missing fields via the upsert.
+          const lowerBound=previousWatermark?Math.max(cutoff,Number(timestampNs(previousWatermark)/1000000n)-overlapMs):cutoff;
+          checkpoint={anchor,offset:0,pageSize,retentionDays,firstSignature:canonical(first.data.map(normalize)),lowerBound,oldest:null,previousWatermark,completed:false};
         }
         const {anchor,firstSignature}=checkpoint;
         let {offset,oldest}=checkpoint,done=false;
@@ -92,8 +94,12 @@ export function createSync({db,resolver,retentionDays=90,pageSize=1000,maxPages=
           const data=offset===0?first:await resolver.querylog({older_than:anchor,offset,limit:pageSize});
           if(data.data.length>pageSize)throw new Error('O resolvedor DNS ignorou o limite de paginação.');
           const rows=data.data.map(normalize);
-          const pageOccurrences=new Map();
-          for(const row of rows){row.occurrence=(pageOccurrences.get(row.identity)??await db.stageOccurrences(row.identity))+1;pageOccurrences.set(row.identity,row.occurrence);oldest=oldest===null?row.timeMs:Math.min(oldest,row.timeMs);}
+          if(rows.length){
+            // One grouped read for every distinct identity in the page; the map adds
+            // earlier pages' staged counts and numbering within this page, in order.
+            const staged=await db.stageOccurrences([...new Set(rows.map(row=>row.identity))]),pageOccurrences=new Map();
+            for(const row of rows){row.occurrence=(pageOccurrences.get(row.identity)??staged.get(row.identity)??0)+1;pageOccurrences.set(row.identity,row.occurrence);oldest=oldest===null?row.timeMs:Math.min(oldest,row.timeMs);}
+          }
           offset+=rows.length;
           checkpoint={...checkpoint,offset,oldest,updatedAt:now().toISOString()};
           await db.stagePage(rows.filter(row=>row.timeMs>=lowerBound),checkpoint);
@@ -107,9 +113,19 @@ export function createSync({db,resolver,retentionDays=90,pageSize=1000,maxPages=
         if(checkpoint.previousWatermark&&oldest!==null&&oldest>Number(timestampNs(checkpoint.previousWatermark)/1000000n))historyGaps.push(`O histórico remoto já não cobre o intervalo após ${checkpoint.previousWatermark}; pode haver consultas perdidas durante a interrupção.`);
         const gaps=[...new Set(historyGaps)].slice(-20);
         state={...state,lastSuccess:now().toISOString(),lastError:null,complete:true,gaps,historyGaps:gaps,retentionDays,watermark:formatNs(timestampNs(anchor)-1n)};
-        await db.commitStage({...checkpoint,completed:true,updatedAt:now().toISOString()},state,cutoff,checkpoint.latencyBackfill?{latencyBackfill:{pending:false,completedAt:now().toISOString()}}:{});return;
+        await db.commitStage({...checkpoint,completed:true,updatedAt:now().toISOString()},state,cutoff);return;
       }
-    }catch(error){state={...state,complete:false,lastError:publicError(error),gaps:[...new Set([...(state.historyGaps??[]),'A última coleta não foi concluída; pode haver consultas ainda não importadas.'])]};await save();throw error;}finally{await metadata;await catalog;}
+    }catch(error){
+      state={...state,complete:false,lastError:publicError(error),gaps:[...new Set([...(state.historyGaps??[]),'A última coleta não foi concluída; pode haver consultas ainda não importadas.'])]};
+      // A failing status write must not hide the original collection error.
+      try{await save();}catch{}
+      throw error;
+    }finally{
+      // Drain helpers already started, including when the failure happened before
+      // they were awaited, so the next run cannot inherit background work.
+      if(metadata)await metadata;
+      if(catalog)await catalog;
+    }
   }
   return {status,run(){if(job)return job;job=collect().finally(()=>{job=null;});return job;},async close(){await job?.catch(()=>{});}};
 }

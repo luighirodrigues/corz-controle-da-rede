@@ -115,16 +115,21 @@ export function createRepository(postgres){
     return count;
   });
   const beginStage=()=>transaction(async client=>{await client.query('DELETE FROM sync_staging');await setState('syncCheckpoint',{offset:0,completed:false},client);});
-  const stageOccurrences=async identity=>Number((await query("SELECT COUNT(*) n FROM sync_staging WHERE payload ->> 'identity' = $1",[identity])).rows[0].n);
+  // Counts every identity of a page in one round-trip; an empty page must not query at all.
+  const stageOccurrences=async identities=>{
+    const unique=[...new Set(identities)];
+    if(unique.length===0)return new Map();
+    const {rows}=await query("SELECT payload ->> 'identity' identity,COUNT(*) n FROM sync_staging WHERE payload ->> 'identity' = ANY($1::text[]) GROUP BY 1",[unique]);
+    return new Map(rows.map(row=>[row.identity,Number(row.n)]));
+  };
   const stagePage=(rows,checkpoint)=>transaction(async client=>{await client.query('INSERT INTO sync_staging(payload) SELECT value FROM jsonb_array_elements($1::jsonb)',[JSON.stringify(rows)]);await setState('syncCheckpoint',checkpoint,client);});
   const stageColumns=`payload ->> 'identity',(payload ->> 'occurrence')::int,payload ->> 'preciseTime',(payload ->> 'timeMs')::bigint,payload ->> 'domain',payload ->> 'hostname',payload ->> 'client',payload ->> 'clientName',CASE WHEN (payload ->> 'blocked')::boolean THEN 1 ELSE 0 END,payload ->> 'reason',(payload ->> 'elapsedMs')::double precision,CASE WHEN payload ->> 'cached' IS NULL THEN NULL WHEN (payload ->> 'cached')::boolean THEN 1 ELSE 0 END,payload ->> 'upstream'`;
-  const commitStage=(checkpoint,syncState,cutoff=0,extraState={})=>transaction(async client=>{
+  const commitStage=(checkpoint,syncState,cutoff=0)=>transaction(async client=>{
     const inserted=await client.query(`INSERT INTO queries(${rowSelect}) SELECT ${stageColumns} FROM sync_staging WHERE (payload ->> 'timeMs')::bigint >= $1 ON CONFLICT (identity, occurrence) DO NOTHING RETURNING 1`,[cutoff]);
     await client.query(`UPDATE queries q SET elapsed_ms=COALESCE(q.elapsed_ms,(s.payload ->> 'elapsedMs')::double precision),cached=COALESCE(q.cached,CASE WHEN s.payload ->> 'cached' IS NULL THEN NULL WHEN (s.payload ->> 'cached')::boolean THEN 1 ELSE 0 END),upstream=COALESCE(q.upstream,s.payload ->> 'upstream') FROM sync_staging s WHERE (s.payload ->> 'timeMs')::bigint >= $1 AND q.identity=(s.payload ->> 'identity') AND q.occurrence=(s.payload ->> 'occurrence')::int AND ((s.payload ->> 'elapsedMs') IS NOT NULL OR (s.payload ->> 'cached') IS NOT NULL OR (s.payload ->> 'upstream') IS NOT NULL) AND (q.elapsed_ms IS NULL OR q.cached IS NULL OR q.upstream IS NULL)`,[cutoff]);
     await client.query('DELETE FROM sync_staging');
     await setState('syncCheckpoint',checkpoint,client);
     await setState('sync',syncState,client);
-    for(const [key,value] of Object.entries(extraState))await setState(key,value,client);
     return inserted.rowCount;
   });
   const retain=async cutoff=>{await query('DELETE FROM queries WHERE time_ms < $1',[cutoff]);await query('DELETE FROM sessions WHERE expires_at < $1',[Date.now()]);};
