@@ -8,6 +8,7 @@ export const permissions = Object.freeze({
     "sessions.read",
   ]),
   viewer: new Set(["network.read"]),
+  company_member: new Set(),
 });
 export const authorize = (capability) => (req, _res, next) =>
   permissions[req.user?.role]?.has(capability)

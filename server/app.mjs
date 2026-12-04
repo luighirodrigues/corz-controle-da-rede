@@ -4,9 +4,11 @@ import {
   createAuth,
   safeEqual,
 } from "./auth.mjs";
+import { authorize } from "./authorization.mjs";
 import { HttpError } from "./errors.mjs";
 import { USERNAME_UNIQUE_INDEX } from "./postgres.mjs";
 import { installAuthRoutes } from "./auth/routes.mjs";
+import { installCompanyRoutes } from "./companies/routes.mjs";
 import { randomUUID } from "node:crypto";
 import { validateHiddenDomains } from "./insights.mjs";
 
@@ -68,7 +70,8 @@ export function createApp({ config, db, resolver, sync, blocks }) {
   });
   const { audit } = installAuthRoutes(api, { auth, config, db });
   api.use(auth.requireUser);
-  api.get("/status", async (_req, res) => {
+  installCompanyRoutes(api, { auth, db, audit });
+  api.get("/status", authorize("network.read"), async (_req, res) => {
     let connection;
     if (resolver.connectionStatus) {
       resolver.refreshStatus();
@@ -97,25 +100,25 @@ export function createApp({ config, db, resolver, sync, blocks }) {
       retentionDays: config.retentionDays,
     });
   });
-  api.get("/clients", async (_req, res) =>
+  api.get("/clients", authorize("network.read"), async (_req, res) =>
     res.json({ items: await db.clients() }),
   );
-  api.get("/overview", async (req, res) =>
+  api.get("/overview", authorize("network.read"), async (req, res) =>
     res.json(await db.overview(req.query)),
   );
-  api.get("/insights", async (req, res) =>
+  api.get("/insights", authorize("network.read"), async (req, res) =>
     res.json(await db.insights(req.query)),
   );
-  api.get("/latency", async (req, res) =>
+  api.get("/latency", authorize("network.read"), async (req, res) =>
     res.json(await db.latency(req.query)),
   );
-  api.get("/client-activity", async (req, res) =>
+  api.get("/client-activity", authorize("network.read"), async (req, res) =>
     res.json(await db.clientActivity(req.query)),
   );
-  api.get("/client-day", async (req, res) =>
+  api.get("/client-day", authorize("network.read"), async (req, res) =>
     res.json(await db.clientDay(req.query)),
   );
-  api.get("/hidden-domains", async (_req, res) =>
+  api.get("/hidden-domains", authorize("network.read"), async (_req, res) =>
     res.json({ items: await db.hiddenDomains() }),
   );
   api.put("/hidden-domains", auth.requireAdmin, async (req, res) => {
@@ -129,7 +132,7 @@ export function createApp({ config, db, resolver, sync, blocks }) {
     await audit(req, "client.alias");
     res.json(result);
   });
-  api.get("/domains", async (req, res) => {
+  api.get("/domains", authorize("network.read"), async (req, res) => {
     const result = await db.domains(req.query);
     const rules = await db.getState("rulesCache", []);
     const simple = blocks.cachedDomains?.(rules) ?? new Set();
@@ -141,7 +144,7 @@ export function createApp({ config, db, resolver, sync, blocks }) {
     }));
     res.json(result);
   });
-  api.get("/site-clients", async (req, res) => {
+  api.get("/site-clients", authorize("network.read"), async (req, res) => {
     const result = await db.siteClients(req.query);
     const rules = await db.getState("rulesCache", []);
     const simple = blocks.cachedDomains?.(rules) ?? new Set();
@@ -157,7 +160,9 @@ export function createApp({ config, db, resolver, sync, blocks }) {
     await sync.run();
     res.json({ ok: true });
   });
-  api.get("/blocks", async (_req, res) => res.json(await blocks.list()));
+  api.get("/blocks", authorize("network.read"), async (_req, res) =>
+    res.json(await blocks.list()),
+  );
   api.post("/blocks", auth.requireAdmin, async (req, res) => {
     const result = await blocks.add(req.body?.domain, req.user);
     await audit(req, "rule.add");

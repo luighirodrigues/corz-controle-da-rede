@@ -343,6 +343,19 @@ test("long common passwords are rejected and legacy hashes remain verifiable", a
       password: "Password123456789!",
     }),
   );
+  assert.equal(
+    validateUser(
+      { name: "Company Member", username: "cm.user", role: "company_member" },
+      { passwordRequired: false },
+    ).role,
+    "company_member",
+  );
+  assert.throws(() =>
+    validateUser(
+      { name: "Invalid Role", username: "bad.role", role: "owner" },
+      { passwordRequired: false },
+    ),
+  );
   const { verifyPassword } = await import("../server/auth.mjs");
   assert.equal(await verifyPassword(password, await hashPassword(password)), true);
 });

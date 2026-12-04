@@ -145,6 +145,51 @@ export function installAuthRoutes(api, { auth, config, db }) {
   };
   const lockUser = (client, id) =>
     client.query("SELECT * FROM users WHERE id=$1 FOR UPDATE", [id]);
+  const hasActiveCompanyMembership = async (client, id) => {
+    const { rows } = await client.query(
+      `SELECT m.company_id
+       FROM company_memberships m
+       JOIN companies c ON c.id = m.company_id
+       WHERE m.user_id=$1 AND c.active=true
+       FOR SHARE`,
+      [id],
+    );
+    return rows.length > 0;
+  };
+  const parseCompanyInviteScope = (body) => {
+    const hasCompanyId =
+      body?.companyId !== undefined &&
+      body?.companyId !== null &&
+      body?.companyId !== "";
+    const hasCompanyRole =
+      body?.companyRole !== undefined &&
+      body?.companyRole !== null &&
+      body?.companyRole !== "";
+    if (body?.role !== "company_member") {
+      if (hasCompanyId || hasCompanyRole) {
+        throw badRequest("Escopo de empresa só se aplica a membros de empresa.");
+      }
+      return null;
+    }
+    let companyId;
+    if (typeof body.companyId === "number") {
+      companyId = body.companyId;
+    } else if (
+      typeof body.companyId === "string" &&
+      /^[0-9]+$/.test(body.companyId)
+    ) {
+      companyId = Number(body.companyId);
+    } else {
+      throw badRequest("Informe uma empresa ativa válida.");
+    }
+    if (!Number.isSafeInteger(companyId) || companyId < 1 || companyId > 2147483647) {
+      throw badRequest("Informe uma empresa ativa válida.");
+    }
+    if (!["viewer", "operator"].includes(body.companyRole)) {
+      throw badRequest("Informe o perfil na empresa (viewer ou operator).");
+    }
+    return { companyId, companyRole: body.companyRole };
+  };
   // Mutating user routes bind the id to an integer column. Reject malformed and
   // out-of-range values before the driver turns them into a 22P02 database
   // error; the historical response for an unknown id remains 401.
@@ -297,20 +342,31 @@ export function installAuthRoutes(api, { auth, config, db }) {
     const challenge = await challenges.get(req.body?.token, "invite");
     await budget(req, "activation", challenge.user_id);
     const row = await user(challenge.user_id);
-    const data = validateUser({ ...row, password: req.body?.password });
+    const data = validateUser({
+      name: row.name,
+      username: row.username,
+      role: row.role,
+      password: req.body?.password,
+    });
     const hash = await hashPassword(data.password);
     const outcome = await db.transaction(async (client) => {
       await lockUser(client, row.id);
+      const current = await user(row.id, client);
+      if (
+        current.role === "company_member" &&
+        !(await hasActiveCompanyMembership(client, current.id))
+      )
+        throw invalid();
       const fresh = await challenges.get(req.body.token, "invite", client);
       await challenges.consume(fresh, client);
-      await revoke(row.id, client);
+      await revoke(current.id, client);
       const {
         rows: [updated],
       } = await client.query(
         "UPDATE users SET password_hash=$1,status=$2,mfa_secret=NULL,mfa_step=-1 WHERE id=$3 RETURNING *",
-        [hash, row.mfa_enabled ? "pending" : "active", row.id],
+        [hash, current.mfa_enabled ? "pending" : "active", current.id],
       );
-      return row.mfa_enabled
+      return current.mfa_enabled
         ? { enrollment: await enroll(updated, "enroll", client) }
         : { current: updated };
     });
@@ -331,6 +387,12 @@ export function installAuthRoutes(api, { auth, config, db }) {
     let codes;
     const row = await db.transaction(async (client) => {
       await lockUser(client, challenge.user_id);
+      const current = await user(challenge.user_id, client);
+      if (
+        current.role === "company_member" &&
+        !(await hasActiveCompanyMembership(client, current.id))
+      )
+        throw invalid();
       const fresh = await challenges.get(
         req.body.challengeToken,
         "enroll",
@@ -694,23 +756,76 @@ export function installAuthRoutes(api, { auth, config, db }) {
     const data = validateUser(req.body, { passwordRequired: false });
     if (data.password)
       throw badRequest("Use convite, sem senha definida pelo administrador.");
-    const {
-      rows: [row],
-    } = await db.query(
-      "INSERT INTO users(name,username,password_hash,role,created_at) VALUES($1,$2,$3,$4,$5) RETURNING *",
-      [data.name, data.username, "pending", data.role, new Date().toISOString()],
-    );
-    await audit(req, "account.created", "success", row.id);
+    const scope = parseCompanyInviteScope({ ...req.body, role: data.role });
+    const result = await db.transaction(async (client) => {
+      if (scope) {
+        const {
+          rows: [company],
+        } = await client.query(
+          "SELECT id, active FROM companies WHERE id=$1 FOR SHARE",
+          [scope.companyId],
+        );
+        if (!company) throw new HttpError(404, "Empresa não encontrada.");
+        if (!company.active)
+          throw badRequest("Selecione uma empresa ativa.");
+      }
+      const {
+        rows: [row],
+      } = await client.query(
+        "INSERT INTO users(name,username,password_hash,role,created_at) VALUES($1,$2,$3,$4,$5) RETURNING *",
+        [data.name, data.username, "pending", data.role, new Date().toISOString()],
+      );
+      if (scope) {
+        await client.query(
+          "INSERT INTO company_memberships(company_id,user_id,role) VALUES($1,$2,$3)",
+          [scope.companyId, row.id, scope.companyRole],
+        );
+      }
+      const inviteToken = await challenges.issue(
+        row,
+        "invite",
+        null,
+        30 * 60000,
+        client,
+      );
+      await audit(req, "account.created", "success", row.id, client);
+      return { row, token: inviteToken };
+    });
+    await limits.hit("token:invite", result.row.id);
     res
       .status(201)
-      .json({ user: publicUser(row), token: await issueToken(row, "invite") });
+      .json({ user: publicUser(result.row), token: result.token });
   });
   api.post("/users/:id/invite", ...guard, async (req, res) => {
-    const row = await user(userId(req.params.id));
-    if (row.status !== "pending") throw badRequest("Conta já ativada.");
-    const token = await issueToken(row, "invite");
-    await audit(req, "invite.issued", "success", row.id);
-    res.json({ token });
+    const id = userId(req.params.id);
+    await limits.check("token:invite", id, 10);
+    await limits.hit("token:invite", id);
+    const inviteToken = await db.transaction(async (client) => {
+      const {
+        rows: [row],
+      } = await lockUser(client, id);
+      if (!row) throw invalid();
+      if (row.status !== "pending") throw badRequest("Conta já ativada.");
+      if (
+        row.role === "company_member" &&
+        !(await hasActiveCompanyMembership(client, row.id))
+      )
+        throw new HttpError(409, "Conta sem vínculo com empresa ativa.");
+      await client.query(
+        "DELETE FROM auth_challenges WHERE user_id=$1 AND purpose='invite'",
+        [row.id],
+      );
+      const tokenValue = await challenges.issue(
+        row,
+        "invite",
+        null,
+        30 * 60000,
+        client,
+      );
+      await audit(req, "invite.issued", "success", row.id, client);
+      return tokenValue;
+    });
+    res.json({ token: inviteToken });
   });
   api.post("/users/:id/reset", ...guard, async (req, res) => {
     const row = await user(userId(req.params.id));
@@ -749,6 +864,11 @@ export function installAuthRoutes(api, { auth, config, db }) {
       )
         throw badRequest("Estado inválido.");
       await lastAdmin(client, current, data.role, status);
+      if (current.role === "company_member" && data.role !== "company_member") {
+        await client.query("DELETE FROM company_memberships WHERE user_id=$1", [
+          current.id,
+        ]);
+      }
       await client.query(
         "UPDATE users SET name=$1,username=$2,role=$3,status=$4 WHERE id=$5",
         [data.name, data.username, data.role, status, current.id],

@@ -80,7 +80,7 @@ export function validateUser(body, { passwordRequired = true } = {}) {
     throw badRequest(
       "Informe nome e login válidos (3 a 64 caracteres no login).",
     );
-  if (!["admin", "viewer"].includes(body.role))
+  if (!["admin", "viewer", "company_member"].includes(body.role))
     throw badRequest("Perfil inválido.");
   const password = body.password;
   if (
