@@ -28,12 +28,6 @@ function fixtureDatabaseUrl(env = process.env) {
   return validateDatabaseUrl(env.SECURITY_TEST_DATABASE_URL);
 }
 
-function urlWithSchema(baseUrl, schema) {
-  const url = new URL(baseUrl);
-  url.searchParams.set("options", `-c search_path=${schema}`);
-  return url.toString();
-}
-
 const port = Number(process.env.SECURITY_TEST_PORT ?? 3187);
 const baseUrl = fixtureDatabaseUrl();
 // A fixed private schema makes the fixture self-healing: a previous run that was
@@ -110,7 +104,8 @@ try {
       cookieSecure: false,
       mfaKey: randomBytes(32).toString("base64"),
       setupToken: "browser-fixture-install-token",
-      databaseUrl: urlWithSchema(baseUrl, schema),
+      databaseUrl: baseUrl,
+      databaseOptions: `-c search_path=${schema}`,
       resolverUrl: `http://127.0.0.1:${source.address().port}`,
       resolverUsername: "fixture",
       resolverPassword: "fixture",
