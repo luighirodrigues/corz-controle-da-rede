@@ -98,6 +98,30 @@ test("self deletion and last active administrator remain protected", async (t) =
   );
 });
 
+test("malformed and out-of-range user ids keep the historical 401", async (t) => {
+  const { request } = await fixture(t);
+  await activate(request);
+  const mutations = (id) => [
+    [`/users/${id}/invite`, {}, "POST"],
+    [`/users/${id}/reset`, {}, "POST"],
+    [`/users/${id}/revoke`, {}, "POST"],
+    [
+      `/users/${id}`,
+      { name: "Valid Name", username: "valid", role: "viewer" },
+      "PATCH",
+    ],
+  ];
+  for (const id of ["abc", "1.5", "-1", "0", "2147483648", "99999999999999999999"])
+    for (const [path, body, method] of mutations(id))
+      assert.equal(
+        (await request(path, body, method)).status,
+        401,
+        `${method} ${path} must stay 401`,
+      );
+  assert.equal((await request("/users/999999", {}, "DELETE")).status, 401);
+  assert.equal((await request("/users/abc", {}, "DELETE")).status, 401);
+});
+
 test("invitation creates password-only account and preserves viewer permissions", async (t) => {
   const { request } = await fixture(t);
   await activate(request);
@@ -175,6 +199,99 @@ test("role change revokes existing sessions atomically", async (t) => {
     ).rows[0].n,
     0,
   );
+});
+
+test("change-mfa reissues enrollment and invalidates the previous session and secret", async (t) => {
+  const { request, db } = await fixture(t);
+  const account = await activate(request);
+  const changed = await request("/auth/change-mfa", {});
+  assert.equal(changed.status, 200);
+  assert.equal(changed.data.mfaRequired, true);
+  assert.notEqual(changed.data.secret, account.secret);
+  assert.equal((await request("/overview")).status, 401);
+  const pending = (
+    await db.query("SELECT status,mfa_enabled,mfa_secret FROM users WHERE id=1")
+  ).rows[0];
+  assert.equal(pending.status, "pending");
+  assert.equal(pending.mfa_enabled, 1);
+  assert.equal(pending.mfa_secret, null);
+  const enrolled = await request("/auth/enroll", {
+    challengeToken: changed.data.challengeToken,
+    code: await generate({ secret: changed.data.secret }),
+  });
+  assert.equal(enrolled.status, 200);
+  assert.equal(enrolled.data.user.id, 1);
+  assert.equal(enrolled.data.recoveryCodes.length, 10);
+  assert.equal((await request("/overview")).status, 200);
+  assert.equal(
+    (
+      await request("/auth/enroll", {
+        challengeToken: changed.data.challengeToken,
+        code: await generate({ secret: changed.data.secret }),
+      })
+    ).status,
+    401,
+  );
+});
+
+test("change-password rotates the hash and revokes every session", async (t) => {
+  const { request, db } = await fixture(t);
+  await activate(request);
+  const before = (
+    await db.query("SELECT password_hash FROM users WHERE id=1")
+  ).rows[0].password_hash;
+  const replacement = "replacement fixture password 7712";
+  assert.equal(
+    (await request("/auth/change-password", { password: replacement })).status,
+    200,
+  );
+  const after = (await db.query("SELECT password_hash FROM users WHERE id=1"))
+    .rows[0].password_hash;
+  assert.notEqual(after, before);
+  assert.equal((await request("/overview")).status, 401);
+  assert.equal(
+    (await db.query("SELECT COUNT(*)::int n FROM sessions")).rows[0].n,
+    0,
+  );
+  assert.equal(
+    (await request("/login", { username: "admin", password })).status,
+    401,
+  );
+  const login = await request("/login", {
+    username: "admin",
+    password: replacement,
+  });
+  assert.equal(login.status, 200);
+  assert.equal(login.data.mfaRequired, true);
+});
+
+test("logout-all revokes every session of the account", async (t) => {
+  const { request, db } = await fixture(t);
+  const account = await activate(request);
+  await db.query("UPDATE users SET mfa_step=-1");
+  const login = await request("/login", { username: "admin", password });
+  assert.equal(login.status, 200);
+  assert.equal(
+    (
+      await request("/auth/verify", {
+        challengeToken: login.data.challengeToken,
+        code: await generate({ secret: account.secret }),
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (await db.query("SELECT COUNT(*)::int n FROM sessions WHERE user_id=1"))
+      .rows[0].n,
+    2,
+  );
+  assert.equal((await request("/auth/logout-all", {})).status, 200);
+  assert.equal(
+    (await db.query("SELECT COUNT(*)::int n FROM sessions WHERE user_id=1"))
+      .rows[0].n,
+    0,
+  );
+  assert.equal((await request("/overview")).status, 401);
 });
 
 test("five password failures persist and canonical login variants share account budget", async (t) => {

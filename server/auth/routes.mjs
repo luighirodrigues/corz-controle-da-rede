@@ -144,7 +144,16 @@ export function installAuthRoutes(api, { auth, config, db }) {
     return challenges.issue(row, purpose, null, 30 * 60000);
   };
   const lockUser = (client, id) =>
-    client.query("SELECT id FROM users WHERE id=$1 FOR UPDATE", [id]);
+    client.query("SELECT * FROM users WHERE id=$1 FOR UPDATE", [id]);
+  // Mutating user routes bind the id to an integer column. Reject malformed and
+  // out-of-range values before the driver turns them into a 22P02 database
+  // error; the historical response for an unknown id remains 401.
+  const userId = (value) => {
+    if (typeof value !== "string" || !/^[0-9]+$/.test(value)) throw invalid();
+    const id = Number(value);
+    if (!Number.isSafeInteger(id) || id < 1 || id > 2147483647) throw invalid();
+    return id;
+  };
   api.get("/session", async (req, res) =>
     res.json(await auth.session(req)),
   );
@@ -620,13 +629,22 @@ export function installAuthRoutes(api, { auth, config, db }) {
       if (!(await user(req.user.id)).mfa_enabled)
         throw badRequest("MFA não está ativado.");
       const result = await db.transaction(async (client) => {
-        await lockUser(client, req.user.id);
-        await revoke(req.user.id, client);
+        const {
+          rows: [locked],
+        } = await lockUser(client, req.user.id);
+        if (!locked) throw invalid();
+        // Revalidate the account and requesting session against the row just
+        // locked: a concurrent disable or revocation that committed while this
+        // request waited must not be overwritten, and no challenge may escape.
+        const current = await currentSession(req, locked, client);
+        if (!current.mfa_enabled || !current.mfa_secret)
+          throw badRequest("MFA não está ativado.");
+        await revoke(current.id, client);
         const {
           rows: [pending],
         } = await client.query(
           "UPDATE users SET status='pending',mfa_secret=NULL,mfa_step=-1 WHERE id=$1 RETURNING *",
-          [req.user.id],
+          [current.id],
         );
         return enroll(pending, "enroll", client);
       });
@@ -688,20 +706,20 @@ export function installAuthRoutes(api, { auth, config, db }) {
       .json({ user: publicUser(row), token: await issueToken(row, "invite") });
   });
   api.post("/users/:id/invite", ...guard, async (req, res) => {
-    const row = await user(Number(req.params.id));
+    const row = await user(userId(req.params.id));
     if (row.status !== "pending") throw badRequest("Conta já ativada.");
     const token = await issueToken(row, "invite");
     await audit(req, "invite.issued", "success", row.id);
     res.json({ token });
   });
   api.post("/users/:id/reset", ...guard, async (req, res) => {
-    const row = await user(Number(req.params.id));
+    const row = await user(userId(req.params.id));
     const token = await issueToken(row, "reset");
     await audit(req, "reset.issued", "success", row.id);
     res.json({ token });
   });
   api.post("/users/:id/revoke", ...guard, async (req, res) => {
-    const row = await user(Number(req.params.id));
+    const row = await user(userId(req.params.id));
     await revoke(row.id);
     await audit(req, "session.revoked", "success", row.id);
     res.json({ ok: true });
@@ -719,7 +737,7 @@ export function installAuthRoutes(api, { auth, config, db }) {
       const {
         rows: [current],
       } = await client.query("SELECT * FROM users WHERE id=$1 FOR UPDATE", [
-        Number(req.params.id),
+        userId(req.params.id),
       ]);
       if (!current) throw invalid();
       const status = req.body.status ?? current.status;
@@ -748,7 +766,7 @@ export function installAuthRoutes(api, { auth, config, db }) {
       const {
         rows: [row],
       } = await client.query("SELECT * FROM users WHERE id=$1 FOR UPDATE", [
-        Number(req.params.id),
+        userId(req.params.id),
       ]);
       if (!row) throw invalid();
       if (row.id === req.user.id)

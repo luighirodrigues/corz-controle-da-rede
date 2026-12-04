@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { fixture, password } from "./auth-fixture.mjs";
+import { fixture, activate, password } from "./auth-fixture.mjs";
 import { createAuth } from "../server/auth.mjs";
 import { bootstrapAdmin } from "../scripts/bootstrap-admin.mjs";
 import { createTestDatabase } from "./postgres-fixture.mjs";
@@ -12,6 +12,24 @@ const setup = (request, username = "admin") =>
     password,
     token: "fixture-setup-token-long-enough",
   });
+
+// Polls the real lock manager instead of sleeping: the test only proceeds once
+// the authenticated change-mfa transaction is demonstrably waiting on the row
+// lock held by the fixture connection.
+const waitForLockWait = async (db, txid) => {
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const {
+      rows: [{ n }],
+    } = await db.query(
+      "SELECT COUNT(*)::int n FROM pg_locks WHERE locktype='transactionid' AND transactionid::text=$1 AND NOT granted",
+      [txid],
+    );
+    if (n) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error("change-mfa did not reach the user row lock");
+};
 
 test("concurrent setup creates exactly one first administrator", async (t) => {
   const { request, db } = await fixture(t);
@@ -179,6 +197,59 @@ test("a session is never issued against a revoked auth_version", async (t) => {
     (await db.query("SELECT COUNT(*)::int n FROM sessions")).rows[0].n,
     0,
   );
+});
+
+test("concurrent disable aborts change-mfa without issuing an enrollment challenge", async (t) => {
+  const { request, db } = await fixture(t);
+  await activate(request);
+  const holder = await db.pool.connect();
+  let committed = false;
+  try {
+    await holder.query("BEGIN");
+    await holder.query("SELECT id FROM users WHERE id=1 FOR UPDATE");
+    const {
+      rows: [{ transactionid: txid }],
+    } = await holder.query(
+      "SELECT transactionid::text AS transactionid FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='transactionid'",
+    );
+    const pending = request("/auth/change-mfa", {});
+    await waitForLockWait(db, txid);
+    const {
+      rows: [{ auth_version: disabledVersion }],
+    } = await holder.query(
+      "UPDATE users SET status='disabled',auth_version=auth_version+1 WHERE id=1 RETURNING auth_version",
+    );
+    await holder.query("DELETE FROM sessions WHERE user_id=1");
+    await holder.query("COMMIT");
+    committed = true;
+    const response = await pending;
+    assert.equal(response.status, 401);
+    const row = (
+      await db.query(
+        "SELECT status,auth_version,mfa_enabled,mfa_secret FROM users WHERE id=1",
+      )
+    ).rows[0];
+    assert.equal(row.status, "disabled");
+    assert.equal(row.auth_version, disabledVersion);
+    assert.equal(row.mfa_enabled, 1);
+    assert.ok(row.mfa_secret);
+    assert.equal(
+      (
+        await db.query(
+          "SELECT COUNT(*)::int n FROM auth_challenges WHERE user_id=1 AND purpose='enroll'",
+        )
+      ).rows[0].n,
+      0,
+    );
+    assert.equal(
+      (await db.query("SELECT COUNT(*)::int n FROM sessions WHERE user_id=1"))
+        .rows[0].n,
+      0,
+    );
+  } finally {
+    if (!committed) await holder.query("ROLLBACK").catch(() => {});
+    holder.release();
+  }
 });
 
 test("concurrent revocation and issuance never leave a usable session", async (t) => {
