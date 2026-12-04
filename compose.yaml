@@ -9,6 +9,18 @@ services:
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |
+        for entry in \
+          "postgres_ca:POSTGRES_CA_HOST_FILE" \
+          "postgres_cert:POSTGRES_CERT_HOST_FILE" \
+          "postgres_key:POSTGRES_KEY_HOST_FILE"; do
+          secret=$${entry%%:*}
+          variable=$${entry#*:}
+          file=/run/secrets/$$secret
+          if [ ! -f "$$file" ] || [ ! -s "$$file" ] || [ ! -r "$$file" ]; then
+            echo "postgres-tls: segredo TLS ausente, vazio ou ilegível; verifique $$variable" >&2
+            exit 1
+          fi
+        done
         install -d -m 700 -o postgres -g postgres /tls/private
         install -m 644 -o postgres -g postgres /run/secrets/postgres_ca /tls/private/ca.crt
         install -m 644 -o postgres -g postgres /run/secrets/postgres_cert /tls/private/server.crt
@@ -22,6 +34,12 @@ services:
     security_opt: [no-new-privileges:true]
     pids_limit: 16
     mem_limit: 64m
+    # A imagem postgres declara VOLUME /var/lib/postgresql/data. Sem um mount
+    # explícito, cada criação deste serviço one-shot deixaria um volume anônimo
+    # órfão. O tmpfs cobre o caminho apenas aqui; o serviço postgres mantém o
+    # volume nomeado corz-postgres.
+    tmpfs:
+      - /var/lib/postgresql/data:rw,noexec,nosuid,size=1m,mode=700
     volumes:
       - corz-postgres-tls:/tls
     secrets: [postgres_ca,postgres_cert,postgres_key]
