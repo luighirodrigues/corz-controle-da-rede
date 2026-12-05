@@ -13,24 +13,44 @@ export function postgresFromPool(pool, { logger = console } = {}) {
   pool.on("error", () => logger?.error?.("Conexão ociosa do PostgreSQL foi encerrada."));
   let closing;
   const query = (text, params) => pool.query(text, params);
-  const transaction = async (callback) => {
+  const withSession = async (callback) => {
     const client = await pool.connect();
+    let broken = false;
+    const onError = () => {
+      broken = true;
+    };
+    client.on("error", onError);
+    const session = {
+      query: (text, params) => client.query(text, params),
+      transaction: async (txCallback) => {
+        await client.query("BEGIN");
+        try {
+          const result = await txCallback(client);
+          await client.query("COMMIT");
+          return result;
+        } catch (error) {
+          try {
+            await client.query("ROLLBACK");
+          } catch {
+            broken = true;
+          }
+          throw error;
+        }
+      },
+      destroy: () => {
+        broken = true;
+      },
+    };
     try {
-      await client.query("BEGIN");
-      const result = await callback(client);
-      await client.query("COMMIT");
-      return result;
-    } catch (error) {
-      try {
-        await client.query("ROLLBACK");
-      } catch {}
-      throw error;
+      return await callback(session);
     } finally {
-      client.release();
+      client.off("error", onError);
+      client.release(broken);
     }
   };
+  const transaction = (callback) => withSession((session) => session.transaction(callback));
   const close = () => (closing ??= pool.end());
-  return { query, transaction, close };
+  return { query, transaction, withSession, close };
 }
 
 export function createPostgres({

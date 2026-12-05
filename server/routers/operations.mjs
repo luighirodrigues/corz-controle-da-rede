@@ -1,7 +1,6 @@
 import { HttpError } from "../errors.mjs";
 import {
   parsePositiveId,
-  resolveCompanyScope,
   resolveRouterScope,
 } from "../companies/scope.mjs";
 import {
@@ -10,6 +9,7 @@ import {
   ipInAnyCidr,
   mapSanitizedError,
   normalizeWanComparable,
+  parseIpAddress,
   sanitizePreviousDmzState,
   sanitizeRouterLanNetworks,
   sanitizeRouterWanTargets,
@@ -20,6 +20,10 @@ import {
 } from "./operation-validation.mjs";
 
 const DEFAULT_OPERATION_TIMEOUT_MS = 15000;
+// Schema-scoped 2-int4 advisory-lock namespaces (disjoint from 1-arg hashtext locks):
+// RESERVE serializes short Phase 1 checks; LIVE guards operation lifetime in PG.
+const ROUTER_OPERATION_RESERVE_LOCK_PREFIX = "corz:router-op:reserve:";
+const ROUTER_OPERATION_LIVE_LOCK_PREFIX = "corz:router-op:live:";
 
 async function resolveScopeWithHooks(
   executor,
@@ -155,90 +159,108 @@ function validateReadStateAgainstRequest({
   lanNetworks,
   wanTargets,
 }) {
-  if (!state || typeof state !== "object") return { previousDmz: null };
+  if (type !== "port_forward" && type !== "dmz") {
+    return { previousDmz: null };
+  }
+  if (!state || typeof state !== "object") {
+    return { failure: mapSanitizedError({ code: "TOPOLOGY_MISMATCH" }) };
+  }
+  if (!Array.isArray(state.lanNetworks)) {
+    return { failure: mapSanitizedError({ code: "TOPOLOGY_MISMATCH" }) };
+  }
+  const reportedLans = sanitizeRouterLanNetworks(state.lanNetworks);
+  if (
+    reportedLans.length === 0 ||
+    !ipInAnyCidr(parameters.internalIp, reportedLans) ||
+    !lanNetworks.every((cidr) => reportedLans.includes(cidr))
+  ) {
+    return { failure: mapSanitizedError({ code: "TOPOLOGY_MISMATCH" }) };
+  }
 
-  if (type === "port_forward" || type === "dmz") {
-    if (Array.isArray(state.lanNetworks)) {
-      const reportedLans = sanitizeRouterLanNetworks(state.lanNetworks);
-      if (
-        reportedLans.length === 0 ||
-        !ipInAnyCidr(parameters.internalIp, reportedLans) ||
-        !lanNetworks.every((cidr) => reportedLans.includes(cidr))
-      ) {
-        return {
-          failure: mapSanitizedError({ code: "TOPOLOGY_MISMATCH" }),
-        };
-      }
-    }
-    if (Array.isArray(state.wanTargets)) {
-      const reportedWans = sanitizeRouterWanTargets(state.wanTargets);
-      if (
-        !reportedWans.includes(effectiveWan) ||
-        !wanTargets.every((wan) => reportedWans.includes(wan))
-      ) {
-        return {
-          failure: mapSanitizedError({ code: "TOPOLOGY_MISMATCH" }),
-        };
-      }
-    }
+  if (!Array.isArray(state.wanTargets)) {
+    return { failure: mapSanitizedError({ code: "TOPOLOGY_MISMATCH" }) };
+  }
+  const reportedWans = sanitizeRouterWanTargets(state.wanTargets);
+  if (
+    reportedWans.length === 0 ||
+    !reportedWans.includes(effectiveWan) ||
+    !wanTargets.every((wan) => reportedWans.includes(wan))
+  ) {
+    return { failure: mapSanitizedError({ code: "TOPOLOGY_MISMATCH" }) };
   }
 
   if (type === "port_forward") {
-    if (Array.isArray(state.portForwards)) {
-      const hasConflict = state.portForwards.some((rule) => {
-        if (!rule || typeof rule !== "object") return false;
-        const proto = String(rule.protocol ?? "").trim().toLowerCase();
-        const protoMatches =
-          proto === parameters.protocol || WILDCARD_PROTOCOLS.has(proto);
-        if (!protoMatches) return false;
+    if (!Array.isArray(state.portForwards)) {
+      return { failure: mapSanitizedError({ code: "PRECONDITION_FAILED" }) };
+    }
+    const dmzForWan = selectDmzEntry(state.dmz, effectiveWan);
+    if (
+      state.portForwardPrecedenceVerified === false ||
+      state.dmzPrecedence === "dmz_first" ||
+      dmzForWan?.blocksPortForwards === true
+    ) {
+      return { failure: mapSanitizedError({ code: "RULE_CONFLICT" }) };
+    }
+    const hasConflict = state.portForwards.some((rule) => {
+      if (!rule || typeof rule !== "object") return true;
+      if (rule.enabled === false) return false;
+      const ruleWan = normalizeWanComparable(rule.wan);
+      const sameWan = !ruleWan || !effectiveWan || ruleWan === effectiveWan;
+      if (!sameWan) return false;
+      if (rule.conflict === true) return true;
 
-        const extPort = Number(rule.externalPort);
-        const rangeStart = Number(rule.externalPortStart);
-        const rangeEnd = Number(rule.externalPortEnd);
-        const portMatches =
-          extPort === parameters.externalPort ||
-          (Number.isInteger(rangeStart) &&
-            Number.isInteger(rangeEnd) &&
-            parameters.externalPort >= rangeStart &&
-            parameters.externalPort <= rangeEnd);
-        if (!portMatches) return false;
+      const proto = String(rule.protocol ?? "").trim().toLowerCase();
+      const protoMatches =
+        proto === parameters.protocol ||
+        WILDCARD_PROTOCOLS.has(proto) ||
+        proto === "" ||
+        proto === "*" ||
+        proto === "unknown";
+      if (!protoMatches) return false;
 
-        const ruleWan = normalizeWanComparable(rule.wan);
-        return !ruleWan || !effectiveWan || ruleWan === effectiveWan;
-      });
-      if (hasConflict) {
-        return {
-          failure: mapSanitizedError({ code: "RULE_CONFLICT" }),
-        };
-      }
+      if (rule.allPorts === true) return true;
+      const extPort = Number(rule.externalPort);
+      const rangeStart = Number(rule.externalPortStart);
+      const rangeEnd = Number(rule.externalPortEnd);
+      return (
+        extPort === parameters.externalPort ||
+        (Number.isInteger(rangeStart) &&
+          Number.isInteger(rangeEnd) &&
+          parameters.externalPort >= rangeStart &&
+          parameters.externalPort <= rangeEnd)
+      );
+    });
+    if (hasConflict) {
+      return { failure: mapSanitizedError({ code: "RULE_CONFLICT" }) };
     }
     return { previousDmz: null };
   }
 
-  if (type === "dmz") {
-    const dmz = selectDmzEntry(state.dmz, effectiveWan);
-    if (dmz) {
-      const dmzWan = normalizeWanComparable(dmz.wan);
-      const sameWan = !dmzWan || !effectiveWan || dmzWan === effectiveWan;
-      if (
-        dmz.conflict === true ||
-        (dmz.enabled &&
-          sameWan &&
-          dmz.internalIp &&
-          dmz.internalIp !== parameters.internalIp &&
-          dmz.allowOverwrite !== true)
-      ) {
-        return {
-          failure: mapSanitizedError({ code: "DMZ_CONFLICT" }),
-        };
-      }
-    }
-    return {
-      previousDmz: sanitizePreviousDmzState(dmz, effectiveWan),
-    };
+  // type === "dmz"
+  if (state.dmz === undefined || state.dmz === null || typeof state.dmz !== "object") {
+    return { failure: mapSanitizedError({ code: "PRECONDITION_FAILED" }) };
   }
-
-  return { previousDmz: null };
+  const dmz = selectDmzEntry(state.dmz, effectiveWan);
+  if (dmz) {
+    const dmzWan = normalizeWanComparable(dmz.wan);
+    const sameWan = !dmzWan || !effectiveWan || dmzWan === effectiveWan;
+    const existingIp =
+      typeof dmz.internalIp === "string"
+        ? parseIpAddress(dmz.internalIp)?.normalized ?? dmz.internalIp.trim()
+        : null;
+    if (
+      dmz.conflict === true ||
+      (dmz.enabled &&
+        sameWan &&
+        (!existingIp || existingIp !== parameters.internalIp) &&
+        dmz.allowOverwrite !== true)
+    ) {
+      return { failure: mapSanitizedError({ code: "DMZ_CONFLICT" }) };
+    }
+  }
+  return {
+    previousDmz: sanitizePreviousDmzState(dmz, effectiveWan),
+  };
 }
 
 function buildExecutionParameters(type, parameters, effectiveWan) {
@@ -247,6 +269,95 @@ function buildExecutionParameters(type, parameters, effectiveWan) {
     ...parameters,
     ...(effectiveWan ? { wan: effectiveWan } : {}),
   };
+}
+
+async function runWithSession(db, callback) {
+  if (typeof db.withSession === "function") {
+    return db.withSession(callback);
+  }
+  if (typeof db.pool?.connect === "function") {
+    const client = await db.pool.connect();
+    let broken = false;
+    const onError = () => {
+      broken = true;
+    };
+    client.on("error", onError);
+    const session = {
+      query: (text, params) => client.query(text, params),
+      transaction: async (txCallback) => {
+        await client.query("BEGIN");
+        try {
+          const result = await txCallback(client);
+          await client.query("COMMIT");
+          return result;
+        } catch (error) {
+          try {
+            await client.query("ROLLBACK");
+          } catch {
+            broken = true;
+          }
+          throw error;
+        }
+      },
+      destroy: () => {
+        broken = true;
+      },
+    };
+    try {
+      return await callback(session);
+    } finally {
+      client.off("error", onError);
+      client.release(broken);
+    }
+  }
+  throw new Error("Interface PostgreSQL inválida para sessões de operações.");
+}
+
+async function tryAcquireRouterLiveLock(executor, session, routerId) {
+  try {
+    const {
+      rows: [row],
+    } = await executor.query(
+      "SELECT pg_try_advisory_lock(hashtext($1 || current_schema()), $2) AS acquired",
+      [ROUTER_OPERATION_LIVE_LOCK_PREFIX, routerId],
+    );
+    return Boolean(row?.acquired);
+  } catch (error) {
+    session.destroy();
+    throw error;
+  }
+}
+
+async function releaseRouterLiveLock(session, routerId) {
+  try {
+    const {
+      rows: [row],
+    } = await session.query(
+      "SELECT pg_advisory_unlock(hashtext($1 || current_schema()), $2) AS unlocked",
+      [ROUTER_OPERATION_LIVE_LOCK_PREFIX, routerId],
+    );
+    if (!row?.unlocked) {
+      session.destroy();
+    }
+  } catch {
+    session.destroy();
+  }
+}
+
+async function closeTargetSafely(target) {
+  if (typeof target?.close === "function") {
+    try {
+      await target.close();
+    } catch {}
+  }
+}
+
+function makeAbortError(message = "Operação cancelada por tempo limite.") {
+  return Object.assign(new Error(message), {
+    name: "AbortError",
+    code: "TIMEOUT",
+    preSend: true,
+  });
 }
 
 export function createRouterOperations({
@@ -266,7 +377,60 @@ export function createRouterOperations({
       : DEFAULT_OPERATION_TIMEOUT_MS;
 
   const scopeArgs = { authorizeCompany, authorizeRouter };
-  const activeOperationIds = new Set();
+
+  async function evaluateExecutionPreconditions(
+    tx,
+    { user, companyId, routerId, lockedOp },
+  ) {
+    let recheckScope = null;
+    try {
+      recheckScope = await resolveScopeWithHooks(tx, {
+        ...scopeArgs,
+        user,
+        companyId,
+        routerId,
+        requiredRoles: ["admin", "operator"],
+        companyLock: null,
+        routerLock: null,
+        allowInactiveAdmin: false,
+        requireActiveRouter: true,
+      });
+    } catch {
+      recheckScope = null;
+    }
+
+    const router = recheckScope?.router ?? null;
+    const publishedNow = router
+      ? resolvePublishedActions(routerService, router)
+      : [];
+    let natNow = null;
+    if (router) {
+      try {
+        natNow = resolveNatContext(router, lockedOp.type, lockedOp.parameters);
+      } catch {
+        natNow = null;
+      }
+    }
+
+    if (
+      !router ||
+      router.config_version !== lockedOp.config_version ||
+      router.connection_status !== "valid" ||
+      router.connection_tested_version !== lockedOp.config_version ||
+      !publishedNow.includes(lockedOp.type) ||
+      !natNow
+    ) {
+      return { ok: false, errorCode: "PRECONDITION_FAILED" };
+    }
+    if (typeof routerService?.openTarget !== "function") {
+      return {
+        ok: false,
+        errorCode: "UNSUPPORTED_VERSION",
+        fallbackCode: "unsupported_version",
+      };
+    }
+    return { ok: true, router, natNow };
+  }
 
   async function list({ user, companyId, routerId, limit, offset } = {}) {
     const page = validatePagination({ limit, offset });
@@ -320,397 +484,425 @@ export function createRouterOperations({
       await requireStrong();
     }
 
-    // Phase 1: Repeat locks/scope inside transaction, validate input, handle idempotency
-    // BEFORE mutable checks, then reserve the running row atomically.
-    const reservation = await db.transaction(async (tx) => {
-      const scope = await resolveScopeWithHooks(tx, {
-        ...scopeArgs,
-        user,
-        companyId,
-        routerId,
-        requiredRoles: ["admin", "operator", "viewer"],
-        companyLock: "share",
-        routerLock: "update",
-        allowInactiveAdmin: true,
-        requireActiveRouter: false,
-      });
+    return runWithSession(db, async (session) => {
+      let liveLockRouterId = null;
 
-      if (!["admin", "operator"].includes(scope.role)) {
-        throw new HttpError(403, "Acesso não autorizado.");
-      }
-
-      const normalized = validateOperationPayload(body);
-
-      const {
-        rows: [existing],
-      } = await tx.query(
-        `SELECT * FROM router_operations
-         WHERE company_id=$1 AND router_id=$2 AND idempotency_key=$3`,
-        [scope.company.id, scope.router.id, normalized.idempotencyKey],
-      );
-      if (existing) {
-        if (
-          existing.type !== normalized.type ||
-          !canonicalJsonEqual(existing.parameters, normalized.parameters)
-        ) {
-          throw new HttpError(
-            409,
-            "Chave de idempotência já utilizada com parâmetros diferentes.",
-          );
-        }
-        return { existing: serializeOperation(existing) };
-      }
-
-      if (!scope.company.active) {
-        throw new HttpError(409, "Empresa desativada.");
-      }
-      if (!scope.router.active) {
-        throw new HttpError(409, "Equipamento desativado.");
-      }
-      if (
-        scope.router.connection_status !== "valid" ||
-        scope.router.connection_tested_version !== scope.router.config_version
-      ) {
-        throw new HttpError(
-          409,
-          "O equipamento precisa de um teste de conexão válido na configuração atual antes de executar ações.",
-        );
-      }
-
-      const publishedActions = resolvePublishedActions(routerService, scope.router);
-      if (!publishedActions.includes(normalized.type)) {
-        throw new HttpError(409, "Ação não disponível para este equipamento.");
-      }
-
-      const nat = resolveNatContext(
-        scope.router,
-        normalized.type,
-        normalized.parameters,
-      );
-
-      const {
-        rows: [blocking],
-      } = await tx.query(
-        `SELECT id, status FROM router_operations
-         WHERE router_id=$1
-           AND (status = 'running' OR (status = 'inconclusive' AND resolved_at IS NULL))
-         LIMIT 1`,
-        [scope.router.id],
-      );
-      if (blocking) {
-        throw new HttpError(
-          409,
-          blocking.status === "running"
-            ? "Já existe uma operação em execução para este equipamento."
-            : "Existe uma operação inconclusiva pendente de resolução administrativa.",
-        );
-      }
-
-      let inserted;
       try {
-        const result = await tx.query(
-          `INSERT INTO router_operations(
-            company_id, router_id, user_id, config_version, type,
-            parameters, idempotency_key, status
-          ) VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,'running')
-          RETURNING *`,
-          [
-            scope.company.id,
-            scope.router.id,
-            user.id,
-            scope.router.config_version,
-            normalized.type,
-            JSON.stringify(normalized.parameters),
-            normalized.idempotencyKey,
-          ],
-        );
-        inserted = result.rows[0];
-      } catch (error) {
-        if (error?.code === "23505") {
-          throw new HttpError(
-            409,
-            "Operação concorrente ou pendência ativa bloqueando o equipamento.",
+        // Phase 1: Hold session advisory lock + serialize reservation via short xact lock,
+        // check idempotency BEFORE mutable checks, and commit running row atomically.
+        const reservation = await session.transaction(async (tx) => {
+          await tx.query(
+            "SELECT pg_advisory_xact_lock(hashtext($1 || current_schema()), $2)",
+            [ROUTER_OPERATION_RESERVE_LOCK_PREFIX, preScope.router.id],
           );
-        }
-        throw error;
-      }
 
-      activeOperationIds.add(inserted.id);
-      try {
-        await onAudit?.(tx, "router.operation.reserved", "running", inserted.id);
-      } catch (auditError) {
-        activeOperationIds.delete(inserted.id);
-        throw auditError;
-      }
-      return { reserved: inserted, ...nat };
-    });
-
-    if (reservation.existing) {
-      return { operation: reservation.existing, created: false };
-    }
-
-    const op = reservation.reserved;
-
-    try {
-      // Phase 2A: Short transaction re-checking preconditions without holding a DB
-      // connection open during remote network I/O.
-      const prepared = await db.transaction(async (tx) => {
-        const {
-          rows: [lockedOp],
-        } = await tx.query(
-          "SELECT * FROM router_operations WHERE id=$1 FOR UPDATE",
-          [op.id],
-        );
-        if (!lockedOp || lockedOp.status !== "running") {
-          return { done: lockedOp };
-        }
-
-        let recheckScope = null;
-        try {
-          recheckScope = await resolveScopeWithHooks(tx, {
+          const scope = await resolveScopeWithHooks(tx, {
             ...scopeArgs,
             user,
             companyId,
             routerId,
-            requiredRoles: ["admin", "operator"],
-            companyLock: null,
-            routerLock: null,
-            allowInactiveAdmin: false,
-            requireActiveRouter: true,
+            requiredRoles: ["admin", "operator", "viewer"],
+            companyLock: "share",
+            routerLock: "update",
+            allowInactiveAdmin: true,
+            requireActiveRouter: false,
           });
-        } catch {
-          recheckScope = null;
-        }
 
-        const router = recheckScope?.router ?? null;
-        const publishedNow = router
-          ? resolvePublishedActions(routerService, router)
-          : [];
-        let natNow = null;
-        if (router) {
-          try {
-            natNow = resolveNatContext(router, lockedOp.type, lockedOp.parameters);
-          } catch {
-            natNow = null;
+          if (!["admin", "operator"].includes(scope.role)) {
+            throw new HttpError(403, "Acesso não autorizado.");
           }
-        }
 
-        if (
-          !router ||
-          router.config_version !== lockedOp.config_version ||
-          router.connection_status !== "valid" ||
-          router.connection_tested_version !== lockedOp.config_version ||
-          !publishedNow.includes(lockedOp.type) ||
-          !natNow
-        ) {
-          const failResult = mapSanitizedError({ code: "PRECONDITION_FAILED" });
+          const normalized = validateOperationPayload(body);
+
           const {
-            rows: [updated],
+            rows: [existing],
           } = await tx.query(
-            `UPDATE router_operations
-             SET status='failed', finished_at=now(), result=$1::jsonb
-             WHERE id=$2 AND status='running'
-             RETURNING *`,
-            [JSON.stringify(failResult), lockedOp.id],
+            `SELECT * FROM router_operations
+             WHERE company_id=$1 AND router_id=$2 AND idempotency_key=$3`,
+            [scope.company.id, scope.router.id, normalized.idempotencyKey],
           );
-          await onAudit?.(tx, "router.operation.finished", "failed", updated.id);
-          return { done: updated };
-        }
+          if (existing) {
+            if (
+              existing.type !== normalized.type ||
+              !canonicalJsonEqual(existing.parameters, normalized.parameters)
+            ) {
+              throw new HttpError(
+                409,
+                "Chave de idempotência já utilizada com parâmetros diferentes.",
+              );
+            }
+            return { existing: serializeOperation(existing) };
+          }
 
-        if (typeof routerService?.openTarget !== "function") {
-          const failResult = mapSanitizedError(
-            { code: "UNSUPPORTED_VERSION" },
-            "unsupported_version",
-          );
-          const {
-            rows: [updated],
-          } = await tx.query(
-            `UPDATE router_operations
-             SET status='failed', finished_at=now(), result=$1::jsonb
-             WHERE id=$2 AND status='running'
-             RETURNING *`,
-            [JSON.stringify(failResult), lockedOp.id],
-          );
-          await onAudit?.(tx, "router.operation.finished", "failed", updated.id);
-          return { done: updated };
-        }
-
-        return { lockedOp, router, natNow };
-      });
-
-      if (prepared.done) {
-        return { operation: serializeOperation(prepared.done), created: true };
-      }
-
-      const { lockedOp, router, natNow } = prepared;
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      timer.unref?.();
-
-      let target = null;
-      let sent = false;
-      let finalStatus = "failed";
-      let finalResult = null;
-      let previousDmz = null;
-
-      try {
-        target = await routerService.openTarget(router, {
-          signal: controller.signal,
-        });
-        if (!target || typeof target.execute !== "function") {
-          throw Object.assign(new Error("Target indisponível."), {
-            code: "UNSUPPORTED_VERSION",
-            preSend: true,
-          });
-        }
-
-        const execParams = buildExecutionParameters(
-          lockedOp.type,
-          lockedOp.parameters,
-          natNow.effectiveWan,
-        );
-
-        let readValidation = { previousDmz: null };
-        if (typeof target.readState === "function") {
-          const state = await target.readState(
-            {
-              type: lockedOp.type,
-              parameters: execParams,
-              wan: natNow.effectiveWan,
-              lanNetworks: natNow.lanNetworks,
-              wanTargets: natNow.wanTargets,
-            },
-            { signal: controller.signal },
-          );
-          readValidation = validateReadStateAgainstRequest({
-            state,
-            type: lockedOp.type,
-            parameters: lockedOp.parameters,
-            effectiveWan: natNow.effectiveWan,
-            lanNetworks: natNow.lanNetworks,
-            wanTargets: natNow.wanTargets,
-          });
-        }
-
-        if (readValidation.failure) {
-          finalStatus = "failed";
-          finalResult = readValidation.failure;
-        } else {
-          previousDmz = readValidation.previousDmz ?? null;
-
-          // Phase 2B: Persist durable pre-send milestone (dispatched_at & DMZ previous_state)
-          // in its own committed transaction BEFORE calling target.execute().
-          await db.transaction(async (tx) => {
-            await tx.query(
-              `UPDATE router_operations
-               SET dispatched_at=now(), previous_state=$1::jsonb
-               WHERE id=$2 AND status='running'`,
-              [previousDmz ? JSON.stringify(previousDmz) : null, lockedOp.id],
+          const acquired = await tryAcquireRouterLiveLock(tx, session, scope.router.id);
+          if (!acquired) {
+            throw new HttpError(
+              409,
+              "Já existe uma operação em execução para este equipamento.",
             );
-          });
+          }
+          liveLockRouterId = scope.router.id;
 
-          sent = true;
-          const executeResult = await target.execute(
-            {
-              type: lockedOp.type,
-              parameters: execParams,
-              wan: natNow.effectiveWan,
-              previousState: previousDmz,
-            },
-            { signal: controller.signal },
+          if (!scope.company.active) {
+            throw new HttpError(409, "Empresa desativada.");
+          }
+          if (!scope.router.active) {
+            throw new HttpError(409, "Equipamento desativado.");
+          }
+          if (
+            scope.router.connection_status !== "valid" ||
+            scope.router.connection_tested_version !== scope.router.config_version
+          ) {
+            throw new HttpError(
+              409,
+              "O equipamento precisa de um teste de conexão válido na configuração atual antes de executar ações.",
+            );
+          }
+
+          const publishedActions = resolvePublishedActions(routerService, scope.router);
+          if (!publishedActions.includes(normalized.type)) {
+            throw new HttpError(409, "Ação não disponível para este equipamento.");
+          }
+
+          const nat = resolveNatContext(
+            scope.router,
+            normalized.type,
+            normalized.parameters,
           );
 
-          let verifyResult = null;
-          if (typeof target.verify === "function") {
-            verifyResult = await target.verify(
+          const {
+            rows: [blocking],
+          } = await tx.query(
+            `SELECT id, status FROM router_operations
+             WHERE router_id=$1
+               AND (status = 'running' OR (status = 'inconclusive' AND resolved_at IS NULL))
+             LIMIT 1`,
+            [scope.router.id],
+          );
+          if (blocking) {
+            throw new HttpError(
+              409,
+              blocking.status === "running"
+                ? "Já existe uma operação em execução para este equipamento."
+                : "Existe uma operação inconclusiva pendente de resolução administrativa.",
+            );
+          }
+
+          let inserted;
+          try {
+            const result = await tx.query(
+              `INSERT INTO router_operations(
+                company_id, router_id, user_id, config_version, type,
+                parameters, idempotency_key, status
+              ) VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,'running')
+              RETURNING *`,
+              [
+                scope.company.id,
+                scope.router.id,
+                user.id,
+                scope.router.config_version,
+                normalized.type,
+                JSON.stringify(normalized.parameters),
+                normalized.idempotencyKey,
+              ],
+            );
+            inserted = result.rows[0];
+          } catch (error) {
+            if (error?.code === "23505") {
+              throw new HttpError(
+                409,
+                "Operação concorrente ou pendência ativa bloqueando o equipamento.",
+              );
+            }
+            throw error;
+          }
+
+          await onAudit?.(tx, "router.operation.reserved", "running", inserted.id);
+          return { reserved: inserted, ...nat };
+        });
+
+        if (reservation.existing) {
+          return { operation: reservation.existing, created: false };
+        }
+
+        const op = reservation.reserved;
+
+        // Phase 2A: Short transaction re-checking preconditions on the same session
+        // without holding a DB transaction open during remote network I/O.
+        const prepared = await session.transaction(async (tx) => {
+          const {
+            rows: [lockedOp],
+          } = await tx.query(
+            "SELECT * FROM router_operations WHERE id=$1 FOR UPDATE",
+            [op.id],
+          );
+          if (!lockedOp || lockedOp.status !== "running") {
+            return { done: lockedOp };
+          }
+
+          const check = await evaluateExecutionPreconditions(tx, {
+            user,
+            companyId,
+            routerId,
+            lockedOp,
+          });
+          if (!check.ok) {
+            const failResult = mapSanitizedError(
+              { code: check.errorCode },
+              check.fallbackCode ?? "connection_error",
+            );
+            const {
+              rows: [updated],
+            } = await tx.query(
+              `UPDATE router_operations
+               SET status='failed', finished_at=now(), result=$1::jsonb
+               WHERE id=$2 AND status='running'
+               RETURNING *`,
+              [JSON.stringify(failResult), lockedOp.id],
+            );
+            await onAudit?.(tx, "router.operation.finished", "failed", updated.id);
+            return { done: updated };
+          }
+
+          return { lockedOp, router: check.router, natNow: check.natNow };
+        });
+
+        if (prepared.done) {
+          return { operation: serializeOperation(prepared.done), created: true };
+        }
+
+        const { lockedOp, router, natNow } = prepared;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        timer.unref?.();
+
+        let target = null;
+        let sent = false;
+        let finalStatus = "failed";
+        let finalResult = null;
+        let previousDmz = null;
+
+        try {
+          target = await routerService.openTarget(router, {
+            signal: controller.signal,
+            tx: session,
+          });
+          if (!target || typeof target.execute !== "function") {
+            throw Object.assign(new Error("Target indisponível."), {
+              code: "UNSUPPORTED_VERSION",
+              preSend: true,
+            });
+          }
+
+          const execParams = buildExecutionParameters(
+            lockedOp.type,
+            lockedOp.parameters,
+            natNow.effectiveWan,
+          );
+
+          let readValidation = { previousDmz: null };
+          if (typeof target.readState === "function") {
+            const state = await target.readState(
               {
                 type: lockedOp.type,
                 parameters: execParams,
                 wan: natNow.effectiveWan,
-                previousState: previousDmz,
-                executeResult,
+                lanNetworks: natNow.lanNetworks,
+                wanTargets: natNow.wanTargets,
               },
               { signal: controller.signal },
             );
-          }
-
-          if (verifyResult?.verified === true || verifyResult?.confirmed === true) {
-            finalStatus = "confirmed";
-            finalResult = buildConfirmedResult({
+            readValidation = validateReadStateAgainstRequest({
+              state,
               type: lockedOp.type,
               parameters: lockedOp.parameters,
-              wan: natNow.effectiveWan,
-              executeResult: {
-                ...(executeResult && typeof executeResult === "object" ? executeResult : {}),
-                ...(verifyResult && typeof verifyResult === "object" ? verifyResult : {}),
-              },
-              previousDmz,
+              effectiveWan: natNow.effectiveWan,
+              lanNetworks: natNow.lanNetworks,
+              wanTargets: natNow.wanTargets,
             });
-          } else {
-            finalStatus = "inconclusive";
-            finalResult = {
-              ok: false,
-              code: "verification_failed",
-              message:
-                "Alteração enviada, mas a verificação positiva não confirmou o estado esperado.",
+          } else if (lockedOp.type === "port_forward" || lockedOp.type === "dmz") {
+            readValidation = {
+              failure: mapSanitizedError({ code: "TOPOLOGY_MISMATCH" }),
             };
           }
+
+          if (readValidation.failure) {
+            finalStatus = "failed";
+            finalResult = readValidation.failure;
+          } else {
+            if (controller.signal.aborted) {
+              throw makeAbortError();
+            }
+            previousDmz = readValidation.previousDmz ?? null;
+
+            // Phase 2B: Re-verify actor/scope/router preconditions & persist durable
+            // pre-send milestone (dispatched_at & DMZ previous_state) BEFORE target.execute().
+            const dispatchGuard = await session.transaction(async (tx) => {
+              const {
+                rows: [currentOp],
+              } = await tx.query(
+                "SELECT * FROM router_operations WHERE id=$1 FOR UPDATE",
+                [lockedOp.id],
+              );
+              if (!currentOp || currentOp.status !== "running") {
+                return { preconditionFailed: true };
+              }
+              const check = await evaluateExecutionPreconditions(tx, {
+                user,
+                companyId,
+                routerId,
+                lockedOp: currentOp,
+              });
+              if (!check.ok) {
+                return { preconditionFailed: true };
+              }
+              if (controller.signal.aborted) {
+                throw makeAbortError();
+              }
+              const {
+                rows: [milestone],
+              } = await tx.query(
+                `UPDATE router_operations
+                 SET dispatched_at=now(), previous_state=$1::jsonb
+                 WHERE id=$2 AND status='running'
+                 RETURNING id`,
+                [previousDmz ? JSON.stringify(previousDmz) : null, lockedOp.id],
+              );
+              if (!milestone) {
+                return { preconditionFailed: true };
+              }
+              return { ready: true };
+            });
+
+            if (dispatchGuard.preconditionFailed) {
+              finalStatus = "failed";
+              finalResult = mapSanitizedError({ code: "PRECONDITION_FAILED" });
+            } else if (controller.signal.aborted) {
+              throw makeAbortError();
+            } else {
+              sent = true;
+              const executeResult = await target.execute(
+                {
+                  type: lockedOp.type,
+                  parameters: execParams,
+                  wan: natNow.effectiveWan,
+                  previousState: previousDmz,
+                },
+                { signal: controller.signal },
+              );
+
+              let verifyResult = null;
+              if (typeof target.verify === "function") {
+                verifyResult = await target.verify(
+                  {
+                    type: lockedOp.type,
+                    parameters: execParams,
+                    wan: natNow.effectiveWan,
+                    previousState: previousDmz,
+                    executeResult,
+                  },
+                  { signal: controller.signal },
+                );
+              }
+
+              if (verifyResult?.verified === true || verifyResult?.confirmed === true) {
+                finalStatus = "confirmed";
+                const clearedCount =
+                  Number.isInteger(executeResult?.clearedCount) &&
+                  executeResult.clearedCount >= 0
+                    ? executeResult.clearedCount
+                    : Number.isInteger(verifyResult?.clearedCount) &&
+                        verifyResult.clearedCount >= 0
+                      ? verifyResult.clearedCount
+                      : undefined;
+                finalResult = buildConfirmedResult({
+                  type: lockedOp.type,
+                  parameters: lockedOp.parameters,
+                  wan: natNow.effectiveWan,
+                  executeResult: {
+                    ...(executeResult && typeof executeResult === "object"
+                      ? executeResult
+                      : {}),
+                    ...(verifyResult && typeof verifyResult === "object"
+                      ? verifyResult
+                      : {}),
+                    ...(clearedCount !== undefined ? { clearedCount } : {}),
+                  },
+                  previousDmz,
+                });
+              } else {
+                finalStatus = "inconclusive";
+                finalResult = {
+                  ok: false,
+                  code: "verification_failed",
+                  message:
+                    "Alteração enviada, mas a verificação positiva não confirmou o estado esperado.",
+                };
+              }
+            }
+          }
+        } catch (error) {
+          if (!sent || error?.preSend === true) {
+            finalStatus = "failed";
+            finalResult = mapSanitizedError(error, "connection_error");
+          } else {
+            finalStatus = "inconclusive";
+            const isTimeout =
+              error?.name === "AbortError" ||
+              controller.signal.aborted ||
+              error?.code === "ETIMEDOUT" ||
+              error?.code === "TIMEOUT";
+            finalResult = mapSanitizedError(
+              error,
+              isTimeout ? "post_send_timeout" : "post_send_error",
+            );
+          }
+        } finally {
+          clearTimeout(timer);
+          await closeTargetSafely(target);
         }
-      } catch (error) {
-        if (!sent || error?.preSend === true) {
-          finalStatus = "failed";
-          finalResult = mapSanitizedError(error, "connection_error");
-        } else {
-          finalStatus = "inconclusive";
-          const isTimeout =
-            error?.name === "AbortError" ||
-            controller.signal.aborted ||
-            error?.code === "ETIMEDOUT" ||
-            error?.code === "TIMEOUT";
-          finalResult = mapSanitizedError(
-            error,
-            isTimeout ? "post_send_timeout" : "post_send_error",
-          );
+
+        // Phase 2C: Short transaction committing final outcome and audit entry.
+        let finalized;
+        try {
+          finalized = await session.transaction(async (tx) => {
+            const {
+              rows: [updated],
+            } = await tx.query(
+              `UPDATE router_operations
+               SET status=$1, finished_at=now(), result=$2::jsonb, previous_state=$3::jsonb
+               WHERE id=$4 AND status='running'
+               RETURNING *`,
+              [
+                finalStatus,
+                JSON.stringify(finalResult),
+                previousDmz ? JSON.stringify(previousDmz) : null,
+                lockedOp.id,
+              ],
+            );
+            if (!updated) {
+              const {
+                rows: [current],
+              } = await tx.query("SELECT * FROM router_operations WHERE id=$1", [
+                lockedOp.id,
+              ]);
+              return current;
+            }
+            await onAudit?.(tx, "router.operation.finished", finalStatus, updated.id);
+            return updated;
+          });
+        } catch (dbError) {
+          session.destroy();
+          throw dbError;
         }
+
+        return { operation: serializeOperation(finalized), created: true };
       } finally {
-        clearTimeout(timer);
-        if (typeof target?.close === "function") {
-          await target.close().catch(() => {});
+        if (liveLockRouterId !== null) {
+          await releaseRouterLiveLock(session, liveLockRouterId);
         }
       }
-
-      // Phase 2C: Short transaction committing final outcome and audit entry.
-      const finalized = await db.transaction(async (tx) => {
-        const {
-          rows: [updated],
-        } = await tx.query(
-          `UPDATE router_operations
-           SET status=$1, finished_at=now(), result=$2::jsonb, previous_state=$3::jsonb
-           WHERE id=$4 AND status='running'
-           RETURNING *`,
-          [
-            finalStatus,
-            JSON.stringify(finalResult),
-            previousDmz ? JSON.stringify(previousDmz) : null,
-            lockedOp.id,
-          ],
-        );
-        if (!updated) {
-          const {
-            rows: [current],
-          } = await tx.query("SELECT * FROM router_operations WHERE id=$1", [
-            lockedOp.id,
-          ]);
-          return current;
-        }
-        await onAudit?.(tx, "router.operation.finished", finalStatus, updated.id);
-        return updated;
-      });
-
-      return { operation: serializeOperation(finalized), created: true };
-    } finally {
-      activeOperationIds.delete(op.id);
-    }
+    });
   }
 
   async function resolve({
@@ -859,145 +1051,166 @@ export function createRouterOperations({
 
   async function reconcileInterrupted() {
     const summary = { checked: 0, confirmed: 0, inconclusive: 0 };
-    const processedIds = new Set();
+    const seenIds = new Set();
 
     while (true) {
-      const skipIds = [...new Set([...activeOperationIds, ...processedIds])];
-      const claimed = await db.transaction(async (tx) => {
-        const {
-          rows: [op],
-        } = await tx.query(
-          `SELECT * FROM router_operations
-           WHERE status = 'running'
-             AND NOT (id = ANY($1::int[]))
-           ORDER BY id ASC
-           FOR UPDATE SKIP LOCKED
-           LIMIT 1`,
-          [skipIds],
-        );
-        if (!op) return null;
+      const skipIds = [...seenIds];
+      const outcome = await runWithSession(db, async (session) => {
+        let lockedRouterId = null;
+        try {
+          const claimed = await session.transaction(async (tx) => {
+            const {
+              rows: [op],
+            } = await tx.query(
+              `SELECT * FROM router_operations
+               WHERE status = 'running'
+                 AND NOT (id = ANY($1::int[]))
+               ORDER BY id ASC
+               FOR UPDATE SKIP LOCKED
+               LIMIT 1`,
+              [skipIds],
+            );
+            if (!op) return null;
 
-        let router = null;
-        if (
-          (op.type === "port_forward" || op.type === "dmz") &&
-          typeof routerService?.openTarget === "function"
-        ) {
-          const {
-            rows: [row],
-          } = await tx.query(
-            `SELECT r.*, c.active AS company_active
-             FROM routers r
-             JOIN companies c ON c.id = r.company_id
-             WHERE r.company_id=$1 AND r.id=$2`,
-            [op.company_id, op.router_id],
-          );
-          router = row ?? null;
-        }
+            const acquired = await tryAcquireRouterLiveLock(tx, session, op.router_id);
+            if (!acquired) {
+              return { liveSkippedId: op.id };
+            }
+            lockedRouterId = op.router_id;
 
-        activeOperationIds.add(op.id);
-        processedIds.add(op.id);
-        return { op, router };
-      });
+            let router = null;
+            if (
+              op.dispatched_at &&
+              (op.type === "port_forward" || op.type === "dmz") &&
+              typeof routerService?.openTarget === "function"
+            ) {
+              const {
+                rows: [row],
+              } = await tx.query(
+                `SELECT r.*, c.active AS company_active
+                 FROM routers r
+                 JOIN companies c ON c.id = r.company_id
+                 WHERE r.company_id=$1 AND r.id=$2`,
+                [op.company_id, op.router_id],
+              );
+              router = row ?? null;
+            }
 
-      if (!claimed) break;
+            return { op, router };
+          });
 
-      const { op, router } = claimed;
-      let finalStatus = "inconclusive";
-      let finalResult = {
-        ok: false,
-        code: "interrupted",
-        message:
-          "Operação interrompida antes da confirmação; resolução administrativa necessária.",
-        reconciled: true,
-      };
-
-      try {
-        // Never treat current conntrack state as ex-post proof, and never re-send execute().
-        if (
-          (op.type === "port_forward" || op.type === "dmz") &&
-          router &&
-          router.company_active &&
-          router.active &&
-          router.config_version === op.config_version &&
-          router.connection_status === "valid" &&
-          router.connection_tested_version === op.config_version &&
-          typeof routerService?.openTarget === "function"
-        ) {
-          let nat = null;
-          try {
-            nat = resolveNatContext(router, op.type, op.parameters);
-          } catch {
-            nat = null;
+          if (!claimed) return { done: true };
+          if (claimed.liveSkippedId) {
+            seenIds.add(claimed.liveSkippedId);
+            return { done: false };
           }
-          if (nat) {
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), timeoutMs);
-            timer.unref?.();
-            let target = null;
+
+          const { op, router } = claimed;
+          seenIds.add(op.id);
+
+          let finalStatus = "inconclusive";
+          let finalResult = {
+            ok: false,
+            code: "interrupted",
+            message:
+              "Operação interrompida antes da confirmação; resolução administrativa necessária.",
+            reconciled: true,
+          };
+
+          // Never treat current conntrack state as ex-post proof, never re-send execute(),
+          // and never auto-confirm without durable dispatched_at or matching config_version.
+          if (
+            op.dispatched_at &&
+            (op.type === "port_forward" || op.type === "dmz") &&
+            router &&
+            router.company_active &&
+            router.active &&
+            router.config_version === op.config_version &&
+            router.connection_status === "valid" &&
+            router.connection_tested_version === op.config_version &&
+            typeof routerService?.openTarget === "function"
+          ) {
+            let nat = null;
             try {
-              target = await routerService.openTarget(router, {
-                signal: controller.signal,
-              });
-              if (typeof target?.verify === "function") {
-                const execParams = buildExecutionParameters(
-                  op.type,
-                  op.parameters,
-                  nat.effectiveWan,
-                );
-                const verifyResult = await target.verify(
-                  {
-                    type: op.type,
-                    parameters: execParams,
-                    wan: nat.effectiveWan,
-                    previousState: op.previous_state ?? null,
-                    reconcile: true,
-                  },
-                  { signal: controller.signal },
-                );
-                if (verifyResult?.verified === true || verifyResult?.confirmed === true) {
-                  finalStatus = "confirmed";
-                  finalResult = buildConfirmedResult({
-                    type: op.type,
-                    parameters: op.parameters,
-                    wan: nat.effectiveWan,
-                    executeResult: verifyResult,
-                    previousDmz: op.previous_state ?? null,
-                    reconciled: true,
-                  });
-                }
-              }
+              nat = resolveNatContext(router, op.type, op.parameters);
             } catch {
-              // Keep fail-closed inconclusive on read/verify failure.
-            } finally {
-              clearTimeout(timer);
-              if (typeof target?.close === "function") {
-                await target.close().catch(() => {});
+              nat = null;
+            }
+            if (nat) {
+              const controller = new AbortController();
+              const timer = setTimeout(() => controller.abort(), timeoutMs);
+              timer.unref?.();
+              let target = null;
+              try {
+                target = await routerService.openTarget(router, {
+                  signal: controller.signal,
+                  tx: session,
+                });
+                if (typeof target?.verify === "function") {
+                  const execParams = buildExecutionParameters(
+                    op.type,
+                    op.parameters,
+                    nat.effectiveWan,
+                  );
+                  const verifyResult = await target.verify(
+                    {
+                      type: op.type,
+                      parameters: execParams,
+                      wan: nat.effectiveWan,
+                      previousState: op.previous_state ?? null,
+                      reconcile: true,
+                    },
+                    { signal: controller.signal },
+                  );
+                  if (verifyResult?.verified === true || verifyResult?.confirmed === true) {
+                    finalStatus = "confirmed";
+                    finalResult = buildConfirmedResult({
+                      type: op.type,
+                      parameters: op.parameters,
+                      wan: nat.effectiveWan,
+                      executeResult: verifyResult,
+                      previousDmz: op.previous_state ?? null,
+                      reconciled: true,
+                    });
+                  }
+                }
+              } catch {
+                // Keep fail-closed inconclusive on read/verify failure.
+              } finally {
+                clearTimeout(timer);
+                await closeTargetSafely(target);
               }
             }
           }
-        }
 
-        const saved = await db.transaction(async (tx) => {
-          const {
-            rows: [row],
-          } = await tx.query(
-            `UPDATE router_operations
-             SET status=$1, finished_at=now(), result=$2::jsonb
-             WHERE id=$3 AND status='running'
-             RETURNING status`,
-            [finalStatus, JSON.stringify(finalResult), op.id],
-          );
-          return row ?? null;
-        });
+          const saved = await session.transaction(async (tx) => {
+            const {
+              rows: [row],
+            } = await tx.query(
+              `UPDATE router_operations
+               SET status=$1, finished_at=now(), result=$2::jsonb
+               WHERE id=$3 AND status='running'
+               RETURNING status`,
+              [finalStatus, JSON.stringify(finalResult), op.id],
+            );
+            return row ?? null;
+          });
 
-        if (saved) {
-          summary.checked++;
-          if (saved.status === "confirmed") summary.confirmed++;
-          else summary.inconclusive++;
+          if (saved) {
+            summary.checked++;
+            if (saved.status === "confirmed") summary.confirmed++;
+            else summary.inconclusive++;
+          }
+
+          return { done: false };
+        } finally {
+          if (lockedRouterId !== null) {
+            await releaseRouterLiveLock(session, lockedRouterId);
+          }
         }
-      } finally {
-        activeOperationIds.delete(op.id);
-      }
+      });
+
+      if (outcome.done) break;
     }
 
     return summary;

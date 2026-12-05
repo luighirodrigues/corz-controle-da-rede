@@ -1302,8 +1302,8 @@ test("concurrency, beforeRouterUpdate 409 lock, and reconcileInterrupted skips l
   const {
     rows: [orphanPf],
   } = await db.query(
-    `INSERT INTO router_operations(company_id,router_id,user_id,config_version,type,parameters,idempotency_key,status)
-     VALUES($1,$2,$3,1,'port_forward','{"protocol":"tcp","externalPort":9000,"internalIp":"192.168.112.15","internalPort":9000}'::jsonb,'orphan-pf','running') RETURNING id`,
+    `INSERT INTO router_operations(company_id,router_id,user_id,config_version,type,parameters,idempotency_key,status,dispatched_at)
+     VALUES($1,$2,$3,1,'port_forward','{"protocol":"tcp","externalPort":9000,"internalIp":"192.168.112.15","internalPort":9000}'::jsonb,'orphan-pf','running',now()) RETURNING id`,
     [compA.id, routerB.id, opA.user.id],
   );
   const rec2 = await operations.reconcileInterrupted();
@@ -1336,8 +1336,8 @@ test("concurrency, beforeRouterUpdate 409 lock, and reconcileInterrupted skips l
   const {
     rows: [orphanDmz],
   } = await db.query(
-    `INSERT INTO router_operations(company_id,router_id,user_id,config_version,type,parameters,idempotency_key,status)
-     VALUES($1,$2,$3,1,'dmz','{"internalIp":"192.168.112.55"}'::jsonb,'orphan-dmz','running') RETURNING id`,
+    `INSERT INTO router_operations(company_id,router_id,user_id,config_version,type,parameters,idempotency_key,status,dispatched_at)
+     VALUES($1,$2,$3,1,'dmz','{"internalIp":"192.168.112.55"}'::jsonb,'orphan-dmz','running',now()) RETURNING id`,
     [compA.id, routerB.id, opA.user.id],
   );
   const rec3 = await operations.reconcileInterrupted();

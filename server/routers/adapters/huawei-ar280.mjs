@@ -328,6 +328,15 @@ export function createHuaweiAr280Adapter({
     try {
       const output = await execReadOnlyCommand(client, READ_ONLY_VERSION_CMD, timeoutMs, signal);
       const parsed = parseHuaweiIdentity(output);
+      if (!parsed.model && !parsed.firmware && !parsed.identity) {
+        return {
+          status: "error",
+          firmware: null,
+          identity: null,
+          observedState: parsed.observedState,
+          client,
+        };
+      }
       if (!parsed.model || parsed.model.toUpperCase() !== HUAWEI_AR280_SUPPORTED_MODEL) {
         return {
           status: "identity_mismatch",

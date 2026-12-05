@@ -281,6 +281,22 @@ export function validateHttpsTrustProfile(raw, config) {
   return raw;
 }
 
+function normalizeObservedWanToken(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (isIP(trimmed)) return parseIpLiteral(trimmed, "Destino WAN").canonical;
+  const slash = trimmed.indexOf("/");
+  if (slash > 0 && isIP(trimmed.slice(0, slash))) {
+    try {
+      return parseCidr(trimmed, { allowHostBits: true, label: "Destino WAN" }).canonical;
+    } catch {
+      return trimmed;
+    }
+  }
+  return trimmed;
+}
+
 export function checkNatCompatibility({ lanNetworks = [], wanTargets = [], observedState = null } = {}) {
   if (!Array.isArray(lanNetworks) || lanNetworks.length === 0 || !Array.isArray(wanTargets) || wanTargets.length === 0) {
     return {
@@ -294,11 +310,11 @@ export function checkNatCompatibility({ lanNetworks = [], wanTargets = [], obser
   }
   if (Array.isArray(observedState.wanTargets)) {
     const observedSet = new Set(
-      observedState.wanTargets.map((t) => (isIP(t) ? parseIpLiteral(t).canonical : String(t).trim())),
+      observedState.wanTargets.map(normalizeObservedWanToken).filter(Boolean),
     );
     for (const target of wanTargets) {
-      const key = isIP(target) ? parseIpLiteral(target).canonical : target;
-      if (!observedSet.has(key)) {
+      const key = normalizeObservedWanToken(target);
+      if (!key || !observedSet.has(key)) {
         return {
           ready: false,
           divergent: true,
@@ -311,13 +327,17 @@ export function checkNatCompatibility({ lanNetworks = [], wanTargets = [], obser
     const observedCidrs = new Set();
     for (const net of observedState.lanNetworks) {
       try {
-        observedCidrs.add(parseCidr(net, { allowHostBits: false }).canonical);
+        observedCidrs.add(parseCidr(net, { allowHostBits: true }).canonical);
       } catch {
         // Ignore unparseable entries from equipment discovery; check exact below.
       }
     }
     for (const lan of lanNetworks) {
-      if (!observedCidrs.has(lan)) {
+      let canonicalLan = lan;
+      try {
+        canonicalLan = parseCidr(lan, { allowHostBits: false }).canonical;
+      } catch {}
+      if (!observedCidrs.has(canonicalLan)) {
         return {
           ready: false,
           divergent: true,

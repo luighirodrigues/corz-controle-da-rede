@@ -22,7 +22,7 @@ const isPostgresInterface=value=>value&&typeof value.query==='function'&&typeof 
 /** Builds the panel repository on top of an already isolated PostgreSQL interface (query/transaction/close). */
 export function createRepository(postgres){
   if(!isPostgresInterface(postgres))throw new Error('Interface PostgreSQL inválida.');
-  const {query,transaction,close}=postgres;
+  const {query,transaction,withSession,close}=postgres;
   const number=value=>value===null||value===undefined?null:Number(value);
   // State helpers accept an optional executor (a transaction client) so callers can combine reads and writes atomically.
   const getState=async(key,fallback=null,executor=postgres)=>{const {rows}=await executor.query('SELECT value FROM state WHERE key = $1',[key]);return rows.length?rows[0].value:fallback;};
@@ -144,7 +144,7 @@ export function createRepository(postgres){
   const coverage=async()=>{const row=(await query('SELECT COUNT(*) imported_count,MIN(time_ms) oldest_ms,MAX(time_ms) latest_ms FROM queries')).rows[0];return {importedCount:Number(row.imported_count),oldestMs:number(row.oldest_ms),latestMs:number(row.latest_ms)};};
   const audit=async()=>(await query('SELECT id,action,domain,actor,status,created_at AS "createdAt",detail FROM audit ORDER BY id DESC LIMIT 50')).rows;
   const {insights,latency,hiddenDomains,clientActivity,clientDay}=createInsights({query,filter,getState,names});
-  return {query,transaction,close,getState,setState,overview,domains,siteClients,insights,latency,hiddenDomains,clientActivity,clientDay,
+  return {query,transaction,...(typeof withSession==='function'?{withSession}:{}),close,getState,setState,overview,domains,siteClients,insights,latency,hiddenDomains,clientActivity,clientDay,
     setHiddenDomains(items){return setState('hiddenDomains',items).then(()=>items);},
     setClientAlias,
     importPage,beginStage,stageOccurrences,stagePage,commitStage,retain,clients,coverage,audit};

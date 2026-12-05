@@ -391,7 +391,12 @@ export function normalizeWanComparable(value) {
     return null;
   }
   const ip = parseIpAddress(trimmed);
-  return ip ? ip.normalized : trimmed;
+  if (ip) return ip.normalized;
+  if (trimmed.includes("/")) {
+    const cidr = parseCidr(trimmed);
+    if (cidr) return cidr.normalized;
+  }
+  return trimmed;
 }
 
 export function sanitizeRouterWanTargets(raw) {
@@ -428,13 +433,6 @@ export function sanitizePreviousDmzState(dmzState, fallbackWan = null) {
 }
 
 export function mapSanitizedError(error, fallbackCode = "connection_error") {
-  const rawCode = String(error?.code ?? error?.statusCode ?? "").toUpperCase();
-  if (rawCode && ERROR_MESSAGES[rawCode]) {
-    return { ok: false, ...ERROR_MESSAGES[rawCode] };
-  }
-  if (error?.name === "AbortError" || rawCode === "ETIMEDOUT" || rawCode === "ABORT_ERR") {
-    return { ok: false, ...ERROR_MESSAGES.TIMEOUT };
-  }
   if (fallbackCode === "post_send_timeout") {
     return {
       ok: false,
@@ -442,6 +440,13 @@ export function mapSanitizedError(error, fallbackCode = "connection_error") {
       message:
         "Tempo limite esgotado após envio; resultado pendente de verificação.",
     };
+  }
+  const rawCode = String(error?.code ?? error?.statusCode ?? "").toUpperCase();
+  if (rawCode && ERROR_MESSAGES[rawCode]) {
+    return { ok: false, ...ERROR_MESSAGES[rawCode] };
+  }
+  if (error?.name === "AbortError" || rawCode === "ETIMEDOUT" || rawCode === "ABORT_ERR") {
+    return { ok: false, ...ERROR_MESSAGES.TIMEOUT };
   }
   if (fallbackCode === "post_send_error") {
     return {
