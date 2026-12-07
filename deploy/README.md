@@ -12,3 +12,16 @@ Guia revisável; não autoriza deploy nem altera a máquina atual. Defina host, 
 8. Homologue login+MFA, permissões, recuperação/revogação e caminho ao resolvedor DNS de teste. Coordene rotação de credenciais antigas em texto claro e da conta resolvedor DNS. Só depois elimine cópias desnecessárias como `.local-access.md`, preservando acesso de recuperação. Essas ações não foram feitas automaticamente.
 
 Rollback exige versão endurecida e schema compatível, com serviço parado. Restaure pelo script de quarentena; reconcilie identidades. Nunca reabra dev nem restaure sessões para recuperar serviço. Não apague o volume do PostgreSQL de um processo ativo. Consulte [operação](../docs/operacao-seguranca.md).
+
+## EasyPanel com PostgreSQL externo
+
+Crie um serviço Compose com origem Git e selecione `compose.easypanel.yaml` na raiz do repositório. O Compose instala somente o painel e aplica as migrações antes de iniciar. Use um banco PostgreSQL 17 dedicado, acessível a partir do contêiner.
+
+Ative **Create .env file** no EasyPanel e configure estas variáveis:
+
+- `CORZ_APP_ORIGIN` com a URL HTTPS do painel.
+- `DATABASE_URL` com a conexão do PostgreSQL externo, por exemplo `postgresql://usuario:senha@db.example.com:5432/corz_rede?sslmode=verify-full`. Codifique caracteres especiais do usuário e da senha na URL. Para CA privada, monte o certificado no contêiner e inclua `sslrootcert` com o caminho montado.
+- `CORZ_MFA_KEY` e `CORZ_ROUTER_KEY` com chaves independentes de 32 bytes em base64. Em uma migração de dados, use as chaves da origem.
+- `RESOLVER_URL`, `RESOLVER_USERNAME` e `RESOLVER_PASSWORD` para um resolvedor HTTPS acessível pelo painel. Para subir com o DNS desconectado, deixe essas três variáveis vazias e defina `CORZ_OFFLINE_RESOLVER_KEY` com um valor aleatório.
+
+Configure o domínio HTTPS apontando para o serviço interno `painel` na porta `3080`. Em um banco novo, gere o primeiro convite com `node scripts/bootstrap-admin.mjs` no terminal do contêiner. Para mover uma instalação que usa um volume local, faça backup, restaure e verifique o banco de destino antes de trocar a conexão e redeployar.
