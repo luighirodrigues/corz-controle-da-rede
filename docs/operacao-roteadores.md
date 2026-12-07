@@ -60,7 +60,7 @@ Host interno (internalIp dentro de lanNetworks)
 
 ## 5. Reconciliação após reinício e resolução administrativa
 
-- Na inicialização, `reconcileInterrupted()` inspeciona apenas linhas `running` realmente órfãs usando `FOR UPDATE SKIP LOCKED`, sem interferir em execuções vivas de outros processos e **sem reenviar comandos de escrita**.
+- Na inicialização, `reconcileInterrupted()` inspeciona linhas `running` usando `FOR UPDATE SKIP LOCKED` e o mesmo lock consultivo do PostgreSQL usado pelo executor. O lock distingue tentativas órfãs de operações ativas em outros processos. A reconciliação verifica o estado por leitura e preserva o bloqueio de tentativas inconclusivas.
 - Tentativas órfãs de `conntrack_clear` tornam-se sempre `inconclusive`.
 - Tentativas órfãs de `port_forward` e `dmz` só passam a `confirmed` se uma leitura somente-leitura comprovar positivamente a regra/DMZ exatamente solicitada; caso contrário permanecem `inconclusive`.
 - Uma operação `inconclusive` exige verificação manual fora do painel e resolução por administrador global com autenticação recente (`POST /api/operations/:operationId/resolve` ou a rota com escopo `POST /api/companies/:companyId/routers/:routerId/operations/:operationId/resolve`, com `{ reason }`), preservando `status: 'inconclusive'` no histórico e liberando novas operações no equipamento.
