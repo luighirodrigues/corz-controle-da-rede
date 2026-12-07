@@ -1,5 +1,28 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { HttpError } from "../../errors.mjs";
+import {
+  isForbiddenCidr,
+  isForbiddenIp,
+  parseCidr,
+  parseIpLiteral,
+} from "../network.mjs";
+import {
+  combineSignals,
+  createMikrotikRestClient,
+  MikrotikRestError,
+} from "./mikrotik-rest-client.mjs";
+
+export const MIKROTIK_CANDIDATE_MODEL = "RB750Gr3";
+export const MIKROTIK_CANDIDATE_VERSION = "7.24.7";
+export const MIKROTIK_CANDIDATE_CHANNEL = "long-term";
+
+const CANDIDATE_ACTIONS = Object.freeze([
+  "conntrack_clear",
+  "port_forward",
+  "dmz",
+]);
+
+const DEFAULT_CONNECT_TIMEOUT_MS = 5000;
 
 export function buildHttpsTrustOptions(profile) {
   if (!profile || typeof profile !== "object" || Array.isArray(profile)) {
@@ -8,7 +31,8 @@ export function buildHttpsTrustOptions(profile) {
   if (profile.rejectUnauthorized === false) {
     throw new Error("Desabilitar validação de certificado HTTPS é proibido.");
   }
-  const hasCa = typeof profile.caPem === "string" && profile.caPem.includes("BEGIN CERTIFICATE");
+  const hasCa =
+    typeof profile.caPem === "string" && profile.caPem.includes("BEGIN CERTIFICATE");
   const pins = Array.isArray(profile.sha256Pins) ? profile.sha256Pins : [];
   if (!hasCa && pins.length === 0) {
     throw new Error("Perfil de confiança HTTPS exige CA ou pin SHA-256 explícito.");
@@ -49,29 +73,613 @@ export function buildHttpsTrustOptions(profile) {
   };
 }
 
-export function createMikrotikRouterOsAdapter() {
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function sanitizeShortToken(value, maxLen = 64) {
+  if (typeof value !== "string") return null;
+  const clean = value.replace(/[\x00-\x1f\x7f]/g, "").trim();
+  if (!clean || clean.length > maxLen) return null;
+  return clean;
+}
+
+function canonicalIpOrNull(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    return parseIpLiteral(raw.trim()).canonical;
+  } catch {
+    return null;
+  }
+}
+
+function isTruthyFlag(value) {
+  return value === true || value === "true" || value === "yes";
+}
+
+export function parseMikrotikVersion(rawVersion) {
+  const clean = sanitizeShortToken(rawVersion, 64);
+  if (!clean) return null;
+  const match = clean.match(
+    /^(\d+)\.(\d+)(?:\.(\d+))?(?:(alpha\d*|beta\d*|rc\d*))?\s+\(([a-z0-9-]+)\)$/i,
+  );
+  if (!match) return null;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  const patch = match[3] !== undefined ? Number(match[3]) : null;
+  const prerelease = match[4] ? match[4].toLowerCase() : null;
+  const channel = match[5].toLowerCase();
+  if (!Number.isInteger(major) || !Number.isInteger(minor)) return null;
+  if (patch !== null && !Number.isInteger(patch)) return null;
+  const numericVersion = `${major}.${minor}${patch !== null ? `.${patch}` : ""}`;
   return {
-    brand: "mikrotik",
-    supportedActions() {
+    raw: `${numericVersion}${prerelease ?? ""} (${channel})`,
+    version: numericVersion,
+    major,
+    minor,
+    patch,
+    prerelease,
+    channel,
+  };
+}
+
+function isSupportedDiagnosticLine(parsedVersion) {
+  return Boolean(
+    parsedVersion &&
+      parsedVersion.major === 7 &&
+      parsedVersion.minor === 24 &&
+      !parsedVersion.prerelease,
+  );
+}
+
+function isApprovedCandidateFirmware(parsedVersion) {
+  return Boolean(
+    parsedVersion &&
+      parsedVersion.version === MIKROTIK_CANDIDATE_VERSION &&
+      parsedVersion.channel === MIKROTIK_CANDIDATE_CHANNEL &&
+      !parsedVersion.prerelease,
+  );
+}
+
+function isCompleteTopology(observedState) {
+  if (!isPlainObject(observedState)) return false;
+  if (observedState.topologyComplete === false) return false;
+  if (
+    !Array.isArray(observedState.lanNetworks) ||
+    observedState.lanNetworks.length === 0 ||
+    !Array.isArray(observedState.wanTargets) ||
+    observedState.wanTargets.length === 0
+  ) {
+    return false;
+  }
+  for (const cidr of observedState.lanNetworks) {
+    try {
+      const parsed = parseCidr(cidr, { allowHostBits: false });
+      if (parsed.family !== 4 || isForbiddenCidr(parsed)) return false;
+    } catch {
+      return false;
+    }
+  }
+  for (const wan of observedState.wanTargets) {
+    if (typeof wan !== "string" || !wan.trim() || /[\x00-\x1f\x7f]/.test(wan)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function parseTopology({ interfacesRaw, addressesRaw, managementHost }) {
+  if (!Array.isArray(interfacesRaw) || !Array.isArray(addressesRaw)) {
+    throw new MikrotikRestError(
+      "error",
+      "Formato inválido de interfaces ou endereços retornado pelo MikroTik.",
+      "CONNECTION_ERROR",
+    );
+  }
+
+  const canonicalMgmtIp = canonicalIpOrNull(managementHost);
+  const activeInterfaces = new Set();
+
+  for (const iface of interfacesRaw) {
+    if (!isPlainObject(iface)) continue;
+    const name = sanitizeShortToken(iface.name, 128);
+    if (!name) continue;
+    if (isTruthyFlag(iface.disabled)) continue;
+    if (iface.running !== undefined && !isTruthyFlag(iface.running)) continue;
+    const type = String(iface.type ?? "").trim().toLowerCase();
+    if (type === "loopback" || name === "lo") continue;
+    activeInterfaces.add(name);
+  }
+
+  const lanSet = new Set();
+  const wanSet = new Set(activeInterfaces);
+
+  for (const entry of addressesRaw) {
+    if (!isPlainObject(entry)) continue;
+    if (isTruthyFlag(entry.disabled) || isTruthyFlag(entry.invalid)) continue;
+    const ifaceName = sanitizeShortToken(
+      entry["actual-interface"] ?? entry.interface,
+      128,
+    );
+    if (!ifaceName || !activeInterfaces.has(ifaceName)) continue;
+    if (typeof entry.address !== "string") continue;
+    const rawAddr = entry.address.trim();
+    const slash = rawAddr.indexOf("/");
+    if (slash <= 0) continue;
+
+    let parsedCidr;
+    let parsedIp;
+    try {
+      parsedCidr = parseCidr(rawAddr, { allowHostBits: true });
+      parsedIp = parseIpLiteral(rawAddr.slice(0, slash));
+    } catch {
+      continue;
+    }
+
+    if (parsedCidr.family !== 4 || parsedIp.family !== 4) continue;
+    if (isForbiddenCidr(parsedCidr) || isForbiddenIp(parsedIp)) continue;
+
+    if (parsedCidr.prefix < 32) {
+      lanSet.add(parsedCidr.canonical);
+    }
+    if (!canonicalMgmtIp || parsedIp.canonical !== canonicalMgmtIp) {
+      wanSet.add(parsedIp.canonical);
+    }
+  }
+
+  return {
+    lanNetworks: [...lanSet].sort(),
+    wanTargets: [...wanSet].sort(),
+  };
+}
+
+async function probeRouter({ request, target, signal }) {
+  const [resource, routerboard, identity] = await Promise.all([
+    request("GET", "/system/resource", { signal }),
+    request("GET", "/system/routerboard", { signal }),
+    request("GET", "/system/identity", { signal }),
+  ]);
+
+  if (!isPlainObject(resource) || !isPlainObject(routerboard) || !isPlainObject(identity)) {
+    throw new MikrotikRestError(
+      "error",
+      "Resposta de diagnóstico em formato inválido do roteador MikroTik.",
+      "CONNECTION_ERROR",
+    );
+  }
+
+  const parsedVersion = parseMikrotikVersion(resource.version);
+  if (!parsedVersion) {
+    throw new MikrotikRestError(
+      "error",
+      "Versão do RouterOS em formato inválido.",
+      "CONNECTION_ERROR",
+    );
+  }
+
+  const observedModel = sanitizeShortToken(routerboard.model);
+  const observedIdentity = sanitizeShortToken(identity.name);
+
+  if (
+    resource.platform !== undefined &&
+    String(resource.platform).trim().toLowerCase() !== "mikrotik"
+  ) {
+    return {
+      status: "identity_mismatch",
+      model: observedModel,
+      firmware: parsedVersion.raw,
+      identity: observedIdentity,
+      observedState: null,
+    };
+  }
+
+  const expectedModel = sanitizeShortToken(target?.model);
+  if (!observedModel || (expectedModel && observedModel !== expectedModel)) {
+    return {
+      status: "identity_mismatch",
+      model: observedModel,
+      firmware: parsedVersion.raw,
+      identity: observedIdentity,
+      observedState: null,
+    };
+  }
+
+  if (!isSupportedDiagnosticLine(parsedVersion)) {
+    return {
+      status: "unsupported_version",
+      model: observedModel,
+      firmware: parsedVersion.raw,
+      identity: observedIdentity,
+      observedState: null,
+    };
+  }
+
+  const [interfacesRaw, addressesRaw] = await Promise.all([
+    request("GET", "/interface", { signal }),
+    request("GET", "/ip/address", { signal }),
+  ]);
+
+  const observedState = parseTopology({
+    interfacesRaw,
+    addressesRaw,
+    managementHost: target?.host,
+  });
+
+  return {
+    status: "valid",
+    model: observedModel,
+    firmware: parsedVersion.raw,
+    identity: observedIdentity,
+    observedState,
+  };
+}
+
+function makePreSendError(status, message, code, extra = null) {
+  const err = new HttpError(status, message);
+  err.code = code;
+  err.preSend = true;
+  if (extra && typeof extra === "object") {
+    Object.assign(err, extra);
+  }
+  return err;
+}
+
+function mapProbeFailureToPreSend(failure) {
+  const code = String(failure?.code ?? "").toUpperCase();
+  if (code === "TIMEOUT" || failure?.name === "AbortError") {
+    return makePreSendError(
+      504,
+      "Tempo limite esgotado na comunicação com o roteador.",
+      "TIMEOUT",
+    );
+  }
+  if (code === "AUTH_FAILED") {
+    return makePreSendError(
+      401,
+      "Falha de autenticação ao conectar no roteador.",
+      "AUTH_FAILED",
+    );
+  }
+  if (code === "IDENTITY_MISMATCH") {
+    return makePreSendError(
+      502,
+      "Identidade TLS do roteador não confere.",
+      "IDENTITY_MISMATCH",
+    );
+  }
+  if (code === "NO_ROUTE") {
+    return makePreSendError(
+      502,
+      "Sem rota de gerenciamento para o roteador.",
+      "NO_ROUTE",
+    );
+  }
+  return makePreSendError(
+    502,
+    "Falha ao abrir sessão HTTPS com o roteador MikroTik.",
+    "CONNECTION_ERROR",
+  );
+}
+
+async function resolveOperationsFactory(injectedFactory) {
+  if (typeof injectedFactory === "function") return injectedFactory;
+  try {
+    const mod = await import("./mikrotik-routeros-operations.mjs");
+    if (typeof mod?.createMikrotikOperations === "function") {
+      return mod.createMikrotikOperations;
+    }
+  } catch {
+    // Module B not available yet in isolated environment.
+  }
+  throw makePreSendError(
+    501,
+    "Módulo de operações MikroTik ainda não disponível neste ambiente.",
+    "UNSUPPORTED_VERSION",
+  );
+}
+
+export function createMikrotikRouterOsAdapter({
+  benchHost = null,
+  requestFactory = null,
+  operationsFactory = null,
+  connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
+} = {}) {
+  const canonicalBenchHost = canonicalIpOrNull(benchHost);
+  const clientFactory =
+    typeof requestFactory === "function"
+      ? requestFactory
+      : (opts) => createMikrotikRestClient(opts);
+
+  function supportedActions(context) {
+    if (!canonicalBenchHost || !context || typeof context !== "object") {
       return [];
-    },
-    async testConnection({ trust }) {
-      // Even before bench verification, validate trust profile fail-closed if HTTPS.
-      if (trust?.httpsTrustProfile) {
-        buildHttpsTrustOptions(trust.httpsTrustProfile);
-      }
+    }
+    const mgmtHost = canonicalIpOrNull(context.managementHost);
+    if (!mgmtHost || mgmtHost !== canonicalBenchHost) {
+      return [];
+    }
+    const registeredModel = sanitizeShortToken(context.model);
+    const observedModel = sanitizeShortToken(context.observedModel);
+    if (
+      registeredModel !== MIKROTIK_CANDIDATE_MODEL ||
+      observedModel !== MIKROTIK_CANDIDATE_MODEL
+    ) {
+      return [];
+    }
+    const parsedFirmware = parseMikrotikVersion(context.firmware);
+    if (!isApprovedCandidateFirmware(parsedFirmware)) {
+      return [];
+    }
+
+    const hasFreshObservedState = Object.hasOwn(context, "observedState");
+    const natReady = hasFreshObservedState
+      ? isCompleteTopology(context.observedState)
+      : context.connectionStatus === "valid" &&
+        Array.isArray(context.availableActions);
+
+    return natReady ? [...CANDIDATE_ACTIONS] : ["conntrack_clear"];
+  }
+
+  async function testConnection({
+    target,
+    credentials,
+    trust,
+    timeoutMs = connectTimeoutMs,
+    signal,
+  } = {}) {
+    if (trust?.sshHostFingerprint && !trust?.httpsTrustProfile) {
       return {
         status: "unsupported_version",
+        model: null,
         firmware: null,
         identity: null,
         observedState: null,
       };
-    },
-    async open() {
-      throw new HttpError(
-        501,
-        "Integração MikroTik ainda não homologada neste ambiente.",
+    }
+
+    const trustOptions = buildHttpsTrustOptions(trust?.httpsTrustProfile);
+
+    if (!credentials?.username || !credentials?.password) {
+      return {
+        status: "auth_failed",
+        model: null,
+        firmware: null,
+        identity: null,
+        observedState: null,
+      };
+    }
+
+    if (signal?.aborted) {
+      return {
+        status: "timeout",
+        model: null,
+        firmware: null,
+        identity: null,
+        observedState: null,
+      };
+    }
+
+    try {
+      const request = clientFactory({
+        host: target?.host,
+        port: target?.port,
+        credentials,
+        trust,
+        trustOptions,
+        timeoutMs,
+        signal,
+      });
+      return await probeRouter({ request, target, signal });
+    } catch (failure) {
+      return {
+        status:
+          typeof failure?.probeStatus === "string"
+            ? failure.probeStatus
+            : "error",
+        model: null,
+        firmware: null,
+        identity: null,
+        observedState: null,
+      };
+    }
+  }
+
+  async function open({
+    target,
+    expectedProfile = null,
+    credentials,
+    trust,
+    timeoutMs = connectTimeoutMs,
+    signal,
+  } = {}) {
+    if (signal?.aborted) {
+      throw makePreSendError(
+        504,
+        "Operação cancelada antes de conectar.",
+        "TIMEOUT",
       );
-    },
+    }
+
+    if (trust?.sshHostFingerprint && !trust?.httpsTrustProfile) {
+      throw makePreSendError(
+        501,
+        "Transporte SSH para MikroTik não suportado.",
+        "UNSUPPORTED_VERSION",
+      );
+    }
+
+    let trustOptions;
+    try {
+      trustOptions = buildHttpsTrustOptions(trust?.httpsTrustProfile);
+    } catch (err) {
+      throw makePreSendError(
+        422,
+        err?.message ?? "Perfil de confiança HTTPS inválido.",
+        "PRECONDITION_FAILED",
+      );
+    }
+
+    if (!credentials?.username || !credentials?.password) {
+      throw makePreSendError(
+        401,
+        "Credenciais do roteador ausentes.",
+        "AUTH_FAILED",
+      );
+    }
+
+    const handleAbortController = new AbortController();
+    const openSignal = combineSignals(signal, handleAbortController.signal);
+
+    const rawRequest = clientFactory({
+      host: target?.host,
+      port: target?.port,
+      credentials,
+      trust,
+      trustOptions,
+      timeoutMs,
+      signal: openSignal,
+    });
+
+    let probe;
+    try {
+      probe = await probeRouter({ request: rawRequest, target, signal: openSignal });
+    } catch (failure) {
+      throw mapProbeFailureToPreSend(failure);
+    }
+
+    const expectedModel = sanitizeShortToken(expectedProfile?.model);
+    const expectedFirmware = sanitizeShortToken(expectedProfile?.firmware);
+    const modelDrifted = Boolean(expectedModel && probe.model !== expectedModel);
+    const firmwareDrifted = Boolean(
+      expectedFirmware && probe.firmware !== expectedFirmware,
+    );
+
+    if (modelDrifted || firmwareDrifted) {
+      throw makePreSendError(
+        409,
+        "Perfil observado do roteador divergiu do último diagnóstico.",
+        "ROUTER_PROFILE_CHANGED",
+        {
+          observedProfile: {
+            model: probe.model,
+            firmware: probe.firmware,
+            identity: probe.identity,
+          },
+        },
+      );
+    }
+
+    if (probe.status !== "valid") {
+      throw makePreSendError(
+        probe.status === "unsupported_version" ? 422 : 502,
+        `Perfil do roteador inválido para operação (${probe.status}).`,
+        probe.status.toUpperCase(),
+      );
+    }
+
+    const allowedActions = supportedActions({
+      managementHost: target?.host,
+      model: target?.model ?? expectedModel,
+      observedModel: probe.model,
+      firmware: probe.firmware,
+      observedState: probe.observedState,
+    });
+
+    let closed = false;
+    const assertOpen = () => {
+      if (closed) {
+        throw makePreSendError(
+          409,
+          "Conexão com o roteador já encerrada.",
+          "PRECONDITION_FAILED",
+        );
+      }
+    };
+
+    const guardedRequest = async (method, path, options = {}) => {
+      assertOpen();
+      return rawRequest(method, path, options);
+    };
+
+    const observeTopology = async ({ signal: callSignal } = {}) => {
+      assertOpen();
+      const opSignal = combineSignals(openSignal, callSignal);
+      const [interfacesRaw, addressesRaw] = await Promise.all([
+        guardedRequest("GET", "/interface", { signal: opSignal }),
+        guardedRequest("GET", "/ip/address", { signal: opSignal }),
+      ]);
+      return parseTopology({
+        interfacesRaw,
+        addressesRaw,
+        managementHost: target?.host,
+      });
+    };
+
+    const createOps = await resolveOperationsFactory(operationsFactory);
+    const ops = await createOps({
+      request: guardedRequest,
+      observeTopology,
+      signal: openSignal,
+      timeoutMs,
+    });
+
+    if (
+      !ops ||
+      typeof ops.readState !== "function" ||
+      typeof ops.execute !== "function" ||
+      typeof ops.verify !== "function"
+    ) {
+      throw makePreSendError(
+        501,
+        "Implementação de operações MikroTik incompleta.",
+        "UNSUPPORTED_VERSION",
+      );
+    }
+
+    const close = async () => {
+      if (closed) return;
+      closed = true;
+      handleAbortController.abort();
+      if (typeof ops.close === "function") {
+        try {
+          await ops.close();
+        } catch {}
+      }
+    };
+
+    return {
+      async readState(context, options) {
+        assertOpen();
+        return ops.readState(context, options);
+      },
+      async execute(action, options) {
+        assertOpen();
+        if (
+          !action ||
+          typeof action !== "object" ||
+          !allowedActions.includes(action.type)
+        ) {
+          throw makePreSendError(
+            409,
+            "Ação não autorizada ou incompatível com o perfil qualificado.",
+            "PRECONDITION_FAILED",
+          );
+        }
+        return ops.execute(action, options);
+      },
+      async verify(context, options) {
+        assertOpen();
+        return ops.verify(context, options);
+      },
+      close,
+    };
+  }
+
+  return {
+    brand: "mikrotik",
+    transport: "https",
+    supportedActions,
+    testConnection,
+    open,
   };
 }
