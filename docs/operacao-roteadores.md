@@ -4,16 +4,20 @@
 
 ## 1. Configuração, migrações e limites de confiança
 
-- **Migrações obrigatórias**: execute `npm run db:migrate` antes de iniciar o painel; o servidor exige `001-initial.sql`, `002-auth-credentials-at.sql`, `003-companies-and-routers.sql` e `004-router-operations.sql`.
+- **Migrações obrigatórias**: execute `npm run db:migrate` antes de iniciar o painel; o servidor exige `001-initial.sql`, `002-auth-credentials-at.sql`, `003-companies-and-routers.sql`, `004-router-operations.sql` e `005-router-diagnostics.sql`. A migração `005-router-diagnostics.sql` adiciona as colunas opcionais `observed_model` e `observed_identity` em `routers`, preservando registros existentes.
 - **Variáveis de ambiente** (ver [.env.example](../.env.example)):
   - `ROUTER_CREDENTIAL_KEY_FILE` (ou `ROUTER_CREDENTIAL_KEY`): chave AES-256 base64 de 32 bytes externa ao PostgreSQL e aos backups para cifrar credenciais em `router_credentials` (`ciphertext`, `secret_ref`, `key_version`). Não há fallback para `MFA_KEY`.
   - `ROUTER_MANAGEMENT_CIDRS`: lista separada por vírgula de CIDRs permitidos para `managementHost` (padrão vazio nega tudo, fail-closed; faixas especiais como loopback, link-local e multicast são sempre rejeitadas).
   - `ROUTER_CONNECT_TIMEOUT_MS`: tempo limite finito em milissegundos para conexão e sondagem (500 a 30000; padrão 5000).
-  - `ROUTER_HTTPS_TRUST_PROFILES_FILE` / `ROUTER_HTTPS_TRUST_PROFILES`: perfis TLS nomeados com CA PEM ou pin SHA-256 para equipamentos HTTPS (proibido `rejectUnauthorized: false`).
+  - `ROUTER_HTTPS_TRUST_PROFILES_FILE` / `ROUTER_HTTPS_TRUST_PROFILES`: perfis TLS nomeados com CA PEM (`caPem` / `caFile`) e/ou pin SHA-256 (`sha256Pins` no formato `SHA256:<base64>` sobre o certificado DER), `minVersion` (`TLSv1.2` ou `TLSv1.3`) e `serverName` opcional (proibido `rejectUnauthorized: false`; mesmo usando apenas pin, a validação de cadeia confiável permanece ativa).
+    - **Uso de `serverName` como identidade TLS explícita**: quando informado no perfil, `serverName` é enviado como SNI para nomes DNS (omitido para IP literal por compatibilidade com `DEP0123`) e sobrepõe o `managementHost` na verificação de identidade/SAN do certificado (`tls.checkServerIdentity`). Caso um perfil com `serverName` compartilhado seja reutilizado em múltiplos equipamentos, qualquer roteador que apresente certificado válido para esse `serverName` satisfará a checagem de nome; recomenda-se emitir **CA própria + SAN com o IP de gerenciamento de cada roteador** ou configurar **pin SHA-256 individual por equipamento** quando um nome compartilhado for necessário.
   - `ROUTER_COMPANY_ROUTES`: mapa JSON `{ "<companyId>": { "routeId": "...", "cidrs": [...] } }` exigido quando duas empresas distintas utilizam o mesmo IP de gerenciamento em rotas separadas.
-- **Limites operacionais**:
-  - Endereços de gerenciamento exigem IP literal IPv4 ou IPv6 (sem resolução DNS, redirecionamentos HTTP ou proxy).
-  - Nenhuma entrada de usuário ou variável de produção habilita adaptadores simulados.
+  - `ROUTER_MIKROTIK_BENCH_HOST`: variável exclusiva para desenvolvimento e testes isolados (`NODE_ENV=development` ou `NODE_ENV=test`), vazia (`null`) por padrão e **rejeitada na inicialização em `NODE_ENV=production`**. Exige IP literal não proibido contido em `ROUTER_MANAGEMENT_CIDRS` e é repassada somente ao adaptador `mikrotik:https` (o slot `mikrotik:ssh` permanece sem transporte HTTPS e sem suporte a escrita). Mesmo com `ROUTER_MIKROTIK_BENCH_HOST` definido, a qualificação exige correspondência exata de IP, modelo cadastrado e observado, firmware, canal e topologia completa.
+- **Limites operacionais e gate de origem**:
+  - Endereços de gerenciamento exigem IP literal IPv4 ou IPv6 (sem resolução DNS, redirecionamentos HTTP ou proxy de ambiente; `createMikrotikRestClient` valida IP literal e porta `1..65535` antes de abrir requisição, sem fallback implícito para `localhost` ou porta padrão).
+  - Credenciais `Basic` no REST HTTPS são anexadas e enviadas somente após handshake TLS autenticado (`socket.encrypted && socket.authorized`), sem seguir redirecionamentos `3xx` e com limite de corpo de `1 MiB`.
+  - Toda mutação na API HTTP exige sessão válida, proteção CSRF, checagem estrita de `Origin` contra `APP_ORIGIN`, isolamento por empresa (`company_id` + `router_id`, retornando `404` fora do escopo e `403` para `viewer`), e autenticação recente (`requireStrong`) para alterações cadastrais, execução de operações e resolução de pendências.
+  - Nenhuma entrada de usuário ou variável de produção habilita adaptadores simulados ou ações de escrita em produção.
 
 ## 2. Separação entre conexão, diagnóstico, ação e verificação
 
@@ -25,17 +29,38 @@
   - `failed`: falha antes do envio (sem rota, identidade divergente, autenticação, conflito de regra/DMZ ou divergência de LAN/WAN). Não altera o equipamento e não bloqueia novas tentativas.
   - `inconclusive`: falha ou tempo limite após início do envio, ou verificação positiva ausente/inconclusiva. **Mantém o bloqueio de novas ações** no roteador até resolução administrativa explícita.
 
-## 3. Pendências de hardware e por que a produção mantém `availableActions: []`
+## 3. Bancada direta, aceite pelo painel e identificação pelo código observado
+
+### 3.1 Diferença entre bancada direta e aceite pelo painel
+
+- **Validação em bancada direta**: confirma comportamento da API REST/HTTPS no dispositivo real (leitura de `/rest/system/resource`, `/rest/system/routerboard`, `/rest/system/identity`, remoção individual de entradas no conntrack e tráfego TCP/UDP de encaminhamento/DMZ), mas não comprova o fluxo ponta a ponta do painel (persistência em PostgreSQL, locks, idempotência, reconciliação e bloqueio pré-envio).
+- **Aceite pelo painel**: exige executar `connection-test` e as operações pelo painel/API do servidor em instância isolada não produtiva, validando guarda de perfil (`expectedProfile`), proteção pré-envio antes de `dispatched_at`, confirmação por leitura positiva posterior (`verify()`), persistência pós-reinício, reversão ao estado anterior e isolamento RBAC entre empresas.
+- Enquanto o aceite completo pelo painel e a liberação controlada não forem concluídos, `NODE_ENV=production` mantém `availableActions: []` e bloqueia toda mutação remota no MikroTik e no Huawei AR280.
+
+### 3.2 Identificação pelo código observado, chave exata e matriz de qualificação
+
+No **MikroTik RouterOS 7.24.x (`mikrotik:https`)**:
+- `/rest/system/resource` fornece `platform` (esperado `"MikroTik"`), `version` (ex.: `"7.24.7 (long-term)"`) e o nome comercial `board-name` (ex.: `"hEX"`).
+- `/rest/system/routerboard` fornece o código real de hardware `model` (ex.: `"RB750Gr3"`), e `/rest/system/identity` fornece `name`.
+- O painel persiste `observed_model` e `observed_identity` de forma sanitizada e somente leitura na API HTTP (`POST`/`PATCH` rejeitam esses campos na entrada; alterações cadastrais relevantes os limpam junto do status de conexão), mantendo o `model` cadastrado e o `observedModel` em campos distintos.
+- **Diagnóstico (`connection-test`)**: aceita a linha `7.24.x` sem sufixo prerelease para leitura; versões fora da linha retornam `unsupported_version` preservando o `firmware` detectado; ausência de `platform: "MikroTik"` ou divergência/ausência de `routerboard.model` retorna `identity_mismatch`.
+- **Chave exata de escrita (somente não-produção)**: `supportedActions` libera ações apenas quando **todos** os critérios coincidem simultaneamente:
+  1. `NODE_ENV` em `development` ou `test` com `ROUTER_MIKROTIK_BENCH_HOST` igual ao `managementHost` canônico;
+  2. `model` cadastrado **e** `observedModel` iguais ao código exato `"RB750Gr3"` (o apelido comercial `"hEX"` nunca autoriza escrita);
+  3. Versão exata `"7.24.7"` e canal `"long-term"` sem prerelease;
+  4. Para `port_forward` e `dmz`, diagnóstico fresh com `lanNetworks` IPv4 (excluindo `/32` e faixas proibidas) e `wanTargets` (excluindo o IP de gerenciamento e interfaces inativas/loopback) não vazios e compatíveis com o cadastro; sem `observedState` fresh, `supportedActions` intersecta apenas as ações persistidas em `availableActions` e nunca restaura NAT a partir de array vazio ou `conntrack_clear` isolado.
+
+### 3.3 Pendências de hardware e por que a produção mantém `availableActions: []`
 
 No **Huawei eKit AR280** (`V600R025C10SPC200B833`), o levantamento inicial registrou apenas viabilidade de consultas via SSH/MDCLI (ver [RESUMO.md](../RESUMO.md)). **Ainda não foram comprovados em bancada física**:
 - Se o canal SSH `exec` com `"display version"` responde diretamente no AR280 ou se o equipamento exige sessão `shell` interativa no MDCLI;
 - O esquema JSON exato retornado pelo AR280 `V600R025C10SPC200B833` e o comando real para descoberta automática de interfaces/sub-redes `lanNetworks` e `wanTargets`;
-- Comandos de escrita, persistência pós-reinício e reversão para `conntrack_clear`, `port_forward` e `dmz` no Huawei AR280 e no MikroTik RouterOS (transporte HTTPS/REST).
+- Comandos de escrita, persistência pós-reinício e reversão para `conntrack_clear`, `port_forward` e `dmz` no Huawei AR280 e no fluxo completo pelo painel do MikroTik RouterOS.
 
 Por segurança operacional:
-- Nenhuma operação real de hardware é declarada como comprovada sem evidência de bancada.
-- Nenhum comando de escrita não validado em bancada é incluído ou habilitado por padrão; `supportedActions()` permanece `[]` em produção.
-- Cada ação só deve ser publicada em `availableActions` após homologação completa em equipamento de bancada.
+- Nenhuma operação real de hardware é declarada como comprovada sem evidência de bancada e aceite pelo painel.
+- Nenhum comando de escrita não validado é habilitado por padrão; `supportedActions()` permanece `[]` em produção.
+- Cada ação só deve ser publicada em `availableActions` após homologação completa em equipamento de bancada e atualização explícita da matriz de versões aprovadas.
 
 ## 4. Topologia de NAT, pré-requisitos e diferenças de resultado
 
@@ -56,7 +81,12 @@ Host interno (internalIp dentro de lanNetworks)
 - **Conntrack (`conntrack_clear`)**: limpa entradas ativas da tabela de rastreamento de conexões (derruba sessões NAT/estabelecidas em andamento). Mesmo após limpeza bem-sucedida, novas conexões podem reaparecer imediatamente; por isso, na reconciliação pós-queda (`reconcileInterrupted`), tabela vazia nunca é tratada como prova de execução.
 - **Redirecionamento de porta (`port_forward`)**: exige `protocol` (`tcp` ou `udp`), `externalPort` (`1..65535`), `internalIp` dentro de `lanNetworks`, `internalPort` (`1..65535`) e `wan` autorizada (inferida apenas quando houver exatamente uma entrada em `wanTargets`). Conflitos com regras existentes impedem o envio (`failed`).
 - **DMZ (`dmz`)**: exige `internalIp` dentro de `lanNetworks` e `wan` autorizada. Antes de alterar, o estado anterior estruturado de DMZ é registrado em `previous_state` para suporte à reversão. DMZ ativa conflitante na mesma WAN impede o envio (`failed`).
-- **NAT da operadora / topologia externa**: uma operação `confirmed` prova apenas que a regra ou DMZ foi aplicada e verificada no roteador gerenciado. Falha de acesso externo causada por CGNAT, firewall da operadora ou roteador upstream sem encaminhamento não torna a regra do roteador incorreta; valide a topologia antes de repetir alterações.
+- **Limitações comprovadas no RouterOS 7.24 (NAT, conntrack e estado `inconclusive`)**:
+  - **Conntrack (`conntrack_clear`)**: entradas podem reciclar `.id` entre `readState` e `execute`, e novas sessões podem surgir imediatamente após a remoção. O adaptador envia `DELETE /ip/firewall/connection/<id>` individual somente quando `.id` e tupla (`protocol`, `src-address`, `dst-address`, `reply-*`) ainda coincidem; `404` é tolerado se a conexão expirou antes da remoção, mas "ACK sem efeito" (tupla ainda presente no readback) falha sem reenvio. Após o início de escrita (`writeStarted`), erros nunca recebem `preSend: true` e evoluem para `inconclusive`.
+  - **Regras NAT (`port_forward` e `dmz`)**: apenas topologia IPv4 é aceita; regras recém-criadas podem retornar transitoriamente `invalid=true` no RouterOS (a verificação realiza espera curta limitada com polling antes de falhar como `inconclusive`). Regras `jump` na cadeia `dstnat`, listas/ranges de portas ou interfaces, regras ativas `invalid=true`, filtros `forward` bloqueantes ou ambíguos, colisões com portas de gerenciamento na WAN e conflitos pré-existentes bloqueiam a execução antes de `dispatched_at`.
+  - **Precedência e isolamento de DMZ**: regras criadas pelo painel recebem comentário estruturado (`corz-panel:pf:v1;...`, `corz-panel:dmz:v1;...`, `corz-panel:dmz-mgmt-exclude:v1;...`). `port_forward` usa `place-before` antes de DMZ ativa; `dmz` é posicionada após regras específicas e exige exclusão prévia de portas de gerenciamento na WAN (`action=accept` em `dstnat` antes da DMZ ou `!mgmtHost` quando isolada), bloqueando com `topology_mismatch` caso a exposição do gerenciamento não seja comprovadamente segura.
+  - **NAT da operadora / topologia externa**: uma operação `confirmed` prova apenas que a regra ou DMZ foi aplicada e verificada no roteador gerenciado. Falha de acesso externo causada por CGNAT, firewall da operadora ou roteador upstream sem encaminhamento não torna a regra do roteador incorreta; valide a topologia antes de repetir alterações.
+  - **Estado `inconclusive`**: qualquer timeout, abort ou erro após `dispatched_at` (bem como verificação negativa ou tabela inconsistente em `verify()`) mantém a operação como `inconclusive`, travando novas operações naquele equipamento até conferência física/manual e resolução administrativa auditada.
 
 ## 5. Reconciliação após reinício e resolução administrativa
 
@@ -65,13 +95,23 @@ Host interno (internalIp dentro de lanNetworks)
 - Tentativas órfãs de `port_forward` e `dmz` só passam a `confirmed` se uma leitura somente-leitura comprovar positivamente a regra/DMZ exatamente solicitada; caso contrário permanecem `inconclusive`.
 - Uma operação `inconclusive` exige verificação manual fora do painel e resolução por administrador global com autenticação recente (`POST /api/operations/:operationId/resolve` ou a rota com escopo `POST /api/companies/:companyId/routers/:routerId/operations/:operationId/resolve`, com `{ reason }`), preservando `status: 'inconclusive'` no histórico e liberando novas operações no equipamento.
 
-## 6. Checklist de homologação e reversão em bancada
+## 6. Passos operacionais: migração 005, diagnóstico, testes, drift e rollback
 
-Antes de habilitar qualquer ação de escrita para um modelo/firmware:
-
-1. **Preparação**: validar acesso na rede de gerenciamento, identidade SSH/HTTPS, hora NTP do equipamento e backup da configuração atual fora do painel.
-2. **Teste de leitura**: executar `connection-test` e confirmar correspondência exata de modelo, firmware, `lanNetworks` e `wanTargets`.
-3. **Redirecionamento de porta**: aplicar uma regra controlada de teste, verificar presença e precedência na tabela do equipamento, validar tráfego a partir de origem externa autorizada e remover a regra ao concluir, confirmando preservação das demais regras.
-4. **DMZ**: registrar o estado anterior (`previous_state`), aplicar DMZ para IP de teste, confirmar destino/precedência e restaurar exatamente o estado anterior registrado, verificando conectividade normal.
-5. **Limpeza de conntrack**: validar que a consulta de sessão antes/depois remove as entradas observadas sem afetar configurações persistentes do equipamento.
-6. **Reversão imediata**: caso ocorra resultado `inconclusive` ou comportamento inesperado em bancada, interromper novas execuções no painel (o bloqueio já fica ativo), restaurar o estado anterior registrado (`previous_state` no caso de DMZ) ou remover manualmente a regra de teste no equipamento e só então registrar a resolução administrativa.
+1. **Migração 005 e preparação**:
+   - Execute `npm run db:migrate` para aplicar `005-router-diagnostics.sql` (colunas anuláveis `observed_model` e `observed_identity`, preservando cadastros existentes e histórico).
+   - Valide acesso na rede de gerenciamento, hora NTP do equipamento e backup da configuração atual fora do painel. Em ambiente isolado de desenvolvimento/teste, configure `ROUTER_MANAGEMENT_CIDRS`, `ROUTER_HTTPS_TRUST_PROFILES` (preferencialmente CA + SAN do IP ou pin individual) e, apenas quando autorizado para ensaio na bancada, `ROUTER_MIKROTIK_BENCH_HOST`. Nunca aponte variáveis de teste ao banco ou equipamento de produção.
+2. **Diagnóstico e testes automatizados**:
+   - Execute `connection-test` pelo painel e confirme `connectionStatus: "valid"`, `observedModel: "RB750Gr3"`, `firmware: "7.24.7 (long-term)"`, `observedIdentity` e compatibilidade de `lanNetworks`/`wanTargets`.
+   - Para suíte automatizada, utilize exclusivamente banco PostgreSQL descartável em loopback com `TEST_DATABASE_URL`, `TEST_BACKUP_SOURCE_URL` e `TEST_BACKUP_DESTINATION_URL` sintéticas e mutuamente distintas, executando `npm test` (ou testes focados) e `npm run build`.
+3. **Homologação controlada no painel (bancada isolada)**:
+   - **Redirecionamento de porta**: aplicar uma regra controlada de teste (TCP e UDP), verificar presença, `invalid=false` e precedência antes da DMZ na tabela do equipamento, validar tráfego a partir de origem externa autorizada, confirmar persistência após reinício e remover a regra ao concluir, preservando as demais regras.
+   - **DMZ**: registrar o estado anterior (`previous_state`), aplicar DMZ para IP de teste, confirmar destino, exclusão de gerência e precedência após regras específicas, verificar após reinício e restaurar exatamente o estado anterior registrado.
+   - **Limpeza de conntrack**: validar com sessões conhecidas que a consulta/remoção por `.id` + tupla remove as entradas observadas sem afetar configurações persistentes e restabelece o acesso HTTPS ao painel/roteador.
+4. **Detecção de drift pré-envio (`ROUTER_PROFILE_CHANGED`)**:
+   - Antes de abrir o executor de ações (`openTarget`), o serviço envia `expectedProfile: { model: observedModel, firmware }` para `adapter.open()`, que exige ambos preenchidos e resonda o equipamento antes de criar o handle.
+   - Somente quando o equipamento confirma `platform: "MikroTik"` e reporta modelo ou firmware positivo diferente do diagnosticado, `open()` lança `ROUTER_PROFILE_CHANGED` (`preSend: true`); o serviço invalida os diagnósticos (`connection_status = 'untested'`, `available_actions = '[]'`, mantendo `config_version`) no mesmo executor sem deadlock e bloqueia a operação (`failed: precondition_failed` com `dispatched_at` nulo).
+   - Erros de autenticação, TLS, timeout ou ausência de `routerboard.model` não fingem drift: retornam o código sanitizado correspondente (inclusive `identity_mismatch` sem vazar diagnóstico bruto) e preservam o diagnóstico existente. Se o diagnóstico fresh ou `readState` perder a capacidade para a ação solicitada (ex.: topologia esvaziada), a sessão falha com `preSend: true` em `readState` antes de gravar `dispatched_at`.
+5. **Rollback imediato**:
+   - **No painel/serviço**: remova `ROUTER_MIKROTIK_BENCH_HOST` (ou inicie com `NODE_ENV=production`) para fechar imediatamente todas as ações MikroTik (`availableActions: []`). Caso exista operação `inconclusive`, confirme manualmente o estado real no roteador antes de registrar a resolução administrativa.
+   - **No equipamento**: restaure o estado anterior registrado (`previous_state` em DMZ) ou remova manualmente apenas as regras criadas com prefixo `corz-panel:` (`pf:v1`, `dmz:v1`, `dmz-mgmt-exclude:v1`), confirmando que o acesso de gerenciamento e as regras preexistentes permanecem intactos.
+   - **No banco de dados**: a migração `005-router-diagnostics.sql` é puramente aditiva com colunas opcionais; reversões de código da aplicação continuam compatíveis com o schema sem perda de registros.
