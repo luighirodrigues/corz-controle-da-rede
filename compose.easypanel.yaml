@@ -1,0 +1,76 @@
+services:
+  tls-init:
+    image: postgres:17-alpine
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        if [ -s /tls/server.key ] && [ -s /tls/server.crt ] && [ -s /tls/ca.crt ]; then exit 0; fi
+        apk add --no-cache openssl
+        umask 077
+        scratch=$$(mktemp -d)
+        trap 'rm -rf "$$scratch"' EXIT
+        openssl req -x509 -newkey rsa:3072 -nodes -sha256 -days 825 -subj '/CN=Corz Controle da Rede DB CA' -keyout "$$scratch/ca.key" -out "$$scratch/ca.crt"
+        openssl req -new -newkey rsa:3072 -nodes -subj '/CN=postgres' -keyout "$$scratch/server.key" -out "$$scratch/server.csr"
+        printf '%s\n' 'subjectAltName=DNS:postgres' 'extendedKeyUsage=serverAuth' > "$$scratch/ext"
+        openssl x509 -req -in "$$scratch/server.csr" -CA "$$scratch/ca.crt" -CAkey "$$scratch/ca.key" -CAcreateserial -sha256 -days 825 -extfile "$$scratch/ext" -out "$$scratch/server.crt"
+        install -o postgres -g postgres -m 600 "$$scratch/server.key" /tls/server.key
+        install -m 644 "$$scratch/server.crt" /tls/server.crt
+        install -m 644 "$$scratch/ca.crt" /tls/ca.crt
+    volumes:
+      - postgres-tls:/tls
+      - type: tmpfs
+        target: /var/lib/postgresql/data
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    command: ["postgres", "-c", "ssl=on", "-c", "ssl_cert_file=/tls/server.crt", "-c", "ssl_key_file=/tls/server.key"]
+    environment:
+      POSTGRES_DB: corz_rede
+      POSTGRES_USER: corz_rede
+      POSTGRES_PASSWORD: ${CORZ_DATABASE_PASSWORD:?senha do banco obrigatoria}
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "corz_rede", "-d", "corz_rede"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    depends_on:
+      tls-init:
+        condition: service_completed_successfully
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - postgres-tls:/tls:ro
+    networks: [data]
+  painel:
+    build: .
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "-ec"]
+    command: ['node scripts/migrate.mjs && exec node server/index.mjs']
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "3080"
+      APP_ORIGIN: ${CORZ_APP_ORIGIN:?origem HTTPS do painel obrigatoria}
+      COOKIE_SECURE: "true"
+      DATABASE_URL: postgresql://corz_rede:${CORZ_DATABASE_PASSWORD}@postgres:5432/corz_rede?sslmode=verify-full&sslrootcert=/tls/ca.crt
+      MFA_KEY: ${CORZ_MFA_KEY:?chave MFA obrigatoria}
+      ROUTER_CREDENTIAL_KEY: ${CORZ_ROUTER_KEY:?chave de equipamentos obrigatoria}
+      RESOLVER_URL: https://127.0.0.1:1
+      RESOLVER_USERNAME: desativado
+      RESOLVER_PASSWORD: ${CORZ_OFFLINE_RESOLVER_KEY:?configuracao local obrigatoria}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - postgres-tls:/tls:ro
+    networks: [default, data]
+networks:
+  default:
+    external: true
+    name: easypanel
+  data:
+    internal: true
+volumes:
+  postgres-data:
+  postgres-tls:
