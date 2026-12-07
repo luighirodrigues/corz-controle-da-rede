@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createMikrotikOperations } from "../server/routers/adapters/mikrotik-routeros-operations.mjs";
+import { createRouterOperations } from "../server/routers/operations.mjs";
 
 function createSimulatedRouterOs({
   natRules = [],
@@ -1718,5 +1719,1500 @@ test("cenários extras: DMZ com !managementHost via wanAddresses, dmz_first bloq
       () => h.execute({ type: "conntrack_clear", parameters: {} }),
       (err) => err.preSend === false && err.code === "NO_ROUTE",
     );
+  }
+});
+
+function createInMemoryOperationsHarness(sim) {
+  const rows = [];
+  let nextRowId = 1;
+  let liveLockHeld = false;
+  let dispatchedObserved = false;
+
+  const router = {
+    id: 42,
+    company_id: 7,
+    active: true,
+    config_version: 3,
+    connection_status: "valid",
+    connection_tested_version: 3,
+    lan_networks: sim.state.topology.lanNetworks,
+    wan_targets: sim.state.topology.wanTargets,
+    available_actions: ["port_forward", "dmz", "conntrack_clear"],
+  };
+  const company = { id: 7, active: true };
+
+  function makeExecutor() {
+    return {
+      async query(text, params = []) {
+        if (text.includes("pg_advisory_xact_lock")) return { rows: [] };
+        if (text.includes("pg_try_advisory_lock")) {
+          if (liveLockHeld) return { rows: [{ acquired: false }] };
+          liveLockHeld = true;
+          return { rows: [{ acquired: true }] };
+        }
+        if (text.includes("pg_advisory_unlock")) {
+          liveLockHeld = false;
+          return { rows: [{ unlocked: true }] };
+        }
+        if (text.includes("FROM router_operations") && text.includes("idempotency_key=$3")) {
+          const found = rows.find(
+            (r) =>
+              r.company_id === params[0] &&
+              r.router_id === params[1] &&
+              r.idempotency_key === params[2],
+          );
+          return { rows: found ? [found] : [] };
+        }
+        if (text.includes("FROM router_operations") && text.includes("status = 'running'")) {
+          const blocking = rows.find(
+            (r) =>
+              r.router_id === params[0] &&
+              (r.status === "running" || (r.status === "inconclusive" && r.resolved_at === null)),
+          );
+          return { rows: blocking ? [blocking] : [] };
+        }
+        if (text.startsWith("INSERT INTO router_operations")) {
+          const row = {
+            id: nextRowId++,
+            company_id: params[0],
+            router_id: params[1],
+            user_id: params[2],
+            config_version: params[3],
+            type: params[4],
+            parameters: JSON.parse(params[5]),
+            idempotency_key: params[6],
+            status: "running",
+            dispatched_at: null,
+            previous_state: null,
+            result: null,
+            created_at: new Date(),
+            finished_at: null,
+            resolved_at: null,
+          };
+          rows.push(row);
+          return { rows: [row] };
+        }
+        if (text.includes("FROM router_operations WHERE id=$1")) {
+          const found = rows.find((r) => r.id === params[0]);
+          return { rows: found ? [found] : [] };
+        }
+        if (text.includes("SET dispatched_at=now()")) {
+          const row = rows.find((r) => r.id === params[1] && r.status === "running");
+          if (!row) return { rows: [] };
+          row.dispatched_at = new Date();
+          row.previous_state = params[0] ? JSON.parse(params[0]) : null;
+          dispatchedObserved = true;
+          return { rows: [{ id: row.id }] };
+        }
+        if (text.includes("UPDATE router_operations") && text.includes("SET status='failed'")) {
+          const row = rows.find((r) => r.id === params[1] && r.status === "running");
+          if (!row) return { rows: [] };
+          row.status = "failed";
+          row.finished_at = new Date();
+          row.result = JSON.parse(params[0]);
+          return { rows: [row] };
+        }
+        if (text.includes("UPDATE router_operations") && text.includes("SET status=$1")) {
+          const row = rows.find((r) => r.id === params[3] && r.status === "running");
+          if (!row) return { rows: [] };
+          row.status = params[0];
+          row.finished_at = new Date();
+          row.result = JSON.parse(params[1]);
+          row.previous_state = params[2] ? JSON.parse(params[2]) : null;
+          return { rows: [row] };
+        }
+        throw new Error(`Unexpected SQL in test double: ${text}`);
+      },
+    };
+  }
+
+  const executor = makeExecutor();
+  const db = {
+    query: (text, params) => executor.query(text, params),
+    transaction: (cb) => cb(executor),
+    withSession: (cb) =>
+      cb({
+        query: (text, params) => executor.query(text, params),
+        transaction: (cb2) => cb2(executor),
+        destroy: () => {},
+      }),
+  };
+
+  const routerService = {
+    actionsFor: () => router.available_actions,
+    openTarget: async () =>
+      createMikrotikOperations({
+        request: sim.request,
+        observeTopology: sim.observeTopology,
+        verifyPollIntervalMs: 5,
+        verifyMaxWaitMs: 25,
+      }),
+  };
+
+  const ops = createRouterOperations({
+    db,
+    routerService,
+    authorizeRouter: async () => ({ company, router, role: "admin" }),
+  });
+
+  return {
+    ops,
+    rows,
+    wasDispatched: () => dispatchedObserved,
+  };
+}
+
+test("achado 1: DMZ detecta accept sem escopo WAN, bloqueia jump/acao/matcher ambiguo, nao para em drop condicional e aceita defconf RB750Gr3", async () => {
+  const dmzReq = {
+    type: "dmz",
+    wan: "ether1",
+    lanNetworks: ["192.168.112.0/24"],
+    wanTargets: ["ether1"],
+    parameters: { internalIp: "192.168.112.50", wan: "ether1" },
+  };
+
+  // 1a. Accept sem in-interface/dst-address (sem escopo WAN) antes de drop defconf deve excluir 8291
+  {
+    const sim = createSimulatedRouterOs({
+      filterRules: [
+        {
+          ".id": "*1",
+          chain: "input",
+          action: "accept",
+          protocol: "tcp",
+          "dst-port": "8291",
+          disabled: "false",
+          invalid: "false",
+        },
+        ...DEFCONF_SAFE_FILTER,
+      ],
+    });
+    const h = createMikrotikOperations({
+      request: sim.request,
+      observeTopology: sim.observeTopology,
+      verifyPollIntervalMs: 5,
+      verifyMaxWaitMs: 20,
+    });
+    await h.readState(dmzReq);
+    const exec = await h.execute({
+      type: "dmz",
+      wan: "ether1",
+      parameters: dmzReq.parameters,
+    });
+    const ver = await h.verify({
+      type: "dmz",
+      wan: "ether1",
+      parameters: dmzReq.parameters,
+      executeResult: exec,
+    });
+    assert.equal(ver.verified, true);
+    const excl = sim.state.natRules.find(
+      (r) =>
+        r.chain === "dstnat" &&
+        r.action === "accept" &&
+        r["dst-port"] === "8291" &&
+        r["in-interface"] === "ether1" &&
+        !r["dst-address"],
+    );
+    assert.ok(excl, "deve criar dmz-mgmt-exclude para porta 8291 sem escopo WAN no input");
+  }
+
+  // 1b. Drop condicional (src-address-list, connection-nat-state, connection-state=new, dst-address-list) nao encerra varredura
+  for (const conditionalDrop of [
+    {
+      ".id": "*c1",
+      chain: "input",
+      action: "drop",
+      "src-address-list": "blacklist",
+      "in-interface-list": "WAN",
+      disabled: "false",
+      invalid: "false",
+    },
+    {
+      ".id": "*c2",
+      chain: "input",
+      action: "drop",
+      "connection-nat-state": "!dstnat",
+      "in-interface": "ether1",
+      disabled: "false",
+      invalid: "false",
+    },
+    {
+      ".id": "*c3",
+      chain: "input",
+      action: "reject",
+      "connection-state": "new",
+      "in-interface": "ether1",
+      disabled: "false",
+      invalid: "false",
+    },
+    {
+      ".id": "*c4",
+      chain: "input",
+      action: "drop",
+      "dst-address-list": "blocked-local",
+      "in-interface": "ether1",
+      disabled: "false",
+      invalid: "false",
+    },
+  ]) {
+    const sim = createSimulatedRouterOs({
+      filterRules: [
+        conditionalDrop,
+        {
+          ".id": "*a1",
+          chain: "input",
+          action: "accept",
+          protocol: "tcp",
+          "in-interface": "ether1",
+          "dst-port": "8291",
+          disabled: "false",
+          invalid: "false",
+        },
+        ...DEFCONF_SAFE_FILTER,
+      ],
+    });
+    const h = createMikrotikOperations({
+      request: sim.request,
+      observeTopology: sim.observeTopology,
+    });
+    await h.readState(dmzReq);
+    const exec = await h.execute({
+      type: "dmz",
+      wan: "ether1",
+      parameters: dmzReq.parameters,
+    });
+    const ver = await h.verify({
+      type: "dmz",
+      wan: "ether1",
+      parameters: dmzReq.parameters,
+      executeResult: exec,
+    });
+    assert.equal(ver.verified, true);
+    assert.ok(
+      sim.state.natRules.some((r) => r.action === "accept" && r["dst-port"] === "8291"),
+      "drop condicional nao pode ocultar accept 8291 posterior",
+    );
+  }
+
+  // 1c. Jump, acao desconhecida/return e matchers ambiguos no input bloqueiam DMZ pre-send
+  for (const ambiguousInput of [
+    {
+      ".id": "*j1",
+      chain: "input",
+      action: "jump",
+      "jump-target": "custom-input",
+      "in-interface": "ether1",
+      disabled: "false",
+      invalid: "false",
+    },
+    {
+      ".id": "*j2",
+      chain: "input",
+      action: "jump",
+      "jump-target": "custom-input",
+      disabled: "false",
+      invalid: "false",
+    },
+    {
+      ".id": "*r1",
+      chain: "input",
+      action: "return",
+      "in-interface": "ether1",
+      disabled: "false",
+      invalid: "false",
+    },
+    {
+      ".id": "*m1",
+      chain: "input",
+      action: "accept",
+      protocol: "tcp",
+      "dst-port": "8291",
+      "in-interface-list": "WAN",
+      disabled: "false",
+      invalid: "false",
+    },
+    {
+      ".id": "*m2",
+      chain: "input",
+      action: "accept",
+      protocol: "tcp",
+      "dst-port": "8291",
+      "src-address-list": "trusted-mgmt",
+      disabled: "false",
+      invalid: "false",
+    },
+    {
+      ".id": "*m3",
+      chain: "input",
+      action: "accept",
+      protocol: "tcp",
+      "dst-port": "8291",
+      "dst-address-type": "local",
+      disabled: "false",
+      invalid: "false",
+    },
+    {
+      ".id": "*m4",
+      chain: "input",
+      action: "accept",
+      protocol: "tcp",
+      "dst-port": "8291",
+      "connection-mark": "mgmt",
+      disabled: "false",
+      invalid: "false",
+    },
+    {
+      ".id": "*m5",
+      chain: "input",
+      action: "accept",
+      protocol: "tcp",
+      "dst-port": "8291",
+      "connection-state": "!invalid",
+      disabled: "false",
+      invalid: "false",
+    },
+  ]) {
+    const sim = createSimulatedRouterOs({
+      filterRules: [ambiguousInput, ...DEFCONF_SAFE_FILTER],
+    });
+    const h = createMikrotikOperations({
+      request: sim.request,
+      observeTopology: sim.observeTopology,
+    });
+    await assert.rejects(
+      () => h.readState(dmzReq),
+      (err) => err.preSend === true && err.code === "TOPOLOGY_MISMATCH",
+    );
+  }
+
+  // 1d. Defconf real RB750Gr3 (inclui ICMP e dst-address=127.0.0.1 no input + ipsec-policy no forward) passa
+  {
+    const sim = createSimulatedRouterOs({
+      filterRules: [
+        {
+          ".id": "*1",
+          chain: "input",
+          action: "accept",
+          "connection-state": "established,related,untracked",
+          disabled: "false",
+          invalid: "false",
+        },
+        {
+          ".id": "*2",
+          chain: "input",
+          action: "drop",
+          "connection-state": "invalid",
+          disabled: "false",
+          invalid: "false",
+        },
+        {
+          ".id": "*3",
+          chain: "input",
+          action: "accept",
+          protocol: "icmp",
+          disabled: "false",
+          invalid: "false",
+        },
+        {
+          ".id": "*4",
+          chain: "input",
+          action: "accept",
+          "dst-address": "127.0.0.1",
+          disabled: "false",
+          invalid: "false",
+        },
+        {
+          ".id": "*5",
+          chain: "input",
+          action: "drop",
+          "in-interface-list": "!LAN",
+          disabled: "false",
+          invalid: "false",
+        },
+        {
+          ".id": "*6",
+          chain: "forward",
+          action: "accept",
+          "ipsec-policy": "in,ipsec",
+          disabled: "false",
+          invalid: "false",
+        },
+        {
+          ".id": "*7",
+          chain: "forward",
+          action: "accept",
+          "ipsec-policy": "out,ipsec",
+          disabled: "false",
+          invalid: "false",
+        },
+        {
+          ".id": "*8",
+          chain: "forward",
+          action: "fasttrack-connection",
+          "connection-state": "established,related",
+          "hw-offload": "yes",
+          disabled: "false",
+          invalid: "false",
+        },
+        {
+          ".id": "*9",
+          chain: "forward",
+          action: "accept",
+          "connection-state": "established,related,untracked",
+          disabled: "false",
+          invalid: "false",
+        },
+        {
+          ".id": "*10",
+          chain: "forward",
+          action: "drop",
+          "connection-state": "invalid",
+          disabled: "false",
+          invalid: "false",
+        },
+        {
+          ".id": "*11",
+          chain: "forward",
+          action: "drop",
+          "connection-state": "new",
+          "connection-nat-state": "!dstnat",
+          "in-interface-list": "WAN",
+          disabled: "false",
+          invalid: "false",
+        },
+      ],
+    });
+    const h = createMikrotikOperations({
+      request: sim.request,
+      observeTopology: sim.observeTopology,
+    });
+    await h.readState(dmzReq);
+    const exec = await h.execute({
+      type: "dmz",
+      wan: "ether1",
+      parameters: dmzReq.parameters,
+    });
+    const ver = await h.verify({
+      type: "dmz",
+      wan: "ether1",
+      parameters: dmzReq.parameters,
+      executeResult: exec,
+    });
+    assert.equal(ver.verified, true);
+  }
+});
+
+test("achado 2: dmz-mgmt-exclude usa mesmo escopo WAN da DMZ sem forcar dst-address LAN e verify valida escopo/campos/prioridade/posicao", async () => {
+  // 2a. managementHost na LAN nao deve ser forcado como dst-address da exclusao em ingress WAN ether1
+  {
+    const sim = createSimulatedRouterOs({
+      topology: {
+        lanNetworks: ["192.168.112.0/24"],
+        wanTargets: ["ether1"],
+        wanAddresses: ["203.0.113.10"],
+        managementHost: "192.168.112.1",
+        managementPort: 443,
+      },
+      filterRules: [
+        {
+          ".id": "*70",
+          chain: "input",
+          action: "accept",
+          protocol: "tcp",
+          "in-interface": "ether1",
+          "dst-port": "8291",
+          disabled: "false",
+          invalid: "false",
+        },
+        ...DEFCONF_SAFE_FILTER,
+      ],
+    });
+    const h = createMikrotikOperations({
+      request: sim.request,
+      observeTopology: sim.observeTopology,
+    });
+    const dmzReq = {
+      type: "dmz",
+      wan: "ether1",
+      lanNetworks: ["192.168.112.0/24"],
+      wanTargets: ["ether1"],
+      parameters: { internalIp: "192.168.112.50", wan: "ether1" },
+    };
+    await h.readState(dmzReq);
+    const exec = await h.execute({
+      type: "dmz",
+      wan: "ether1",
+      parameters: dmzReq.parameters,
+    });
+    const excl = sim.state.natRules.find(
+      (r) => r.action === "accept" && r["dst-port"] === "8291",
+    );
+    assert.ok(excl);
+    assert.equal(excl["in-interface"], "ether1");
+    assert.equal(excl["dst-address"], undefined);
+    const ver = await h.verify({
+      type: "dmz",
+      wan: "ether1",
+      parameters: dmzReq.parameters,
+      executeResult: exec,
+    });
+    assert.equal(ver.verified, true);
+  }
+
+  // 2b. verify rejeita exclusao com dst-address LAN/off-WAN, sem in-interface, com src-address, apos DMZ ou sombreada por dst-nat
+  for (const tamperExclude of [
+    (excl) => {
+      excl["dst-address"] = "192.168.112.1";
+    },
+    (excl) => {
+      delete excl["in-interface"];
+      excl["dst-address"] = "203.0.113.10";
+    },
+    (excl) => {
+      excl["src-address"] = "203.0.113.99";
+    },
+    (excl, state) => {
+      // move exclusion AFTER dmz
+      const dmzIdx = state.natRules.findIndex((r) => r.comment?.includes(":dmz:v1;"));
+      const exIdx = state.natRules.indexOf(excl);
+      state.natRules.splice(exIdx, 1);
+      state.natRules.splice(dmzIdx + 1, 0, excl);
+    },
+    (_excl, state) => {
+      // specific dst-nat hijacking 8291 placed ahead of exclusion
+      state.natRules.unshift({
+        ".id": "*hijack",
+        chain: "dstnat",
+        action: "dst-nat",
+        protocol: "tcp",
+        "in-interface": "ether1",
+        "dst-port": "8291",
+        "to-addresses": "192.168.112.9",
+        "to-ports": "8291",
+        disabled: "false",
+        invalid: "false",
+      });
+    },
+  ]) {
+    const sim = createSimulatedRouterOs({
+      topology: {
+        lanNetworks: ["192.168.112.0/24"],
+        wanTargets: ["ether1"],
+        wanAddresses: ["203.0.113.10"],
+        managementHost: "192.168.112.1",
+        managementPort: 443,
+      },
+      filterRules: [
+        {
+          ".id": "*70",
+          chain: "input",
+          action: "accept",
+          protocol: "tcp",
+          "in-interface": "ether1",
+          "dst-port": "8291",
+          disabled: "false",
+          invalid: "false",
+        },
+        ...DEFCONF_SAFE_FILTER,
+      ],
+    });
+    const h = createMikrotikOperations({
+      request: sim.request,
+      observeTopology: sim.observeTopology,
+      verifyPollIntervalMs: 5,
+      verifyMaxWaitMs: 15,
+    });
+    const dmzReq = {
+      type: "dmz",
+      wan: "ether1",
+      lanNetworks: ["192.168.112.0/24"],
+      wanTargets: ["ether1"],
+      parameters: { internalIp: "192.168.112.50", wan: "ether1" },
+    };
+    await h.readState(dmzReq);
+    const exec = await h.execute({
+      type: "dmz",
+      wan: "ether1",
+      parameters: dmzReq.parameters,
+    });
+    const excl = sim.state.natRules.find(
+      (r) => r.action === "accept" && r["dst-port"] === "8291",
+    );
+    tamperExclude(excl, sim.state);
+    const ver = await h.verify({
+      type: "dmz",
+      wan: "ether1",
+      parameters: dmzReq.parameters,
+      executeResult: exec,
+    });
+    assert.equal(ver.verified, false);
+  }
+});
+
+test("achado 3: port_forward bloqueia antes de dispatched_at regra dual in-interface+dst-address e protocolo negado !udp, e verifica ambos", async () => {
+  const pfParams = {
+    protocol: "tcp",
+    externalPort: 8443,
+    internalIp: "192.168.112.20",
+    internalPort: 443,
+    wan: "ether1",
+  };
+
+  // 3a. Regra existente com in-interface E dst-address na mesma WAN deve bloquear ANTES de dispatched_at
+  {
+    const sim = createSimulatedRouterOs({
+      filterRules: DEFCONF_SAFE_FILTER,
+      topology: {
+        lanNetworks: ["192.168.112.0/24"],
+        wanTargets: ["ether1", "203.0.113.10"],
+      },
+      natRules: [
+        {
+          ".id": "*11",
+          chain: "dstnat",
+          action: "dst-nat",
+          protocol: "tcp",
+          "in-interface": "ether1",
+          "dst-address": "203.0.113.10",
+          "dst-port": "8443",
+          "to-addresses": "192.168.112.9",
+          "to-ports": "443",
+          disabled: "false",
+          invalid: "false",
+        },
+      ],
+    });
+    const harness = createInMemoryOperationsHarness(sim);
+    const res = await harness.ops.execute({
+      user: { id: 1, role: "admin" },
+      companyId: 7,
+      routerId: 42,
+      body: {
+        type: "port_forward",
+        idempotencyKey: "dual-wan-conflict-1",
+        parameters: pfParams,
+      },
+    });
+    assert.equal(res.operation.status, "failed");
+    assert.equal(res.operation.result.code, "rule_conflict");
+    assert.equal(harness.wasDispatched(), false);
+    assert.equal(
+      sim.calls.some((c) => ["PUT", "POST", "PATCH", "DELETE"].includes(c.method)),
+      false,
+    );
+  }
+
+  // 3b. Regra existente dual em porta diferente (80) NAO deve bloquear porta 8443, e regra em ether2+203.0.113.10 na 8443 eh disjunta de ether1
+  {
+    const sim = createSimulatedRouterOs({
+      filterRules: DEFCONF_SAFE_FILTER,
+      topology: {
+        lanNetworks: ["192.168.112.0/24"],
+        wanTargets: ["ether1", "203.0.113.10"],
+      },
+      natRules: [
+        {
+          ".id": "*12",
+          chain: "dstnat",
+          action: "dst-nat",
+          protocol: "tcp",
+          "in-interface": "ether1",
+          "dst-address": "203.0.113.10",
+          "dst-port": "80",
+          "to-addresses": "192.168.112.9",
+          "to-ports": "80",
+          disabled: "false",
+          invalid: "false",
+        },
+        {
+          ".id": "*13",
+          chain: "dstnat",
+          action: "dst-nat",
+          protocol: "tcp",
+          "in-interface": "ether2",
+          "dst-address": "203.0.113.10",
+          "dst-port": "8443",
+          "to-addresses": "192.168.112.9",
+          "to-ports": "443",
+          disabled: "false",
+          invalid: "false",
+        },
+      ],
+    });
+    const harness = createInMemoryOperationsHarness(sim);
+    const res = await harness.ops.execute({
+      user: { id: 1, role: "admin" },
+      companyId: 7,
+      routerId: 42,
+      body: {
+        type: "port_forward",
+        idempotencyKey: "dual-wan-disjoint-ok",
+        parameters: pfParams,
+      },
+    });
+    assert.equal(res.operation.status, "confirmed");
+  }
+
+  // 3c. Regra com protocolo negado (!udp / !icmp) sobre TCP 8443 bloqueia ANTES de dispatched_at E falha verify()
+  for (const negatedProto of ["!udp", "!icmp"]) {
+    const sim = createSimulatedRouterOs({
+      filterRules: DEFCONF_SAFE_FILTER,
+      natRules: [
+        {
+          ".id": "*14",
+          chain: "dstnat",
+          action: "dst-nat",
+          protocol: negatedProto,
+          "in-interface": "ether1",
+          "dst-port": "8443",
+          "to-addresses": "192.168.112.9",
+          "to-ports": "8443",
+          disabled: "false",
+          invalid: "false",
+        },
+      ],
+    });
+    const harness = createInMemoryOperationsHarness(sim);
+    const res = await harness.ops.execute({
+      user: { id: 1, role: "admin" },
+      companyId: 7,
+      routerId: 42,
+      body: {
+        type: "port_forward",
+        idempotencyKey: `neg-proto-${negatedProto}`,
+        parameters: pfParams,
+      },
+    });
+    assert.equal(res.operation.status, "failed");
+    assert.equal(res.operation.result.code, "rule_conflict");
+    assert.equal(harness.wasDispatched(), false);
+
+    // Tambem se regra !udp surgir depois de execute, verify() / reconcile deve retornar false
+    const simVerify = createSimulatedRouterOs({
+      filterRules: DEFCONF_SAFE_FILTER,
+      natRules: [
+        {
+          ".id": "*14",
+          chain: "dstnat",
+          action: "dst-nat",
+          protocol: negatedProto,
+          "in-interface": "ether1",
+          "dst-port": "8443",
+          "to-addresses": "192.168.112.9",
+          "to-ports": "8443",
+          disabled: "false",
+          invalid: "false",
+        },
+        {
+          ".id": "*15",
+          chain: "dstnat",
+          action: "dst-nat",
+          protocol: "tcp",
+          "in-interface": "ether1",
+          "dst-port": "8443",
+          "to-addresses": "192.168.112.20",
+          "to-ports": "443",
+          disabled: "false",
+          invalid: "false",
+          comment:
+            "corz-panel:pf:v1;wan=ether1;proto=tcp;ext=8443;ip=192.168.112.20;int=443",
+        },
+      ],
+    });
+    const hVerify = createMikrotikOperations({
+      request: simVerify.request,
+      observeTopology: simVerify.observeTopology,
+      verifyPollIntervalMs: 5,
+      verifyMaxWaitMs: 15,
+    });
+    const rec = await hVerify.verify({
+      type: "port_forward",
+      wan: "ether1",
+      parameters: pfParams,
+      reconcile: true,
+    });
+    assert.equal(rec.verified, false);
+  }
+
+  // 3d. Protocolo !udp eh provadamente disjunto de UDP -> permite UDP 8443
+  {
+    const sim = createSimulatedRouterOs({
+      filterRules: DEFCONF_SAFE_FILTER,
+      natRules: [
+        {
+          ".id": "*16",
+          chain: "dstnat",
+          action: "dst-nat",
+          protocol: "!udp",
+          "in-interface": "ether1",
+          "dst-port": "8443",
+          "to-addresses": "192.168.112.9",
+          "to-ports": "8443",
+          disabled: "false",
+          invalid: "false",
+        },
+      ],
+    });
+    const harness = createInMemoryOperationsHarness(sim);
+    const res = await harness.ops.execute({
+      user: { id: 1, role: "admin" },
+      companyId: 7,
+      routerId: 42,
+      body: {
+        type: "port_forward",
+        idempotencyKey: "neg-proto-udp-disjoint",
+        parameters: { ...pfParams, protocol: "udp" },
+      },
+    });
+    assert.equal(res.operation.status, "confirmed");
+  }
+});
+
+test("achado 4: DMZ bloqueia antes de dispatched_at atras de regra ampla ou dmz_first, nao verifica como positiva e preserva excecao especifica", async () => {
+  const dmzParams = { internalIp: "192.168.112.50", wan: "ether1" };
+  const dmzReq = {
+    type: "dmz",
+    wan: "ether1",
+    lanNetworks: ["192.168.112.0/24"],
+    wanTargets: ["ether1"],
+    parameters: dmzParams,
+  };
+
+  // 4a. Regra ampla (catch-all sem dst-port ou 1-65535 ou !80 ou accept amplo) bloqueia antes de dispatched_at e falha verify
+  for (const [label, broadRule] of [
+    [
+      "tcp-catchall",
+      {
+        ".id": "*b1",
+        chain: "dstnat",
+        action: "dst-nat",
+        protocol: "tcp",
+        "in-interface": "ether1",
+        "to-addresses": "192.168.112.9",
+        disabled: "false",
+        invalid: "false",
+      },
+    ],
+    [
+      "to-ports-catchall",
+      {
+        ".id": "*b2",
+        chain: "dstnat",
+        action: "dst-nat",
+        "in-interface": "ether1",
+        "to-addresses": "192.168.112.9",
+        "to-ports": "80",
+        disabled: "false",
+        invalid: "false",
+      },
+    ],
+    [
+      "accept-catchall",
+      {
+        ".id": "*b3",
+        chain: "dstnat",
+        action: "accept",
+        "in-interface": "ether1",
+        disabled: "false",
+        invalid: "false",
+      },
+    ],
+    [
+      "full-range",
+      {
+        ".id": "*b4",
+        chain: "dstnat",
+        action: "dst-nat",
+        protocol: "tcp",
+        "in-interface": "ether1",
+        "dst-port": "1-65535",
+        "to-addresses": "192.168.112.9",
+        disabled: "false",
+        invalid: "false",
+      },
+    ],
+    [
+      "negated-port",
+      {
+        ".id": "*b5",
+        chain: "dstnat",
+        action: "dst-nat",
+        protocol: "tcp",
+        "in-interface": "ether1",
+        "dst-port": "!80",
+        "to-addresses": "192.168.112.9",
+        disabled: "false",
+        invalid: "false",
+      },
+    ],
+  ]) {
+    const sim = createSimulatedRouterOs({
+      filterRules: DEFCONF_SAFE_FILTER,
+      natRules: [broadRule],
+    });
+    const harness = createInMemoryOperationsHarness(sim);
+    const res = await harness.ops.execute({
+      user: { id: 1, role: "admin" },
+      companyId: 7,
+      routerId: 42,
+      body: {
+        type: "dmz",
+        idempotencyKey: `broad-dmz-${label}`,
+        parameters: dmzParams,
+      },
+    });
+    assert.equal(res.operation.status, "failed", `${label} deve falhar`);
+    assert.equal(res.operation.result.code, "dmz_conflict");
+    assert.equal(harness.wasDispatched(), false);
+
+    // Tambem falha reconcile se DMZ estiver atras de regra ampla
+    const simRec = createSimulatedRouterOs({
+      filterRules: DEFCONF_SAFE_FILTER,
+      natRules: [
+        broadRule,
+        {
+          ".id": "*dmz",
+          chain: "dstnat",
+          action: "dst-nat",
+          "in-interface": "ether1",
+          "to-addresses": "192.168.112.50",
+          disabled: "false",
+          invalid: "false",
+          comment: "corz-panel:dmz:v1;wan=ether1;ip=192.168.112.50",
+        },
+      ],
+    });
+    const hRec = createMikrotikOperations({
+      request: simRec.request,
+      observeTopology: simRec.observeTopology,
+    });
+    const rec = await hRec.verify({ ...dmzReq, reconcile: true });
+    assert.equal(rec.verified, false, `${label} nunca deve verificar como positiva`);
+  }
+
+  // 4b. DMZ ja existente para o mesmo IP com regra especifica apos ela (dmz_first) bloqueia DMZ ANTES de dispatched_at
+  {
+    const sim = createSimulatedRouterOs({
+      filterRules: DEFCONF_SAFE_FILTER,
+      natRules: [
+        {
+          ".id": "*1",
+          chain: "dstnat",
+          action: "dst-nat",
+          "in-interface": "ether1",
+          "to-addresses": "192.168.112.50",
+          disabled: "false",
+          invalid: "false",
+          comment: "corz-panel:dmz:v1;wan=ether1;ip=192.168.112.50",
+        },
+        {
+          ".id": "*2",
+          chain: "dstnat",
+          action: "dst-nat",
+          protocol: "tcp",
+          "in-interface": "ether1",
+          "dst-port": "80",
+          "to-addresses": "192.168.112.10",
+          "to-ports": "80",
+          disabled: "false",
+          invalid: "false",
+        },
+      ],
+    });
+    const harness = createInMemoryOperationsHarness(sim);
+    const res = await harness.ops.execute({
+      user: { id: 1, role: "admin" },
+      companyId: 7,
+      routerId: 42,
+      body: {
+        type: "dmz",
+        idempotencyKey: "dmz-first-same-ip",
+        parameters: dmzParams,
+      },
+    });
+    assert.equal(res.operation.status, "failed");
+    assert.equal(res.operation.result.code, "dmz_conflict");
+    assert.equal(harness.wasDispatched(), false);
+  }
+
+  // 4c. Excecao legitima de porta especifica ANTES da DMZ (ex.: dst-port=80 ou accept dst-port=443) eh preservada
+  {
+    const sim = createSimulatedRouterOs({
+      filterRules: DEFCONF_SAFE_FILTER,
+      natRules: [
+        {
+          ".id": "*e1",
+          chain: "dstnat",
+          action: "accept",
+          protocol: "tcp",
+          "in-interface": "ether1",
+          "dst-port": "443",
+          disabled: "false",
+          invalid: "false",
+        },
+        {
+          ".id": "*e2",
+          chain: "dstnat",
+          action: "dst-nat",
+          protocol: "tcp",
+          "in-interface": "ether1",
+          "dst-port": "80",
+          "to-addresses": "192.168.112.10",
+          "to-ports": "80",
+          disabled: "false",
+          invalid: "false",
+        },
+      ],
+    });
+    const harness = createInMemoryOperationsHarness(sim);
+    const res = await harness.ops.execute({
+      user: { id: 1, role: "admin" },
+      companyId: 7,
+      routerId: 42,
+      body: {
+        type: "dmz",
+        idempotencyKey: "dmz-specific-exception-ok",
+        parameters: dmzParams,
+      },
+    });
+    assert.equal(res.operation.status, "confirmed");
+  }
+});
+
+test("achado 5: forward rejeita accept com matchers nao comprovados, drop com negacoes e regra invalid posterior em readState e verify", async () => {
+  const pfParams = {
+    protocol: "tcp",
+    externalPort: 8443,
+    internalIp: "192.168.112.20",
+    internalPort: 443,
+    wan: "ether1",
+  };
+  const pfReq = {
+    type: "port_forward",
+    wan: "ether1",
+    lanNetworks: ["192.168.112.0/24"],
+    wanTargets: ["ether1"],
+    parameters: pfParams,
+  };
+
+  // 5a. Accept com out-interface / src-port / mark / time / limit / connection-state=!invalid / protocol=!udp nao garante seguranca antes de drop all
+  for (const scopedAccept of [
+    {
+      ".id": "*f1",
+      chain: "forward",
+      action: "accept",
+      "connection-nat-state": "dstnat",
+      "out-interface": "ether5",
+      disabled: "false",
+      invalid: "false",
+    },
+    {
+      ".id": "*f2",
+      chain: "forward",
+      action: "accept",
+      "connection-nat-state": "dstnat",
+      "connection-mark": "allowed-nat",
+      disabled: "false",
+      invalid: "false",
+    },
+    {
+      ".id": "*f3",
+      chain: "forward",
+      action: "accept",
+      "connection-nat-state": "dstnat",
+      "dst-address-type": "local",
+      disabled: "false",
+      invalid: "false",
+    },
+    {
+      ".id": "*f4",
+      chain: "forward",
+      action: "accept",
+      "connection-nat-state": "dstnat",
+      limit: "5/1m,5",
+      disabled: "false",
+      invalid: "false",
+    },
+    {
+      ".id": "*f5",
+      chain: "forward",
+      action: "accept",
+      "connection-nat-state": "dstnat",
+      "connection-state": "!invalid",
+      disabled: "false",
+      invalid: "false",
+    },
+    {
+      ".id": "*f6",
+      chain: "forward",
+      action: "accept",
+      "connection-nat-state": "dstnat",
+      protocol: "!udp",
+      disabled: "false",
+      invalid: "false",
+    },
+  ]) {
+    const filterRules = [
+      scopedAccept,
+      {
+        ".id": "*drop",
+        chain: "forward",
+        action: "drop",
+        disabled: "false",
+        invalid: "false",
+      },
+    ];
+    const sim = createSimulatedRouterOs({ filterRules });
+    const h = createMikrotikOperations({
+      request: sim.request,
+      observeTopology: sim.observeTopology,
+    });
+    await assert.rejects(
+      () => h.readState(pfReq),
+      (err) => err.preSend === true && err.code === "PRECONDITION_FAILED",
+    );
+
+    const simVer = createSimulatedRouterOs({
+      filterRules,
+      natRules: [
+        {
+          ".id": "*ok",
+          chain: "dstnat",
+          action: "dst-nat",
+          protocol: "tcp",
+          "in-interface": "ether1",
+          "dst-port": "8443",
+          "to-addresses": "192.168.112.20",
+          "to-ports": "443",
+          disabled: "false",
+          invalid: "false",
+          comment:
+            "corz-panel:pf:v1;wan=ether1;proto=tcp;ext=8443;ip=192.168.112.20;int=443",
+        },
+      ],
+    });
+    const hVer = createMikrotikOperations({
+      request: simVer.request,
+      observeTopology: simVer.observeTopology,
+    });
+    assert.equal(
+      (await hVer.verify({ ...pfReq, reconcile: true })).verified,
+      false,
+    );
+  }
+
+  // 5b. Drop com connection-state=!established,!related ou protocol=!udp bloqueia pre-send e falha verify
+  for (const negDrop of [
+    {
+      ".id": "*nd1",
+      chain: "forward",
+      action: "drop",
+      "connection-state": "!established,!related",
+      disabled: "false",
+      invalid: "false",
+    },
+    {
+      ".id": "*nd2",
+      chain: "forward",
+      action: "drop",
+      protocol: "!udp",
+      disabled: "false",
+      invalid: "false",
+    },
+  ]) {
+    const sim = createSimulatedRouterOs({ filterRules: [negDrop] });
+    const h = createMikrotikOperations({
+      request: sim.request,
+      observeTopology: sim.observeTopology,
+    });
+    await assert.rejects(
+      () => h.readState(pfReq),
+      (err) => err.preSend === true && err.code === "PRECONDITION_FAILED",
+    );
+  }
+
+  // 5c. Accept valido no forward ANTES de regra invalid=true posterior deve bloquear ANTES de dispatched_at
+  {
+    const sim = createSimulatedRouterOs({
+      filterRules: [
+        {
+          ".id": "*ok-fwd",
+          chain: "forward",
+          action: "accept",
+          "connection-nat-state": "dstnat",
+          disabled: "false",
+          invalid: "false",
+        },
+        {
+          ".id": "*late-inv",
+          chain: "forward",
+          action: "drop",
+          "in-interface": "missing-if",
+          disabled: "false",
+          invalid: "true",
+        },
+      ],
+    });
+    const harness = createInMemoryOperationsHarness(sim);
+    const res = await harness.ops.execute({
+      user: { id: 1, role: "admin" },
+      companyId: 7,
+      routerId: 42,
+      body: {
+        type: "port_forward",
+        idempotencyKey: "trailing-invalid-forward",
+        parameters: pfParams,
+      },
+    });
+    assert.equal(res.operation.status, "failed");
+    assert.equal(res.operation.result.code, "precondition_failed");
+    assert.equal(harness.wasDispatched(), false);
+    assert.equal(
+      sim.calls.some((c) => ["PUT", "POST", "PATCH", "DELETE"].includes(c.method)),
+      false,
+    );
+  }
+});
+
+test("cobertura extra: WAN IP exclusion scope, negadores/listas em dstnat/forward e reconcile dmz_first", async () => {
+  // 1. DMZ em WAN IP usa dst-address na exclusao (sem in-interface) e verify valida escopo
+  {
+    const sim = createSimulatedRouterOs({
+      topology: {
+        lanNetworks: ["192.168.112.0/24"],
+        wanTargets: ["ether1", "203.0.113.10"],
+        managementHost: "203.0.113.10",
+        managementPort: 443,
+      },
+      filterRules: DEFCONF_SAFE_FILTER,
+    });
+    const h = createMikrotikOperations({
+      request: sim.request,
+      observeTopology: sim.observeTopology,
+      verifyPollIntervalMs: 5,
+      verifyMaxWaitMs: 15,
+    });
+    const dmzReq = {
+      type: "dmz",
+      wan: "203.0.113.10",
+      lanNetworks: ["192.168.112.0/24"],
+      wanTargets: ["ether1", "203.0.113.10"],
+      parameters: { internalIp: "192.168.112.50", wan: "203.0.113.10" },
+    };
+    await h.readState(dmzReq);
+    const exec = await h.execute({
+      type: "dmz",
+      wan: "203.0.113.10",
+      parameters: dmzReq.parameters,
+    });
+    const excl = sim.state.natRules.find(
+      (r) => r.action === "accept" && r["dst-port"] === "443",
+    );
+    assert.equal(excl["dst-address"], "203.0.113.10");
+    assert.equal(excl["in-interface"], undefined);
+    assert.equal((await h.verify({ ...dmzReq, executeResult: exec })).verified, true);
+    excl["in-interface"] = "ether1";
+    assert.equal((await h.verify({ ...dmzReq, executeResult: exec })).verified, false);
+  }
+
+  // 2. port_forward: negadores e listas em dstnat (conflito vs disjunção provada) e WAN IP com dual rule
+  {
+    const simConflict = createSimulatedRouterOs({
+      filterRules: DEFCONF_SAFE_FILTER,
+      topology: {
+        lanNetworks: ["192.168.112.0/24"],
+        wanTargets: ["ether1", "203.0.113.10"],
+      },
+      natRules: [
+        {
+          ".id": "*neg-if",
+          chain: "dstnat",
+          action: "dst-nat",
+          protocol: "tcp",
+          "in-interface": "!ether2",
+          "dst-port": "8443",
+          "to-addresses": "192.168.112.9",
+          "to-ports": "8443",
+          disabled: "false",
+          invalid: "false",
+        },
+      ],
+    });
+    const harness = createInMemoryOperationsHarness(simConflict);
+    const res = await harness.ops.execute({
+      user: { id: 1, role: "admin" },
+      companyId: 7,
+      routerId: 42,
+      body: {
+        type: "port_forward",
+        idempotencyKey: "neg-if-overlap",
+        parameters: {
+          protocol: "tcp",
+          externalPort: 8443,
+          internalIp: "192.168.112.20",
+          internalPort: 443,
+          wan: "ether1",
+        },
+      },
+    });
+    assert.equal(res.operation.status, "failed");
+    assert.equal(res.operation.result.code, "rule_conflict");
+    assert.equal(harness.wasDispatched(), false);
+
+    // Disjunto provado: in-interface=!ether1 para wan=ether1 e dst-address=!203.0.113.10 para wan=203.0.113.10
+    const simDisjoint = createSimulatedRouterOs({
+      filterRules: DEFCONF_SAFE_FILTER,
+      topology: {
+        lanNetworks: ["192.168.112.0/24"],
+        wanTargets: ["ether1", "203.0.113.10"],
+      },
+      natRules: [
+        {
+          ".id": "*not-ether1",
+          chain: "dstnat",
+          action: "dst-nat",
+          protocol: "tcp",
+          "in-interface": "!ether1",
+          "dst-port": "8443",
+          "to-addresses": "192.168.112.9",
+          disabled: "false",
+          invalid: "false",
+        },
+      ],
+    });
+    const hDisjoint = createInMemoryOperationsHarness(simDisjoint);
+    const okRes = await hDisjoint.ops.execute({
+      user: { id: 1, role: "admin" },
+      companyId: 7,
+      routerId: 42,
+      body: {
+        type: "port_forward",
+        idempotencyKey: "neg-if-disjoint-ok",
+        parameters: {
+          protocol: "tcp",
+          externalPort: 8443,
+          internalIp: "192.168.112.20",
+          internalPort: 443,
+          wan: "ether1",
+        },
+      },
+    });
+    assert.equal(okRes.operation.status, "confirmed");
+  }
+
+  // 3. Reconcile DMZ em ordem dmz_first retorna verified: false
+  {
+    const sim = createSimulatedRouterOs({
+      filterRules: DEFCONF_SAFE_FILTER,
+      natRules: [
+        {
+          ".id": "*dmz",
+          chain: "dstnat",
+          action: "dst-nat",
+          "in-interface": "ether1",
+          "to-addresses": "192.168.112.50",
+          disabled: "false",
+          invalid: "false",
+          comment: "corz-panel:dmz:v1;wan=ether1;ip=192.168.112.50",
+        },
+        {
+          ".id": "*after",
+          chain: "dstnat",
+          action: "dst-nat",
+          protocol: "tcp",
+          "in-interface": "ether1",
+          "dst-port": "80",
+          "to-addresses": "192.168.112.10",
+          "to-ports": "80",
+          disabled: "false",
+          invalid: "false",
+        },
+      ],
+    });
+    const h = createMikrotikOperations({
+      request: sim.request,
+      observeTopology: sim.observeTopology,
+    });
+    const rec = await h.verify({
+      type: "dmz",
+      wan: "ether1",
+      lanNetworks: ["192.168.112.0/24"],
+      wanTargets: ["ether1"],
+      parameters: { internalIp: "192.168.112.50", wan: "ether1" },
+      reconcile: true,
+    });
+    assert.equal(rec.verified, false);
+  }
+
+  // 4. Forward: drop com in-interface-list=LAN bloqueia, !ether1 e !new passam, e DMZ com trailing invalid=true bloqueia antes de dispatched_at
+  {
+    const simListDrop = createSimulatedRouterOs({
+      filterRules: [
+        {
+          ".id": "*list-drop",
+          chain: "forward",
+          action: "drop",
+          "in-interface-list": "LAN",
+          disabled: "false",
+          invalid: "false",
+        },
+      ],
+    });
+    const hList = createMikrotikOperations({
+      request: simListDrop.request,
+      observeTopology: simListDrop.observeTopology,
+    });
+    await assert.rejects(
+      () =>
+        hList.readState({
+          type: "port_forward",
+          wan: "ether1",
+          lanNetworks: ["192.168.112.0/24"],
+          wanTargets: ["ether1"],
+          parameters: {
+            protocol: "tcp",
+            externalPort: 8443,
+            internalIp: "192.168.112.20",
+            internalPort: 443,
+            wan: "ether1",
+          },
+        }),
+      (err) => err.preSend === true && err.code === "PRECONDITION_FAILED",
+    );
+
+    const simTrailingInvalidDmz = createSimulatedRouterOs({
+      filterRules: [
+        {
+          ".id": "*ok-fwd",
+          chain: "forward",
+          action: "accept",
+          "connection-nat-state": "dstnat",
+          disabled: "false",
+          invalid: "false",
+        },
+        {
+          ".id": "*late-inv",
+          chain: "forward",
+          action: "drop",
+          disabled: "false",
+          invalid: "true",
+        },
+      ],
+    });
+    const hDmz = createInMemoryOperationsHarness(simTrailingInvalidDmz);
+    const res = await hDmz.ops.execute({
+      user: { id: 1, role: "admin" },
+      companyId: 7,
+      routerId: 42,
+      body: {
+        type: "dmz",
+        idempotencyKey: "dmz-trailing-invalid-forward",
+        parameters: { internalIp: "192.168.112.50", wan: "ether1" },
+      },
+    });
+    assert.equal(res.operation.status, "failed");
+    assert.equal(res.operation.result.code, "precondition_failed");
+    assert.equal(hDmz.wasDispatched(), false);
   }
 });

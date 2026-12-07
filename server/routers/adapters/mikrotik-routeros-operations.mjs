@@ -103,14 +103,264 @@ function assertTableArray(value, label, { preSend = true } = {}) {
   return value;
 }
 
-function normalizeProtocol(raw) {
-  if (raw === undefined || raw === null) return "all";
+function hasNonEmptyField(obj, key) {
+  const val = obj?.[key];
+  return val !== undefined && val !== null && String(val).trim() !== "";
+}
+
+const COMMON_RULE_METADATA_KEYS = new Set([
+  ".id",
+  "chain",
+  "action",
+  "comment",
+  "disabled",
+  "invalid",
+  "dynamic",
+  "bytes",
+  "packets",
+  "log",
+  "log-prefix",
+  "hw-offload",
+  "place-before",
+]);
+
+const NAT_ALLOWED_RULE_KEYS = new Set([
+  ...COMMON_RULE_METADATA_KEYS,
+  "protocol",
+  "in-interface",
+  "dst-address",
+  "dst-port",
+  "to-addresses",
+  "to-ports",
+]);
+
+const FORWARD_ACCEPT_ALLOWED_KEYS = new Set([
+  ...COMMON_RULE_METADATA_KEYS,
+  "connection-state",
+  "connection-nat-state",
+  "in-interface",
+  "dst-address",
+  "protocol",
+  "dst-port",
+]);
+
+const INPUT_ACCEPT_ALLOWED_KEYS = new Set([
+  ...COMMON_RULE_METADATA_KEYS,
+  "connection-state",
+  "in-interface",
+  "dst-address",
+  "protocol",
+  "dst-port",
+]);
+
+const INPUT_TOTAL_DROP_ALLOWED_KEYS = new Set([
+  ...COMMON_RULE_METADATA_KEYS,
+  "reject-with",
+  "in-interface",
+  "dst-address",
+  "protocol",
+]);
+
+function hasOnlyAllowedNonEmptyKeys(rule, allowedKeys) {
+  for (const key of Object.keys(rule)) {
+    if (!allowedKeys.has(key) && hasNonEmptyField(rule, key)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const NON_TCP_UDP_PROTOCOLS = new Set([
+  "icmp",
+  "1",
+  "igmp",
+  "2",
+  "gre",
+  "47",
+  "esp",
+  "50",
+  "ah",
+  "51",
+  "icmpv6",
+  "58",
+  "sctp",
+  "132",
+]);
+
+function normalizeSingleProtocolToken(token) {
+  if (token === "6" || token === "tcp") return "tcp";
+  if (token === "17" || token === "udp") return "udp";
+  if (token === "1" || token === "icmp") return "icmp";
+  return token;
+}
+
+function parseProtocolSpec(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return {
+      kind: "all",
+      matchesTcp: true,
+      matchesUdp: true,
+      negated: false,
+      ambiguous: false,
+      normalizedForReport: "all",
+    };
+  }
   const clean = String(raw).trim().toLowerCase();
-  if (!clean || clean === "all" || clean === "any") return "all";
-  if (clean === "6") return "tcp";
-  if (clean === "17") return "udp";
-  if (clean === "1") return "icmp";
-  return clean;
+  if (clean === "all" || clean === "any" || clean === "*") {
+    return {
+      kind: "all",
+      matchesTcp: true,
+      matchesUdp: true,
+      negated: false,
+      ambiguous: false,
+      normalizedForReport: "all",
+    };
+  }
+  if (clean === "tcp/udp" || clean === "tcp+udp" || clean === "both") {
+    return {
+      kind: "tcp_udp",
+      matchesTcp: true,
+      matchesUdp: true,
+      negated: false,
+      ambiguous: false,
+      normalizedForReport: "all",
+    };
+  }
+  if (clean.startsWith("!")) {
+    const inner = normalizeSingleProtocolToken(clean.slice(1).trim());
+    if (!inner || inner.includes(",") || inner.startsWith("!")) {
+      return {
+        kind: "ambiguous",
+        matchesTcp: true,
+        matchesUdp: true,
+        negated: true,
+        ambiguous: true,
+        normalizedForReport: "all",
+      };
+    }
+    const matchesTcp = inner !== "tcp";
+    const matchesUdp = inner !== "udp";
+    return {
+      kind: `not_${inner}`,
+      matchesTcp,
+      matchesUdp,
+      negated: true,
+      ambiguous: false,
+      normalizedForReport:
+        matchesTcp && matchesUdp
+          ? "all"
+          : matchesTcp
+            ? "tcp"
+            : matchesUdp
+              ? "udp"
+              : "other",
+    };
+  }
+  const norm = normalizeSingleProtocolToken(clean);
+  if (norm === "tcp") {
+    return {
+      kind: "tcp",
+      matchesTcp: true,
+      matchesUdp: false,
+      negated: false,
+      ambiguous: false,
+      normalizedForReport: "tcp",
+    };
+  }
+  if (norm === "udp") {
+    return {
+      kind: "udp",
+      matchesTcp: false,
+      matchesUdp: true,
+      negated: false,
+      ambiguous: false,
+      normalizedForReport: "udp",
+    };
+  }
+  if (NON_TCP_UDP_PROTOCOLS.has(norm)) {
+    return {
+      kind: norm,
+      matchesTcp: false,
+      matchesUdp: false,
+      negated: false,
+      ambiguous: false,
+      normalizedForReport: norm,
+    };
+  }
+  return {
+    kind: "ambiguous",
+    matchesTcp: true,
+    matchesUdp: true,
+    negated: false,
+    ambiguous: true,
+    normalizedForReport: "all",
+  };
+}
+
+function protoSpecsOverlap(spec, targetProtocol) {
+  if (targetProtocol === "tcp") return spec.matchesTcp;
+  if (targetProtocol === "udp") return spec.matchesUdp;
+  return true;
+}
+
+const KNOWN_CONN_STATES = new Set(["new", "established", "related", "invalid", "untracked"]);
+
+function parseConnectionState(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return { mayMatchNew: true, guaranteedNew: true };
+  }
+  const tokens = String(raw)
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (tokens.length === 0) {
+    return { mayMatchNew: true, guaranteedNew: true };
+  }
+  const positives = [];
+  const negatives = [];
+  for (const tok of tokens) {
+    if (tok.startsWith("!")) {
+      const inner = tok.slice(1).trim();
+      if (!KNOWN_CONN_STATES.has(inner)) {
+        return { mayMatchNew: true, guaranteedNew: false };
+      }
+      negatives.push(inner);
+    } else {
+      if (!KNOWN_CONN_STATES.has(tok)) {
+        return { mayMatchNew: true, guaranteedNew: false };
+      }
+      positives.push(tok);
+    }
+  }
+  if (positives.length > 0 && negatives.length > 0) {
+    return { mayMatchNew: true, guaranteedNew: false };
+  }
+  if (negatives.length > 0) {
+    return {
+      mayMatchNew: !negatives.includes("new"),
+      guaranteedNew: false,
+    };
+  }
+  const includesNew = positives.includes("new");
+  return {
+    mayMatchNew: includesNew,
+    guaranteedNew: includesNew,
+  };
+}
+
+function connectionNatStateMayMatchDstnat(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return true;
+  }
+  const tokens = String(raw)
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (tokens.length === 0) return true;
+  if (tokens.every((t) => t.startsWith("!")) && tokens.includes("!dstnat")) {
+    return false;
+  }
+  return true;
 }
 
 function buildPortForwardTag({ wan, protocol, externalPort, internalIp, internalPort }) {
@@ -253,6 +503,17 @@ function normalizeWanTargetList(rawList) {
   return out;
 }
 
+function isLoopbackIpv4(ipStr) {
+  const parsed = parseIpAddress(ipStr);
+  if (!parsed || parsed.family !== 4) return false;
+  return Number((parsed.value >> 24n) & 0xffn) === 127;
+}
+
+function isLoopbackCidr(cidr) {
+  if (!cidr || cidr.family !== 4) return false;
+  return Number((cidr.network >> 24n) & 0xffn) === 127 && cidr.prefix >= 8;
+}
+
 function parseDstAddressSpec(raw) {
   if (raw === undefined || raw === null || String(raw).trim() === "") {
     return { kind: "any" };
@@ -266,9 +527,12 @@ function parseDstAddressSpec(raw) {
     }
     if (inner.includes("/")) {
       const cidr = parseCidr(inner);
-      if (cidr && cidr.family === 4 && cidr.prefix === 32) {
-        return { kind: "not_ip", ip: inner.slice(0, inner.indexOf("/")) };
+      if (!cidr || cidr.family !== 4) return { kind: "ambiguous" };
+      if (cidr.prefix === 32) {
+        const hostIp = parseIpAddress(inner.slice(0, inner.indexOf("/")));
+        return hostIp ? { kind: "not_ip", ip: hostIp.normalized } : { kind: "ambiguous" };
       }
+      return { kind: "not_cidr", cidr };
     }
     return { kind: "ambiguous" };
   }
@@ -278,17 +542,48 @@ function parseDstAddressSpec(raw) {
   if (str.includes("/")) {
     const cidr = parseCidr(str);
     if (!cidr || cidr.family !== 4) return { kind: "ambiguous" };
+    if (isLoopbackCidr(cidr)) return { kind: "loopback" };
     if (cidr.prefix === 32) {
       const hostIp = parseIpAddress(str.slice(0, str.indexOf("/")));
-      return hostIp ? { kind: "ip", ip: hostIp.normalized } : { kind: "ambiguous" };
+      if (!hostIp) return { kind: "ambiguous" };
+      return isLoopbackIpv4(hostIp.normalized)
+        ? { kind: "loopback" }
+        : { kind: "ip", ip: hostIp.normalized };
     }
     return { kind: "cidr", cidr };
   }
   const ip = parseIpAddress(str);
   if (ip && ip.family === 4) {
-    return { kind: "ip", ip: ip.normalized };
+    return isLoopbackIpv4(ip.normalized)
+      ? { kind: "loopback" }
+      : { kind: "ip", ip: ip.normalized };
   }
   return { kind: "ambiguous" };
+}
+
+function parseInInterfaceSpec(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return { kind: "any" };
+  }
+  const str = String(raw).trim();
+  if (str.startsWith("!")) {
+    const inner = str.slice(1).trim();
+    if (!inner || inner.includes(",") || inner.includes("*")) {
+      return { kind: "ambiguous" };
+    }
+    return { kind: "not_interface", interfaceName: inner };
+  }
+  if (str.includes("*")) {
+    return { kind: "ambiguous" };
+  }
+  if (str.includes(",")) {
+    const parts = str.split(",").map((s) => s.trim());
+    if (parts.some((p) => !p || p.startsWith("!") || p.includes("*"))) {
+      return { kind: "ambiguous" };
+    }
+    return { kind: "interface_list_inline", interfaces: parts };
+  }
+  return { kind: "interface", interfaceName: str };
 }
 
 function parsePortListOrRange(raw) {
@@ -333,11 +628,7 @@ function parsePortListOrRange(raw) {
 }
 
 function parseDstPortSpec(rule) {
-  if (
-    rule.port !== undefined &&
-    rule.port !== null &&
-    String(rule.port).trim() !== ""
-  ) {
+  if (hasNonEmptyField(rule, "port")) {
     return { kind: "ambiguous", allPorts: true, items: [] };
   }
   return parsePortListOrRange(rule["dst-port"]);
@@ -352,78 +643,126 @@ function portSpecCoversPort(spec, targetPort) {
   );
 }
 
+function portSpecCoversAllPorts(spec) {
+  if (spec.allPorts || spec.kind === "all" || spec.kind === "ambiguous") {
+    return true;
+  }
+  const intervals = spec.items
+    .map((item) =>
+      item.port !== undefined ? [item.port, item.port] : [item.start, item.end],
+    )
+    .sort((a, b) => a[0] - b[0]);
+  if (intervals.length === 0) return false;
+  let curStart = intervals[0][0];
+  let curEnd = intervals[0][1];
+  for (let i = 1; i < intervals.length; i += 1) {
+    const [nextStart, nextEnd] = intervals[i];
+    if (nextStart <= curEnd + 1) {
+      curEnd = Math.max(curEnd, nextEnd);
+    } else {
+      break;
+    }
+  }
+  return curStart <= 1 && curEnd >= 65535;
+}
+
+function inIfSpecMatchesWan(inIfSpec, wanSpec, observedTopology) {
+  if (inIfSpec.kind === "any" || inIfSpec.kind === "ambiguous") {
+    return { matches: true, exact: inIfSpec.kind === "any" && wanSpec.kind === "ip" };
+  }
+  const targetIf =
+    wanSpec.kind === "interface"
+      ? wanSpec.interfaceName
+      : observedTopology?.wanInterfacesByAddress?.[wanSpec.routerAddress] ?? null;
+
+  if (inIfSpec.kind === "interface") {
+    if (targetIf && inIfSpec.interfaceName !== targetIf) {
+      return { matches: false, exact: false };
+    }
+    return {
+      matches: true,
+      exact: Boolean(targetIf && inIfSpec.interfaceName === targetIf),
+    };
+  }
+  if (inIfSpec.kind === "not_interface") {
+    if (targetIf && inIfSpec.interfaceName === targetIf) {
+      return { matches: false, exact: false };
+    }
+    return { matches: true, exact: false };
+  }
+  if (inIfSpec.kind === "interface_list_inline") {
+    if (targetIf && !inIfSpec.interfaces.includes(targetIf)) {
+      return { matches: false, exact: false };
+    }
+    return { matches: true, exact: false };
+  }
+  return { matches: true, exact: false };
+}
+
 function ruleCouldMatchWan(rule, wanSpec, observedTopology) {
   if (!wanSpec) {
     return { matches: true, ambiguous: true };
   }
-  if (
-    (typeof rule["in-interface-list"] === "string" && rule["in-interface-list"].trim()) ||
-    (typeof rule["dst-address-list"] === "string" && rule["dst-address-list"].trim())
-  ) {
-    return { matches: true, ambiguous: true };
-  }
 
-  const rawInIf =
-    typeof rule["in-interface"] === "string" ? rule["in-interface"].trim() : "";
-  if (rawInIf) {
-    if (rawInIf.startsWith("!") || rawInIf.includes(",") || rawInIf.includes("*")) {
-      if (wanSpec.kind === "interface" && rawInIf === `!${wanSpec.interfaceName}`) {
-        return { matches: false, ambiguous: false };
-      }
-      return { matches: true, ambiguous: true };
-    }
-    if (wanSpec.kind === "interface") {
-      if (rawInIf !== wanSpec.interfaceName) {
-        return { matches: false, ambiguous: false };
-      }
-    } else {
-      const knownIfForIp = observedTopology?.wanInterfacesByAddress?.[wanSpec.routerAddress];
-      if (!knownIfForIp) {
-        return { matches: true, ambiguous: true };
-      }
-      if (knownIfForIp !== rawInIf) {
-        return { matches: false, ambiguous: false };
-      }
-    }
+  const inIfSpec = parseInInterfaceSpec(rule["in-interface"]);
+  const inIfMatch = inIfSpecMatchesWan(inIfSpec, wanSpec, observedTopology);
+  if (!inIfMatch.matches) {
+    return { matches: false, ambiguous: false };
   }
 
   const dstSpec = parseDstAddressSpec(rule["dst-address"]);
-  if (dstSpec.kind === "ambiguous") {
-    return { matches: true, ambiguous: true };
+  if (dstSpec.kind === "loopback") {
+    return { matches: false, ambiguous: false };
   }
   if (dstSpec.kind === "ip") {
     if (wanSpec.kind === "ip") {
       if (dstSpec.ip !== wanSpec.routerAddress) {
         return { matches: false, ambiguous: false };
       }
-    } else if (!rawInIf) {
-      const wanAddrs = Array.isArray(observedTopology?.wanAddresses)
-        ? observedTopology.wanAddresses
-        : null;
-      if (!wanAddrs) {
-        return { matches: true, ambiguous: true };
+    } else {
+      const knownIfForDst = observedTopology?.wanInterfacesByAddress?.[dstSpec.ip];
+      if (knownIfForDst && knownIfForDst !== wanSpec.interfaceName) {
+        return { matches: false, ambiguous: false };
       }
-      if (!wanAddrs.includes(dstSpec.ip)) {
+      if (
+        !hasNonEmptyField(rule, "in-interface") &&
+        !hasNonEmptyField(rule, "in-interface-list") &&
+        Array.isArray(observedTopology?.wanAddresses) &&
+        !observedTopology.wanAddresses.includes(dstSpec.ip)
+      ) {
         return { matches: false, ambiguous: false };
       }
     }
   } else if (dstSpec.kind === "cidr") {
-    if (wanSpec.kind === "ip") {
-      if (!ipInCidr(wanSpec.routerAddress, dstSpec.cidr)) {
-        return { matches: false, ambiguous: false };
-      }
-    } else {
-      return { matches: true, ambiguous: true };
+    if (wanSpec.kind === "ip" && !ipInCidr(wanSpec.routerAddress, dstSpec.cidr)) {
+      return { matches: false, ambiguous: false };
     }
   } else if (dstSpec.kind === "not_ip") {
     if (wanSpec.kind === "ip" && dstSpec.ip === wanSpec.routerAddress) {
       return { matches: false, ambiguous: false };
     }
+  } else if (dstSpec.kind === "not_cidr") {
+    if (wanSpec.kind === "ip" && ipInCidr(wanSpec.routerAddress, dstSpec.cidr)) {
+      return { matches: false, ambiguous: false };
+    }
+  }
+
+  if (
+    hasNonEmptyField(rule, "in-interface-list") ||
+    hasNonEmptyField(rule, "dst-address-list")
+  ) {
+    return { matches: true, ambiguous: true };
   }
 
   const hasExactWan =
-    (wanSpec.kind === "interface" && rawInIf === wanSpec.interfaceName) ||
-    (wanSpec.kind === "ip" && dstSpec.kind === "ip" && dstSpec.ip === wanSpec.routerAddress);
+    (wanSpec.kind === "interface" &&
+      inIfSpec.kind === "interface" &&
+      inIfSpec.interfaceName === wanSpec.interfaceName &&
+      dstSpec.kind === "any") ||
+    (wanSpec.kind === "ip" &&
+      dstSpec.kind === "ip" &&
+      dstSpec.ip === wanSpec.routerAddress &&
+      inIfMatch.exact);
 
   return { matches: true, ambiguous: !hasExactWan };
 }
@@ -431,33 +770,26 @@ function ruleCouldMatchWan(rule, wanSpec, observedTopology) {
 function extractRuleWanComparable(rule) {
   const dstSpec = parseDstAddressSpec(rule["dst-address"]);
   if (dstSpec.kind === "ip") return dstSpec.ip;
-  const rawIf =
-    typeof rule["in-interface"] === "string" ? rule["in-interface"].trim() : "";
-  if (rawIf && !rawIf.startsWith("!") && !rawIf.includes(",")) {
-    return rawIf;
-  }
+  const inIfSpec = parseInInterfaceSpec(rule["in-interface"]);
+  if (inIfSpec.kind === "interface") return inIfSpec.interfaceName;
   return null;
 }
 
 function hasAmbiguousTargetModifiers(rule) {
-  if (
-    (typeof rule["in-interface-list"] === "string" && rule["in-interface-list"].trim()) ||
-    (typeof rule["dst-address-list"] === "string" && rule["dst-address-list"].trim()) ||
-    (typeof rule["src-address-list"] === "string" && rule["src-address-list"].trim()) ||
-    (typeof rule["src-address"] === "string" && rule["src-address"].trim()) ||
-    (typeof rule["dst-address-type"] === "string" && rule["dst-address-type"].trim()) ||
-    (typeof rule["in-bridge-port"] === "string" && rule["in-bridge-port"].trim()) ||
-    (typeof rule["in-bridge-port-list"] === "string" && rule["in-bridge-port-list"].trim()) ||
-    (typeof rule["connection-mark"] === "string" && rule["connection-mark"].trim()) ||
-    (typeof rule["packet-mark"] === "string" && rule["packet-mark"].trim()) ||
-    (typeof rule["routing-mark"] === "string" && rule["routing-mark"].trim())
-  ) {
+  if (!hasOnlyAllowedNonEmptyKeys(rule, NAT_ALLOWED_RULE_KEYS)) {
     return true;
   }
   const dstSpec = parseDstAddressSpec(rule["dst-address"]);
-  if (dstSpec.kind === "ambiguous" || dstSpec.kind === "cidr") return true;
-  const rawIf = typeof rule["in-interface"] === "string" ? rule["in-interface"].trim() : "";
-  if (rawIf && (rawIf.startsWith("!") || rawIf.includes(",") || rawIf.includes("*"))) {
+  if (
+    dstSpec.kind === "ambiguous" ||
+    dstSpec.kind === "cidr" ||
+    dstSpec.kind === "not_cidr" ||
+    dstSpec.kind === "loopback"
+  ) {
+    return true;
+  }
+  const inIfSpec = parseInInterfaceSpec(rule["in-interface"]);
+  if (inIfSpec.kind !== "any" && inIfSpec.kind !== "interface") {
     return true;
   }
   const toAddr =
@@ -470,90 +802,117 @@ function hasAmbiguousTargetModifiers(rule) {
 
 function isBlanketDmzCandidate(rule) {
   if (rule.action !== "dst-nat") return false;
-  if (normalizeProtocol(rule.protocol) !== "all") return false;
+  if (parseProtocolSpec(rule.protocol).kind !== "all") return false;
   const portSpec = parseDstPortSpec(rule);
   if (portSpec.kind !== "all") return false;
-  if (rule["to-ports"] !== undefined && String(rule["to-ports"]).trim() !== "") return false;
+  if (hasNonEmptyField(rule, "to-ports")) return false;
   return true;
 }
 
-function isForwardFilterSafe(filterRules, { wanSpec, internalIp, protocol, internalPort }) {
+function isBroadDstnatRule(entry) {
+  if (portSpecCoversAllPorts(entry.portSpec)) return true;
+  if (entry.unsupportedAction) return true;
+  return false;
+}
+
+function isForwardFilterSafe(
+  filterRules,
+  { wanSpec, observedTopology = null, internalIp, protocol, internalPort },
+) {
+  // Never return safe before evaluating active invalid flags across the forward chain.
   for (const rule of filterRules) {
-    if (rule.chain !== "forward" || isDisabled(rule)) continue;
-    if (isInvalid(rule)) {
+    if (rule.chain === "forward" && !isDisabled(rule) && isInvalid(rule)) {
       return { safe: false, reason: "Regra inválida no filtro forward." };
     }
+  }
+
+  for (const rule of filterRules) {
+    if (rule.chain !== "forward" || isDisabled(rule)) continue;
+
     const action = String(rule.action ?? "").trim().toLowerCase();
-    const connState = String(rule["connection-state"] ?? "")
-      .split(",")
-      .map((s) => s.trim().toLowerCase())
-      .filter(Boolean);
-    const natState = String(rule["connection-nat-state"] ?? "").trim().toLowerCase();
+    const connState = parseConnectionState(rule["connection-state"]);
+    const natStateRaw = String(rule["connection-nat-state"] ?? "").trim().toLowerCase();
+    const protoSpec = parseProtocolSpec(rule.protocol);
+    const inIfSpec = parseInInterfaceSpec(rule["in-interface"]);
+    const dstSpec = parseDstAddressSpec(rule["dst-address"]);
 
     if (action === "accept") {
-      if (connState.length > 0 && !connState.includes("new")) continue;
-      if (natState && natState !== "dstnat") continue;
+      if (!connState.guaranteedNew) continue;
+      if (natStateRaw && natStateRaw !== "dstnat") continue;
+      if (!hasOnlyAllowedNonEmptyKeys(rule, FORWARD_ACCEPT_ALLOWED_KEYS)) continue;
+      if (protoSpec.negated || protoSpec.ambiguous) continue;
+
+      if (inIfSpec.kind !== "any") {
+        if (inIfSpec.kind !== "interface") continue;
+        const knownTargetIf =
+          wanSpec?.kind === "interface"
+            ? wanSpec.interfaceName
+            : observedTopology?.wanInterfacesByAddress?.[wanSpec?.routerAddress] ?? null;
+        if (!knownTargetIf || inIfSpec.interfaceName !== knownTargetIf) continue;
+      }
+
       if (
-        (typeof rule["in-interface-list"] === "string" && rule["in-interface-list"].trim()) ||
-        (typeof rule["out-interface-list"] === "string" && rule["out-interface-list"].trim()) ||
-        (typeof rule["src-address-list"] === "string" && rule["src-address-list"].trim()) ||
-        (typeof rule["dst-address-list"] === "string" && rule["dst-address-list"].trim()) ||
-        (typeof rule["src-address"] === "string" && rule["src-address"].trim()) ||
-        (typeof rule["ipsec-policy"] === "string" && rule["ipsec-policy"].trim())
+        dstSpec.kind === "ambiguous" ||
+        dstSpec.kind === "not_ip" ||
+        dstSpec.kind === "not_cidr" ||
+        dstSpec.kind === "loopback"
       ) {
         continue;
       }
-      const inIf = typeof rule["in-interface"] === "string" ? rule["in-interface"].trim() : "";
-      if (inIf && (wanSpec?.kind !== "interface" || inIf !== wanSpec.interfaceName)) {
-        continue;
-      }
-      const dstSpec = parseDstAddressSpec(rule["dst-address"]);
-      if (dstSpec.kind === "ambiguous" || dstSpec.kind === "not_ip") continue;
       if (dstSpec.kind === "ip" && dstSpec.ip !== internalIp) continue;
       if (dstSpec.kind === "cidr" && !ipInCidr(internalIp, dstSpec.cidr)) continue;
 
-      const ruleProto = normalizeProtocol(rule.protocol);
-      if (ruleProto !== "all") {
-        if (!protocol || ruleProto !== protocol) continue;
+      if (protoSpec.kind !== "all") {
+        if (!protocol || !protoSpecsOverlap(protoSpec, protocol)) continue;
       }
       const portSpec = parseDstPortSpec(rule);
       if (portSpec.kind !== "all") {
-        if (!internalPort || portSpec.kind === "ambiguous" || !portSpecCoversPort(portSpec, internalPort)) {
+        if (
+          !internalPort ||
+          portSpec.kind === "ambiguous" ||
+          !portSpecCoversPort(portSpec, internalPort)
+        ) {
           continue;
         }
       }
       return { safe: true };
     }
 
-    if (["drop", "reject", "tarpit", "jump"].includes(action) || !["log", "passthrough", "fasttrack-connection"].includes(action)) {
-      if (connState.length > 0 && !connState.includes("new")) continue;
-      if (natState === "!dstnat") continue;
+    if (["log", "passthrough", "fasttrack-connection", "add-src-to-address-list", "add-dst-to-address-list"].includes(action)) {
+      continue;
+    }
 
-      const inIf = typeof rule["in-interface"] === "string" ? rule["in-interface"].trim() : "";
-      if (
-        inIf &&
-        !inIf.startsWith("!") &&
-        !inIf.includes(",") &&
-        wanSpec?.kind === "interface" &&
-        inIf !== wanSpec.interfaceName
-      ) {
+    // Blocking / ambiguous actions: drop, reject, tarpit, jump, return, or unknown
+    if (!connState.mayMatchNew) continue;
+    if (!connectionNatStateMayMatchDstnat(rule["connection-nat-state"])) continue;
+
+    if (!hasNonEmptyField(rule, "in-interface-list")) {
+      const inIfMatches = inIfSpecMatchesWan(inIfSpec, wanSpec, observedTopology);
+      if (!inIfMatches.matches) continue;
+    }
+
+    if (dstSpec.kind === "loopback") continue;
+    if (dstSpec.kind === "ip" && dstSpec.ip !== internalIp) continue;
+    if (dstSpec.kind === "cidr" && !ipInCidr(internalIp, dstSpec.cidr)) continue;
+    if (dstSpec.kind === "not_ip" && dstSpec.ip === internalIp) continue;
+    if (dstSpec.kind === "not_cidr" && ipInCidr(internalIp, dstSpec.cidr)) continue;
+
+    if (protocol && !protoSpecsOverlap(protoSpec, protocol)) continue;
+    if (!protocol && !protoSpec.matchesTcp && !protoSpec.matchesUdp && !protoSpec.ambiguous && !protoSpec.negated) {
+      continue;
+    }
+
+    if (internalPort && !hasNonEmptyField(rule, "port")) {
+      const portSpec = parseDstPortSpec(rule);
+      if (portSpec.kind === "ports" && !portSpecCoversPort(portSpec, internalPort)) {
         continue;
       }
-      const dstSpec = parseDstAddressSpec(rule["dst-address"]);
-      if (dstSpec.kind === "ip" && dstSpec.ip !== internalIp) continue;
-      if (dstSpec.kind === "cidr" && !ipInCidr(internalIp, dstSpec.cidr)) continue;
-      if (dstSpec.kind === "not_ip" && dstSpec.ip === internalIp) continue;
-
-      const ruleProto = normalizeProtocol(rule.protocol);
-      if (protocol && ruleProto !== "all" && ruleProto !== protocol) continue;
-      if (internalPort) {
-        const portSpec = parseDstPortSpec(rule);
-        if (portSpec.kind === "ports" && !portSpecCoversPort(portSpec, internalPort)) {
-          continue;
-        }
-      }
-      return { safe: false, reason: "Filtro forward bloqueia ou é ambíguo para o destino NAT." };
     }
+
+    return {
+      safe: false,
+      reason: "Filtro forward bloqueia ou é ambíguo para o destino NAT.",
+    };
   }
   return { safe: true };
 }
@@ -563,46 +922,80 @@ function collectInputExposedManagement(filterRules, wanSpec, observedTopology) {
   let unboundedWanInput = false;
 
   for (const rule of filterRules) {
-    if (rule.chain !== "input" || isDisabled(rule)) continue;
-    if (isInvalid(rule)) {
+    if (rule.chain === "input" && !isDisabled(rule) && isInvalid(rule)) {
       return { exposedPorts, unboundedWanInput: true };
     }
-    const action = String(rule.action ?? "").trim().toLowerCase();
-    const connState = String(rule["connection-state"] ?? "")
-      .split(",")
-      .map((s) => s.trim().toLowerCase())
-      .filter(Boolean);
-    if (connState.length > 0 && !connState.includes("new")) continue;
+  }
 
-    if (action === "drop" || action === "reject") {
-      const inIf = typeof rule["in-interface"] === "string" ? rule["in-interface"].trim() : "";
-      const inList =
-        typeof rule["in-interface-list"] === "string" ? rule["in-interface-list"].trim() : "";
-      const dstAddr =
-        typeof rule["dst-address"] === "string" ? rule["dst-address"].trim() : "";
-      const proto = normalizeProtocol(rule.protocol);
-      const portSpec = parseDstPortSpec(rule);
+  for (const rule of filterRules) {
+    if (rule.chain !== "input" || isDisabled(rule)) continue;
+    const action = String(rule.action ?? "").trim().toLowerCase();
+    const connState = parseConnectionState(rule["connection-state"]);
+    if (!connState.mayMatchNew) continue;
+
+    if (["log", "add-src-to-address-list", "add-dst-to-address-list"].includes(action)) {
+      continue;
+    }
+
+    if (action === "drop" || action === "reject" || action === "tarpit") {
+      const onlyDropKeys = hasOnlyAllowedNonEmptyKeys(rule, INPUT_TOTAL_DROP_ALLOWED_KEYS);
+      const protoSpec = parseProtocolSpec(rule.protocol);
+      const inIfSpec = parseInInterfaceSpec(rule["in-interface"]);
+      const dstSpec = parseDstAddressSpec(rule["dst-address"]);
+      const inIfTotalForWan =
+        inIfSpec.kind === "any" ||
+        (inIfSpec.kind === "interface" &&
+          ((wanSpec?.kind === "interface" && inIfSpec.interfaceName === wanSpec.interfaceName) ||
+            (wanSpec?.kind === "ip" &&
+              observedTopology?.wanInterfacesByAddress?.[wanSpec.routerAddress] === inIfSpec.interfaceName)));
+      const dstTotalForWan =
+        dstSpec.kind === "any" ||
+        (wanSpec?.kind === "ip" &&
+          dstSpec.kind === "ip" &&
+          dstSpec.ip === wanSpec.routerAddress);
       const broadDrop =
-        !dstAddr &&
-        proto === "all" &&
-        portSpec.kind === "all" &&
-        (!inIf || (wanSpec?.kind === "interface" && inIf === wanSpec.interfaceName)) &&
-        (!inList || inList === "!LAN" || inList === "WAN");
+        onlyDropKeys &&
+        protoSpec.kind === "all" &&
+        inIfTotalForWan &&
+        dstTotalForWan;
       if (broadDrop) break;
       continue;
     }
 
-    if (action !== "accept") continue;
-    const proto = normalizeProtocol(rule.protocol);
-    if (proto === "icmp") continue;
-
     const wanMatch = ruleCouldMatchWan(rule, wanSpec, observedTopology);
-    const hasWanConstraint =
-      Boolean(rule["in-interface"] || rule["in-interface-list"] || rule["dst-address"] || rule["dst-address-list"]);
-    if (!hasWanConstraint || !wanMatch.matches) continue;
+    if (action !== "accept") {
+      // jump, return, passthrough or unknown actions that can reach WAN must block.
+      if (wanMatch.matches) {
+        unboundedWanInput = true;
+      }
+      continue;
+    }
+
+    const protoSpec = parseProtocolSpec(rule.protocol);
+    if (protoSpec.kind === "icmp") continue;
+    if (!wanMatch.matches) continue;
+
+    if (
+      !connState.guaranteedNew ||
+      !hasOnlyAllowedNonEmptyKeys(rule, INPUT_ACCEPT_ALLOWED_KEYS) ||
+      protoSpec.kind !== "tcp"
+    ) {
+      unboundedWanInput = true;
+      continue;
+    }
+
+    const inIfSpec = parseInInterfaceSpec(rule["in-interface"]);
+    const dstSpec = parseDstAddressSpec(rule["dst-address"]);
+    if (
+      (inIfSpec.kind !== "any" && inIfSpec.kind !== "interface") ||
+      (dstSpec.kind !== "any" && dstSpec.kind !== "ip")
+    ) {
+      unboundedWanInput = true;
+      continue;
+    }
 
     const portSpec = parseDstPortSpec(rule);
-    if (proto !== "tcp" || portSpec.kind !== "ports") {
+    if (portSpec.kind !== "ports") {
       unboundedWanInput = true;
       continue;
     }
@@ -667,6 +1060,66 @@ function buildManagementContext({
   };
 }
 
+function computeUseNegativeMgmtDst(wanSpec, mgmt) {
+  return Boolean(
+    wanSpec.kind === "interface" &&
+      mgmt.mgmtHost &&
+      !mgmt.mgmtOnWan &&
+      Array.isArray(mgmt.wanAddresses) &&
+      !mgmt.wanAddresses.includes(mgmt.mgmtHost),
+  );
+}
+
+function ruleMatchesExactWanScope(rule, wanSpec, { negatedHost = null } = {}) {
+  const dstSpec = parseDstAddressSpec(rule["dst-address"]);
+  if (wanSpec.kind === "ip") {
+    return (
+      !negatedHost &&
+      dstSpec.kind === "ip" &&
+      dstSpec.ip === wanSpec.routerAddress &&
+      !hasNonEmptyField(rule, "in-interface")
+    );
+  }
+  const inIfMatches =
+    String(rule["in-interface"] ?? "").trim() === wanSpec.interfaceName;
+  if (!inIfMatches) return false;
+  if (negatedHost) {
+    return dstSpec.kind === "not_ip" && dstSpec.ip === negatedHost;
+  }
+  return dstSpec.kind === "any";
+}
+
+function isValidMgmtExcludeRule(
+  ex,
+  { wanSpec, port, maxIndex = Infinity, activeSpecificRules = [], blanketDmzs = [] },
+) {
+  if (!ex || ex.tag.wan !== wanSpec.comparable || ex.tag.port !== port) return false;
+  if (ex.index >= maxIndex) return false;
+  const rule = ex.rule;
+  if (String(rule.action ?? "").trim().toLowerCase() !== "accept") return false;
+  if (parseProtocolSpec(rule.protocol).kind !== "tcp") return false;
+  if (String(rule["dst-port"] ?? "").trim() !== String(port)) return false;
+  if (hasNonEmptyField(rule, "to-addresses") || hasNonEmptyField(rule, "to-ports")) {
+    return false;
+  }
+  if (!ruleMatchesExactWanScope(rule, wanSpec)) return false;
+  if (hasAmbiguousTargetModifiers(rule)) return false;
+
+  const shadowedBySpecific = activeSpecificRules.some(
+    (s) =>
+      s.index < ex.index &&
+      s.wanMatch.matches &&
+      s.protoSpec.matchesTcp &&
+      portSpecCoversPort(s.portSpec, port),
+  );
+  if (shadowedBySpecific) return false;
+
+  const shadowedByDmz = blanketDmzs.some(
+    (d) => d.matchesTargetWan && d.index < ex.index,
+  );
+  return !shadowedByDmz;
+}
+
 function analyzeDstnat(natRules, { wanSpec, observedTopology }) {
   const portForwards = [];
   const blanketDmzs = [];
@@ -692,21 +1145,28 @@ function analyzeDstnat(natRules, { wanSpec, observedTopology }) {
       continue;
     }
 
+    const wanMatch = ruleCouldMatchWan(rule, wanSpec, observedTopology);
+    const normalizedRuleWan = wanMatch.matches
+      ? wanMatch.ambiguous
+        ? null
+        : wanSpec?.comparable ?? extractRuleWanComparable(rule)
+      : extractRuleWanComparable(rule);
+    const protoSpec = parseProtocolSpec(rule.protocol);
+    const protoForReport = protoSpec.normalizedForReport;
+    const portSpec = parseDstPortSpec(rule);
+
     if (tag?.kind === "dmz-mgmt-exclude") {
       if (!disabled) {
-        mgmtExcludeRules.push({ index, rule, tag });
+        mgmtExcludeRules.push({ index, rule, tag, wanMatch, portSpec });
       }
-      continue;
+      if (action === "accept" && !portSpecCoversAllPorts(portSpec)) {
+        continue;
+      }
     }
 
     if (action === "log" || (action === "passthrough" && String(rule.passthrough ?? "yes") !== "no")) {
       continue;
     }
-
-    const wanMatch = ruleCouldMatchWan(rule, wanSpec, observedTopology);
-    const ruleWan = wanMatch.ambiguous ? null : extractRuleWanComparable(rule);
-    const proto = normalizeProtocol(rule.protocol);
-    const portSpec = parseDstPortSpec(rule);
 
     if (!disabled && isBlanketDmzCandidate(rule)) {
       const toIp = parseIpAddress(rule["to-addresses"]);
@@ -718,7 +1178,7 @@ function analyzeDstnat(natRules, { wanSpec, observedTopology }) {
       blanketDmzs.push({
         index,
         rule,
-        wan: ruleWan,
+        wan: normalizedRuleWan,
         matchesTargetWan: wanMatch.matches,
         internalIp: toIp?.family === 4 ? toIp.normalized : null,
         managed: tag?.kind === "dmz",
@@ -729,53 +1189,51 @@ function analyzeDstnat(natRules, { wanSpec, observedTopology }) {
     }
 
     if (!disabled && action === "accept") {
-      activeAcceptRules.push({ index, rule, wanMatch, proto, portSpec });
-      if (portSpec.kind === "all" && wanMatch.matches) {
-        portForwards.push({
-          id: rule[".id"] ?? null,
-          enabled: true,
-          wan: null,
-          protocol: proto,
-          allPorts: true,
-          conflict: true,
-        });
-      } else if (wanMatch.matches) {
-        for (const item of portSpec.items) {
+      activeAcceptRules.push({ index, rule, wanMatch, protoSpec, portSpec });
+      if (wanMatch.matches) {
+        if (portSpecCoversAllPorts(portSpec)) {
           portForwards.push({
             id: rule[".id"] ?? null,
             enabled: true,
-            wan: wanMatch.ambiguous ? null : ruleWan,
-            protocol: proto,
-            ...(item.port !== undefined
-              ? { externalPort: item.port }
-              : { externalPortStart: item.start, externalPortEnd: item.end }),
-            conflict: true,
-          });
-        }
-        if (portSpec.kind === "ambiguous") {
-          portForwards.push({
-            id: rule[".id"] ?? null,
-            enabled: true,
-            wan: null,
-            protocol: proto,
+            wan: normalizedRuleWan,
+            protocol: protoForReport,
             allPorts: true,
             conflict: true,
           });
+        } else {
+          for (const item of portSpec.items) {
+            portForwards.push({
+              id: rule[".id"] ?? null,
+              enabled: true,
+              wan: normalizedRuleWan,
+              protocol: protoForReport,
+              ...(item.port !== undefined
+                ? { externalPort: item.port }
+                : { externalPortStart: item.start, externalPortEnd: item.end }),
+              conflict: true,
+            });
+          }
         }
       }
       continue;
     }
 
-    const ambiguousTarget = hasAmbiguousTargetModifiers(rule);
     const unsupportedAction = !["dst-nat", "redirect", "netmap", "same"].includes(action);
+    const allPorts = portSpecCoversAllPorts(portSpec);
     const ruleConflict =
-      ambiguousTarget ||
       unsupportedAction ||
-      action !== "dst-nat" ||
-      portSpec.kind === "ambiguous";
+      portSpec.kind === "ambiguous" ||
+      allPorts;
 
     if (!disabled) {
-      activeSpecificRules.push({ index, rule, wanMatch, proto, portSpec });
+      activeSpecificRules.push({
+        index,
+        rule,
+        wanMatch,
+        protoSpec,
+        portSpec,
+        unsupportedAction,
+      });
     }
 
     const toIp = parseIpAddress(rule["to-addresses"]);
@@ -786,33 +1244,39 @@ function analyzeDstnat(natRules, { wanSpec, observedTopology }) {
         ? toPortsRaw
         : null;
 
-    if (portSpec.kind === "all" || portSpec.kind === "ambiguous") {
-      portForwards.push({
-        id: rule[".id"] ?? null,
-        enabled: !disabled,
-        wan: wanMatch.ambiguous ? null : ruleWan,
-        protocol: proto,
-        allPorts: true,
-        internalIp,
-        internalPort,
-        conflict: ruleConflict,
-        managed: tag?.kind === "pf",
-      });
-    } else {
-      for (const item of portSpec.items) {
+    const shouldReportInPortForwards =
+      wanMatch.matches ||
+      (normalizedRuleWan !== null && normalizedRuleWan !== wanSpec?.comparable);
+
+    if (shouldReportInPortForwards) {
+      if (allPorts) {
         portForwards.push({
           id: rule[".id"] ?? null,
           enabled: !disabled,
-          wan: wanMatch.ambiguous ? null : ruleWan,
-          protocol: proto,
-          ...(item.port !== undefined
-            ? { externalPort: item.port }
-            : { externalPortStart: item.start, externalPortEnd: item.end }),
+          wan: normalizedRuleWan,
+          protocol: protoForReport,
+          allPorts: true,
           internalIp,
           internalPort,
           conflict: ruleConflict,
           managed: tag?.kind === "pf",
         });
+      } else {
+        for (const item of portSpec.items) {
+          portForwards.push({
+            id: rule[".id"] ?? null,
+            enabled: !disabled,
+            wan: normalizedRuleWan,
+            protocol: protoForReport,
+            ...(item.port !== undefined
+              ? { externalPort: item.port }
+              : { externalPortStart: item.start, externalPortEnd: item.end }),
+            internalIp,
+            internalPort,
+            conflict: ruleConflict,
+            managed: tag?.kind === "pf",
+          });
+        }
       }
     }
   }
@@ -827,14 +1291,12 @@ function analyzeDstnat(natRules, { wanSpec, observedTopology }) {
 }
 
 function hasPortForwardConflict(portForwards, { protocol, externalPort, wanComparable }) {
-  const wildcardProtos = new Set(["all", "any", "both", "tcp/udp", "tcp+udp", "", "*", "unknown"]);
   return portForwards.some((rule) => {
     if (rule.enabled === false) return false;
     const sameWan = !rule.wan || !wanComparable || rule.wan === wanComparable;
     if (!sameWan) return false;
-    const proto = String(rule.protocol ?? "").trim().toLowerCase();
-    const protoMatches = proto === protocol || wildcardProtos.has(proto);
-    if (!protoMatches) return false;
+    const protoSpec = parseProtocolSpec(rule.protocol);
+    if (!protoSpecsOverlap(protoSpec, protocol)) return false;
     if (rule.allPorts === true || rule.conflict === true) return true;
     if (rule.externalPort === externalPort) return true;
     if (
@@ -1097,6 +1559,7 @@ export function createMikrotikOperations({
 
     const filterCheck = isForwardFilterSafe(filterRules, {
       wanSpec: topo.wanSpec,
+      observedTopology: topo.observed,
       internalIp: topo.internalIp,
       protocol: req.type === "port_forward" ? req.parameters.protocol : null,
       internalPort: req.type === "port_forward" ? req.parameters.internalPort : null,
@@ -1113,11 +1576,8 @@ export function createMikrotikOperations({
           mgmt.requiredExcludePorts.has(externalPort) ||
           dstnat.mgmtExcludeRules.some(
             (ex) =>
-              ex.tag.port === externalPort &&
-              ex.tag.wan === topo.wanSpec.comparable &&
-              (!ex.tag.host ||
-                topo.wanSpec.kind !== "ip" ||
-                ex.tag.host === topo.wanSpec.routerAddress),
+              ex.wanMatch.matches &&
+              portSpecCoversPort(ex.portSpec, externalPort),
           ))
       ) {
         throw makeOpError(
@@ -1194,9 +1654,46 @@ export function createMikrotikOperations({
         (a) => a.wanMatch.matches && a.index > primaryDmz.index,
       );
 
+    const broadRuleBlockingDmz =
+      dstnat.activeSpecificRules.some((s) => s.wanMatch.matches && isBroadDstnatRule(s)) ||
+      dstnat.activeAcceptRules.some((a) => a.wanMatch.matches && isBroadDstnatRule(a));
+
+    const mgmtExcludeConflict = [...mgmt.requiredExcludePorts].some((port) => {
+      const cutIdx = primaryDmz ? primaryDmz.index : Infinity;
+      const hasValidPreExisting = dstnat.mgmtExcludeRules.some((ex) =>
+        isValidMgmtExcludeRule(ex, {
+          wanSpec: topo.wanSpec,
+          port,
+          maxIndex: cutIdx,
+          activeSpecificRules: dstnat.activeSpecificRules,
+          blanketDmzs: dstnat.blanketDmzs,
+        }),
+      );
+      if (hasValidPreExisting) return false;
+      return dstnat.activeSpecificRules.some(
+        (s) =>
+          s.index < cutIdx &&
+          s.wanMatch.matches &&
+          s.protoSpec.matchesTcp &&
+          portSpecCoversPort(s.portSpec, port),
+      );
+    });
+
+    const useNegativeMgmtDst = computeUseNegativeMgmtDst(topo.wanSpec, mgmt);
+    const existingDmzWanMismatch = Boolean(
+      primaryDmz &&
+        !ruleMatchesExactWanScope(primaryDmz.rule, topo.wanSpec, {
+          negatedHost: useNegativeMgmtDst ? mgmt.mgmtHost : null,
+        }),
+    );
+
     const dmzConflict = Boolean(
       multipleDmzs ||
         acceptAfterDmz ||
+        dmzPrecedence === "dmz_first" ||
+        broadRuleBlockingDmz ||
+        mgmtExcludeConflict ||
+        existingDmzWanMismatch ||
         (primaryDmz &&
           (primaryDmz.invalidBlanket ||
             !primaryDmz.managed ||
@@ -1210,7 +1707,12 @@ export function createMikrotikOperations({
           wan: primaryDmz.wan ?? topo.wanSpec.comparable,
           conflict: dmzConflict,
         }
-      : { enabled: false, internalIp: null, wan: topo.wanSpec.comparable };
+      : {
+          enabled: false,
+          internalIp: null,
+          wan: topo.wanSpec.comparable,
+          ...(dmzConflict ? { conflict: true } : {}),
+        };
 
     return {
       plan: {
@@ -1420,17 +1922,19 @@ export function createMikrotikOperations({
     // Exclude known WAN management ports via dstnat accept BEFORE blanket DMZ.
     const sortedPorts = [...mgmt.requiredExcludePorts].sort((a, b) => a - b);
     for (const port of sortedPorts) {
-      const alreadyExists = dstnat.mgmtExcludeRules.some(
-        (ex) =>
-          ex.tag.wan === wanSpec.comparable &&
-          ex.tag.port === port &&
-          (!existingDmzId || ex.index < primaryDmz.index),
+      const alreadyExists = dstnat.mgmtExcludeRules.some((ex) =>
+        isValidMgmtExcludeRule(ex, {
+          wanSpec,
+          port,
+          maxIndex: existingDmzId ? primaryDmz.index : Infinity,
+          activeSpecificRules: dstnat.activeSpecificRules,
+          blanketDmzs: dstnat.blanketDmzs,
+        }),
       );
       if (alreadyExists) continue;
       const excludeTag = buildDmzMgmtExcludeTag({
         wan: wanSpec.comparable,
         port,
-        host: mgmt.mgmtHost ?? "",
       });
       const excludeBody = {
         chain: "dstnat",
@@ -1438,10 +1942,7 @@ export function createMikrotikOperations({
         protocol: "tcp",
         ...(wanSpec.kind === "ip"
           ? { "dst-address": wanSpec.routerAddress }
-          : {
-              "in-interface": wanSpec.interfaceName,
-              ...(mgmt.mgmtHost ? { "dst-address": mgmt.mgmtHost } : {}),
-            }),
+          : { "in-interface": wanSpec.interfaceName }),
         "dst-port": String(port),
         comment: excludeTag,
         ...(existingDmzId ? { "place-before": existingDmzId } : {}),
@@ -1459,12 +1960,7 @@ export function createMikrotikOperations({
       return { applied: true, ruleId: existingDmzId, excludeRuleIds, tag, reused: true };
     }
 
-    const useNegativeMgmtDst =
-      wanSpec.kind === "interface" &&
-      mgmt.mgmtHost &&
-      !mgmt.mgmtOnWan &&
-      Array.isArray(mgmt.wanAddresses) &&
-      !mgmt.wanAddresses.includes(mgmt.mgmtHost);
+    const useNegativeMgmtDst = computeUseNegativeMgmtDst(wanSpec, mgmt);
 
     const dmzBody = {
       chain: "dstnat",
@@ -1558,17 +2054,11 @@ export function createMikrotikOperations({
 
     const idx = matchingIdx[0];
     const rule = natRules[idx];
-    const wanOk =
-      wanSpec.kind === "ip"
-        ? parseDstAddressSpec(rule["dst-address"]).kind === "ip" &&
-          parseDstAddressSpec(rule["dst-address"]).ip === wanSpec.routerAddress &&
-          !rule["in-interface"]
-        : String(rule["in-interface"] ?? "").trim() === wanSpec.interfaceName &&
-          !rule["dst-address"];
+    const wanOk = ruleMatchesExactWanScope(rule, wanSpec);
 
     const exactMatch =
       rule.action === "dst-nat" &&
-      normalizeProtocol(rule.protocol) === protocol &&
+      parseProtocolSpec(rule.protocol).kind === protocol &&
       wanOk &&
       String(rule["dst-port"] ?? "").trim() === String(externalPort) &&
       parseIpAddress(rule["to-addresses"])?.normalized === internalIp &&
@@ -1594,20 +2084,25 @@ export function createMikrotikOperations({
     const shadowedByOther = dstnat.activeSpecificRules.some((s) => {
       if (s.index === idx) return false;
       if (!s.wanMatch.matches) return false;
-      const protoOk = s.proto === "all" || s.proto === protocol;
-      return protoOk && portSpecCoversPort(s.portSpec, externalPort);
+      return protoSpecsOverlap(s.protoSpec, protocol) && portSpecCoversPort(s.portSpec, externalPort);
     });
-    const blockedByAccept = dstnat.activeAcceptRules.some((a) => {
-      if (a.index >= idx || !a.wanMatch.matches) return false;
-      const protoOk = a.proto === "all" || a.proto === protocol;
-      return protoOk && portSpecCoversPort(a.portSpec, externalPort);
-    });
+    const blockedByAccept =
+      dstnat.activeAcceptRules.some((a) => {
+        if (a.index >= idx || !a.wanMatch.matches) return false;
+        return protoSpecsOverlap(a.protoSpec, protocol) && portSpecCoversPort(a.portSpec, externalPort);
+      }) ||
+      dstnat.mgmtExcludeRules.some((ex) => {
+        if (ex.index >= idx || !ex.wanMatch.matches) return false;
+        const exProto = parseProtocolSpec(ex.rule.protocol);
+        return protoSpecsOverlap(exProto, protocol) && portSpecCoversPort(ex.portSpec, externalPort);
+      });
     if (shadowedByOther || blockedByAccept) {
       return { verified: false, transientInvalid: false };
     }
 
     const filterCheck = isForwardFilterSafe(filterRules, {
       wanSpec,
+      observedTopology,
       internalIp,
       protocol,
       internalPort,
@@ -1646,21 +2141,16 @@ export function createMikrotikOperations({
     }
     const dmzEntry = matchingDmzs[0];
     const dmzRule = dmzEntry.rule;
-    const dstSpec = parseDstAddressSpec(dmzRule["dst-address"]);
     const mgmt = buildManagementContext({
       optionsMgmt,
       observedTopology,
       filterRules,
       wanSpec,
     });
-    const dmzWanOk =
-      wanSpec.kind === "ip"
-        ? dstSpec.kind === "ip" &&
-          dstSpec.ip === wanSpec.routerAddress &&
-          !dmzRule["in-interface"]
-        : String(dmzRule["in-interface"] ?? "").trim() === wanSpec.interfaceName &&
-          (dstSpec.kind === "any" ||
-            (dstSpec.kind === "not_ip" && mgmt.mgmtHost && dstSpec.ip === mgmt.mgmtHost));
+    const useNegativeMgmtDst = computeUseNegativeMgmtDst(wanSpec, mgmt);
+    const dmzWanOk = ruleMatchesExactWanScope(dmzRule, wanSpec, {
+      negatedHost: useNegativeMgmtDst ? mgmt.mgmtHost : null,
+    });
     if (
       dmzEntry.invalidBlanket ||
       !dmzWanOk ||
@@ -1671,26 +2161,34 @@ export function createMikrotikOperations({
       return { verified: false, transientInvalid: false };
     }
 
-    // Specific rules must precede DMZ; no active accept after DMZ.
+    // Specific rules must precede DMZ; no broad catch-all rule or active accept after DMZ.
     if (
-      dstnat.activeSpecificRules.some((s) => s.wanMatch.matches && s.index > dmzEntry.index) ||
-      dstnat.activeAcceptRules.some((a) => a.wanMatch.matches && a.index > dmzEntry.index)
+      dstnat.activeSpecificRules.some(
+        (s) => s.wanMatch.matches && (s.index > dmzEntry.index || isBroadDstnatRule(s)),
+      ) ||
+      dstnat.activeAcceptRules.some(
+        (a) => a.wanMatch.matches && (a.index > dmzEntry.index || isBroadDstnatRule(a)),
+      )
     ) {
       return { verified: false, transientInvalid: false };
     }
 
-    if (mgmt.managementUnsafeFlag || mgmt.unboundedWanInput) {
+    if (
+      mgmt.managementUnsafeFlag ||
+      mgmt.unboundedWanInput ||
+      (mgmt.mgmtOnWan && mgmt.requiredExcludePorts.size === 0)
+    ) {
       return { verified: false, transientInvalid: false };
     }
     for (const port of mgmt.requiredExcludePorts) {
-      const hasExclusion = dstnat.mgmtExcludeRules.some(
-        (ex) =>
-          ex.tag.wan === wanSpec.comparable &&
-          ex.tag.port === port &&
-          ex.index < dmzEntry.index &&
-          ex.rule.action === "accept" &&
-          normalizeProtocol(ex.rule.protocol) === "tcp" &&
-          String(ex.rule["dst-port"] ?? "").trim() === String(port),
+      const hasExclusion = dstnat.mgmtExcludeRules.some((ex) =>
+        isValidMgmtExcludeRule(ex, {
+          wanSpec,
+          port,
+          maxIndex: dmzEntry.index,
+          activeSpecificRules: dstnat.activeSpecificRules,
+          blanketDmzs: dstnat.blanketDmzs,
+        }),
       );
       if (!hasExclusion) {
         return { verified: false, transientInvalid: false };
@@ -1699,6 +2197,7 @@ export function createMikrotikOperations({
 
     const filterCheck = isForwardFilterSafe(filterRules, {
       wanSpec,
+      observedTopology,
       internalIp,
       protocol: null,
       internalPort: null,
