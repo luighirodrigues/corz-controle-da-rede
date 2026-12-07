@@ -1,7 +1,13 @@
 import { isIP } from "node:net";
 import { readFileSync } from "node:fs";
 import { databaseUrlFromEnv } from "./database-url.mjs";
-import { isForbiddenCidr, parseCidr } from "./routers/network.mjs";
+import {
+  ipInCidr,
+  isForbiddenCidr,
+  isForbiddenIp,
+  parseCidr,
+  parseIpLiteral,
+} from "./routers/network.mjs";
 import { buildHttpsTrustOptions } from "./routers/adapters/mikrotik-routeros.mjs";
 
 // Literal private IPs only (RFC 1918, CGNAT/VPN overlay, IPv6 ULA); hostnames could resolve anywhere.
@@ -194,6 +200,31 @@ export function loadConfig(env = process.env) {
     }
   }
 
+  let routerMikrotikBenchHost = null;
+  if (env.ROUTER_MIKROTIK_BENCH_HOST !== undefined && env.ROUTER_MIKROTIK_BENCH_HOST !== "") {
+    if (nodeEnv === "production") {
+      throw new Error("ROUTER_MIKROTIK_BENCH_HOST não é permitido em produção.");
+    }
+    let benchIp;
+    try {
+      benchIp = parseIpLiteral(env.ROUTER_MIKROTIK_BENCH_HOST, "ROUTER_MIKROTIK_BENCH_HOST");
+    } catch {
+      throw new Error("ROUTER_MIKROTIK_BENCH_HOST exige um endereço IP literal válido.");
+    }
+    if (isForbiddenIp(benchIp)) {
+      throw new Error("ROUTER_MIKROTIK_BENCH_HOST não pode usar faixa de IP especial proibida.");
+    }
+    if (
+      routerManagementCidrs.length === 0 ||
+      !routerManagementCidrs.some((cidr) =>
+        ipInCidr(benchIp, parseCidr(cidr, { label: "ROUTER_MANAGEMENT_CIDRS" })),
+      )
+    ) {
+      throw new Error("ROUTER_MIKROTIK_BENCH_HOST deve pertencer a ROUTER_MANAGEMENT_CIDRS.");
+    }
+    routerMikrotikBenchHost = benchIp.canonical;
+  }
+
   return {
     nodeEnv,
     mfaKey,
@@ -216,5 +247,6 @@ export function loadConfig(env = process.env) {
     routerConnectTimeoutMs: integer("ROUTER_CONNECT_TIMEOUT_MS", 5000, 500, 30000),
     routerHttpsTrustProfiles,
     routerCompanyRoutes,
+    routerMikrotikBenchHost,
   };
 }

@@ -728,6 +728,19 @@ function RouterWorkspace({
             <strong>{router.firmware || 'Não identificado'}</strong>
           </div>
           <div>
+            <span className="muted">Modelo observado</span>
+            <strong>{router.observedModel || 'Não identificado'}</strong>
+            {router.observedModel &&
+            router.model &&
+            router.observedModel.trim().toLowerCase() !== router.model.trim().toLowerCase() ? (
+              <span className="muted">Cadastrado: {router.model}</span>
+            ) : null}
+          </div>
+          <div>
+            <span className="muted">Identidade observada</span>
+            <strong>{router.observedIdentity || 'Não identificada'}</strong>
+          </div>
+          <div>
             <span className="muted">Último teste</span>
             <strong>
               {router.connectionTestedAt

@@ -1,14 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import express from "express";
-import { createTestDatabase } from "./postgres-fixture.mjs";
+import pg from "pg";
+import { createElement, act } from "react";
+import { createRoot } from "react-dom/client";
+import { createServer as createViteServer } from "vite";
+import { Window } from "happy-dom";
+import { createTestDatabase, testDatabaseUrl } from "./postgres-fixture.mjs";
 import { createAuth, hashPassword } from "../server/auth.mjs";
 import { HttpError } from "../server/errors.mjs";
 import { loadConfig } from "../server/config.mjs";
+import { openDatabase } from "../server/db.mjs";
+import { postgresFromPool } from "../server/postgres.mjs";
+import { MIGRATIONS_DIR, migrateSchema } from "../server/migrations/runner.mjs";
 import {
   parseIpLiteral,
   parseCidr,
@@ -26,8 +34,11 @@ import {
   HUAWEI_AR280_SUPPORTED_FIRMWARE,
   parseHuaweiIdentity,
 } from "../server/routers/adapters/huawei-ar280.mjs";
+import { createAdapterRegistry } from "../server/routers/adapters/index.mjs";
 import { buildHttpsTrustOptions } from "../server/routers/adapters/mikrotik-routeros.mjs";
 import { createRouterService } from "../server/routers/service.mjs";
+import { createRouterOperations } from "../server/routers/operations.mjs";
+import { installRouterOperationRoutes } from "../server/routers/operation-routes.mjs";
 import { installRouterRoutes } from "../server/routers/routes.mjs";
 
 const BASE_ENV = {
@@ -102,6 +113,8 @@ async function ensureRouterSchema(db) {
       connection_tested_version integer,
       connection_error text,
       available_actions jsonb NOT NULL DEFAULT '[]'::jsonb,
+      observed_model text,
+      observed_identity text,
       created_at timestamptz NOT NULL DEFAULT now(),
       updated_at timestamptz NOT NULL DEFAULT now(),
       UNIQUE (company_id, id)
@@ -1117,4 +1130,577 @@ test("integration: MikroTik slot fails closed, openTarget validates state/allowl
   });
   assert.equal(res2.status, 201);
   assert.equal(sawTxOnPost, true);
+});
+
+test("adapter registry passes benchHost only to mikrotik:https in development/test and keeps mikrotik:ssh without HTTPS", async () => {
+  const receivedDev = [];
+  const devRegistry = createAdapterRegistry({
+    config: { nodeEnv: "development", routerMikrotikBenchHost: "192.168.112.2" },
+    mikrotikAdapterFactory: (opts) => {
+      receivedDev.push(opts);
+      return { brand: "mikrotik", transport: "https", supportedActions: () => [], testConnection: async () => ({ status: "unsupported_version" }) };
+    },
+  });
+  assert.deepEqual(receivedDev, [{ benchHost: "192.168.112.2" }]);
+  assert.equal(devRegistry.resolve({ brand: "mikrotik", model: "RB750Gr3", transport: "https" }).transport, "https");
+
+  const receivedProd = [];
+  createAdapterRegistry({
+    config: { nodeEnv: "production", routerMikrotikBenchHost: "192.168.112.2" },
+    mikrotikAdapterFactory: (opts) => {
+      receivedProd.push(opts);
+      return { brand: "mikrotik", transport: "https", supportedActions: () => [], testConnection: async () => ({ status: "unsupported_version" }) };
+    },
+  });
+  assert.deepEqual(receivedProd, [{ benchHost: null }]);
+
+  const sshAdapter = devRegistry.resolve({ brand: "mikrotik", model: "RB750Gr3", transport: "ssh" });
+  assert.ok(sshAdapter);
+  assert.deepEqual(sshAdapter.supportedActions({}), []);
+  const sshRes = await sshAdapter.testConnection({ trust: {} });
+  assert.equal(sshRes.status, "unsupported_version");
+  await assert.rejects(() => sshAdapter.open({}), (err) => err?.preSend === true);
+});
+
+test("incremental migration 005 adds optional observed_model/observed_identity preserving existing rows", async (t) => {
+  const db = await createTestDatabase(t, { applyMigrations: false });
+  const client = await db.pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(
+      "CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())",
+    );
+    for (const name of [
+      "001-initial.sql",
+      "002-auth-credentials-at.sql",
+      "003-companies-and-routers.sql",
+      "004-router-operations.sql",
+    ]) {
+      await client.query(readFileSync(join(MIGRATIONS_DIR, name), "utf8"));
+      await client.query("INSERT INTO schema_migrations(name) VALUES($1)", [name]);
+    }
+    const {
+      rows: [comp],
+    } = await client.query("INSERT INTO companies(name) VALUES('Empresa Mig 005') RETURNING id");
+    const {
+      rows: [legacyRouter],
+    } = await client.query(
+      `INSERT INTO routers(company_id,name,brand,model,management_host,management_port,transport,username,firmware,connection_status,connection_tested_version)
+       VALUES($1,'Legacy Router','huawei','AR280','192.168.112.1',22,'ssh','corz_ro',$2,'valid',1)
+       RETURNING id`,
+      [comp.id, HUAWEI_AR280_SUPPORTED_FIRMWARE],
+    );
+    await client.query("COMMIT");
+
+    const applied = await migrateSchema({ client });
+    assert.deepEqual(applied.applied, ["005-router-diagnostics.sql"]);
+
+    const {
+      rows: [after],
+    } = await client.query(
+      "SELECT id, firmware, observed_model, observed_identity FROM routers WHERE id=$1",
+      [legacyRouter.id],
+    );
+    assert.equal(after.firmware, HUAWEI_AR280_SUPPORTED_FIRMWARE);
+    assert.equal(after.observed_model, null);
+    assert.equal(after.observed_identity, null);
+  } finally {
+    client.release();
+  }
+});
+
+test("integration: observedModel/observedIdentity sanitization, DTO, invalidation, MikroTik incomplete fresh state blocking, and Huawei preservation", async (t) => {
+  const supportedActionsCalls = [];
+  let mtTestResult = {
+    status: "valid",
+    model: "  RB750Gr3\x00\n ",
+    firmware: "7.24.7 (long-term)\x07",
+    identity: " MK-Bench\r\n01 ",
+    observedState: {
+      lanNetworks: ["192.168.112.0/24"],
+      wanTargets: ["ether1"],
+    },
+  };
+
+  const simMikrotik = {
+    brand: "mikrotik",
+    transport: "https",
+    supportedActions(ctx) {
+      supportedActionsCalls.push({
+        model: ctx.model,
+        observedModel: ctx.observedModel,
+        firmware: ctx.firmware,
+      });
+      return ctx.observedModel === "RB750Gr3"
+        ? ["conntrack_clear", "port_forward", "dmz"]
+        : [];
+    },
+    async testConnection() {
+      return mtTestResult;
+    },
+  };
+
+  const simHuaweiNoObservedState = makeSimulatedAdapter({
+    async testConnection() {
+      return {
+        status: "valid",
+        firmware: HUAWEI_AR280_SUPPORTED_FIRMWARE,
+        identity: "AR280-NO-STATE",
+        observedState: null,
+      };
+    },
+  });
+
+  const { db, createSession } = await createRouterApp(t, {
+    adapters: {
+      "mikrotik:https": simMikrotik,
+      "huawei:AR280:ssh": simHuaweiNoObservedState,
+    },
+  });
+  await db.query("INSERT INTO companies(id,name,active) VALUES (1,'Empresa MT',true)");
+  const admin = await createSession({ username: "admin-obs", role: "admin" });
+
+  // Read-only observedModel / observedIdentity rejected on POST
+  const roCreate = await admin.req("/companies/1/routers", {
+    method: "POST",
+    body: {
+      name: "MT Spoof",
+      brand: "mikrotik",
+      model: "hEX",
+      managementHost: "192.168.112.2",
+      managementPort: 443,
+      transport: "https",
+      username: "corz",
+      password: "mt-password",
+      httpsTrustProfile: "mikrotik-lab",
+      observedModel: "RB750Gr3",
+    },
+  });
+  assert.equal(roCreate.status, 400);
+
+  const mtCreated = await admin.req("/companies/1/routers", {
+    method: "POST",
+    body: {
+      name: "MT Bench",
+      brand: "mikrotik",
+      model: "hEX",
+      managementHost: "192.168.112.2",
+      managementPort: 443,
+      transport: "https",
+      username: "corz",
+      password: "mt-password",
+      httpsTrustProfile: "mikrotik-lab",
+      lanNetworks: ["192.168.112.0/24"],
+      wanTargets: ["ether1"],
+    },
+  });
+  assert.equal(mtCreated.status, 201);
+  assert.equal(mtCreated.data.observedModel, null);
+  assert.equal(mtCreated.data.observedIdentity, null);
+
+  // Test connection -> sanitizes observedModel/observedIdentity/firmware & selects actions using observedModel
+  const tested = await admin.req(`/companies/1/routers/${mtCreated.data.id}/connection-test`, {
+    method: "POST",
+    body: {},
+  });
+  assert.equal(tested.status, 200);
+  assert.equal(tested.data.connectionStatus, "valid");
+  assert.equal(tested.data.observedModel, "RB750Gr3");
+  assert.equal(tested.data.observedIdentity, "MK-Bench01");
+  assert.equal(tested.data.firmware, "7.24.7 (long-term)");
+  assert.deepEqual(tested.data.availableActions, ["conntrack_clear", "port_forward", "dmz"]);
+  assert.ok(supportedActionsCalls.some((c) => c.observedModel === "RB750Gr3"));
+
+  // Cosmetic PATCH preserves observedModel & observedIdentity
+  const cosmetic = await admin.req(`/companies/1/routers/${mtCreated.data.id}`, {
+    method: "PATCH",
+    body: { name: "MT Bench Renomeado" },
+  });
+  assert.equal(cosmetic.status, 200);
+  assert.equal(cosmetic.data.observedModel, "RB750Gr3");
+  assert.equal(cosmetic.data.observedIdentity, "MK-Bench01");
+
+  // Relevant PATCH invalidates test and clears observedModel & observedIdentity
+  const invalidated = await admin.req(`/companies/1/routers/${mtCreated.data.id}`, {
+    method: "PATCH",
+    body: { managementPort: 8443 },
+  });
+  assert.equal(invalidated.status, 200);
+  assert.equal(invalidated.data.connectionStatus, "untested");
+  assert.equal(invalidated.data.observedModel, null);
+  assert.equal(invalidated.data.observedIdentity, null);
+  assert.deepEqual(invalidated.data.availableActions, []);
+
+  // MikroTik with incomplete fresh observedState denies NAT actions (allows conntrack_clear only)
+  for (const incompleteState of [
+    null,
+    {},
+    { lanNetworks: ["192.168.112.0/24"] },
+    { wanTargets: ["ether1"] },
+    { lanNetworks: ["192.168.112.0/24"], wanTargets: ["ether1"], incomplete: true },
+  ]) {
+    mtTestResult = {
+      status: "valid",
+      model: "RB750Gr3",
+      firmware: "7.24.7 (long-term)",
+      identity: "MK-Bench01",
+      observedState: incompleteState,
+    };
+    const res = await admin.req(`/companies/1/routers/${mtCreated.data.id}/connection-test`, {
+      method: "POST",
+      body: {},
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.data.connectionStatus, "valid");
+    assert.deepEqual(res.data.availableActions, ["conntrack_clear"]);
+  }
+
+  // Huawei with observedState: null is preserved (still publishes NAT when supportedActions returns them)
+  const hwCreated = await admin.req("/companies/1/routers", {
+    method: "POST",
+    body: {
+      name: "HW Legacy",
+      brand: "huawei",
+      model: "AR280",
+      managementHost: "10.20.1.8",
+      managementPort: 22,
+      transport: "ssh",
+      username: "corz_ro",
+      password: "hw-password",
+      sshHostFingerprint: VALID_FINGERPRINT,
+      lanNetworks: ["192.168.112.0/24"],
+      wanTargets: ["GigabitEthernet0/0/1"],
+    },
+  });
+  assert.equal(hwCreated.status, 201);
+  const hwTested = await admin.req(`/companies/1/routers/${hwCreated.data.id}/connection-test`, {
+    method: "POST",
+    body: {},
+  });
+  assert.equal(hwTested.status, 200);
+  assert.deepEqual(hwTested.data.availableActions, ["conntrack_clear", "port_forward", "dmz"]);
+});
+
+test("integration: openTarget passes expectedProfile, handles ROUTER_PROFILE_CHANGED without deadlock on pool max=1, blocks writes, and retest shows new patch with empty actions", async (t) => {
+  const baseDb = await createTestDatabase(t);
+  await ensureRouterSchema(baseDb);
+  const pool = new pg.Pool({
+    connectionString: testDatabaseUrl(),
+    max: 1,
+    connectionTimeoutMillis: 2000,
+    application_name: "corz-profile-drift-test",
+    options: `-c search_path=${baseDb.schema}`,
+  });
+  const db = openDatabase(postgresFromPool(pool));
+  t.after(() => db.close().catch(() => {}));
+
+  const config = testConfig({ nodeEnv: "test", routerMikrotikBenchHost: "192.168.112.2" });
+  const auth = createAuth({ config, db });
+
+  let currentPatch = "7.24.7 (long-term)";
+  let executeCalls = 0;
+  const openCalls = [];
+
+  const driftAdapter = {
+    brand: "mikrotik",
+    transport: "https",
+    supportedActions(ctx) {
+      return ctx.observedModel === "RB750Gr3" && ctx.firmware === "7.24.7 (long-term)"
+        ? ["conntrack_clear", "port_forward", "dmz"]
+        : [];
+    },
+    async testConnection() {
+      return {
+        status: currentPatch === "7.24.7 (long-term)" ? "valid" : "unsupported_version",
+        model: "RB750Gr3",
+        firmware: currentPatch,
+        identity: "MK-Bench",
+        observedState: {
+          lanNetworks: ["192.168.112.0/24"],
+          wanTargets: ["ether1"],
+        },
+      };
+    },
+    async open({ target, expectedProfile }) {
+      openCalls.push({ target, expectedProfile });
+      if (expectedProfile?.model !== "RB750Gr3" || expectedProfile?.firmware !== currentPatch) {
+        const err = new Error("raw drift detail with secret=do-not-leak");
+        err.code = "ROUTER_PROFILE_CHANGED";
+        err.preSend = true;
+        throw err;
+      }
+      return {
+        async readState() {
+          return {
+            lanNetworks: ["192.168.112.0/24"],
+            wanTargets: ["ether1"],
+            portForwards: [],
+            dmz: { enabled: false, internalIp: null, wan: null },
+          };
+        },
+        async execute() {
+          executeCalls++;
+          return { clearedCount: 1 };
+        },
+        async verify() {
+          return { verified: true };
+        },
+        async close() {},
+      };
+    },
+  };
+
+  const routerService = createRouterService({
+    db,
+    config,
+    adapters: { "mikrotik:https": driftAdapter },
+  });
+  const operations = createRouterOperations({ db, routerService });
+
+  const app = express();
+  app.use(express.json({ limit: "16kb", strict: true }));
+  const api = express.Router();
+  app.use("/api", api);
+  api.use(auth.middleware);
+  api.use(auth.requireUser);
+  installRouterRoutes(api, {
+    db,
+    auth,
+    config,
+    routerService,
+    beforeRouterUpdate: operations.beforeRouterUpdate,
+  });
+  installRouterOperationRoutes(api, { db, auth, operations });
+  app.use((err, _req, res, _next) => {
+    res.status(err.status ?? 500).json({ error: err.status === 500 ? "Erro interno" : err.message });
+  });
+
+  const server = app.listen(0, "127.0.0.1");
+  await new Promise((r) => server.once("listening", r));
+  t.after(() => new Promise((r) => server.close(r)));
+  const port = server.address().port;
+
+  await db.query("INSERT INTO companies(id,name,active) VALUES (1,'Empresa Drift',true)");
+  const hash = await hashPassword("drift-password-1234");
+  const {
+    rows: [opUser],
+  } = await db.query(
+    "INSERT INTO users(name,username,password_hash,role,created_at,status) VALUES('Admin Drift','admin.drift',$1,'admin',now()::text,'active') RETURNING *",
+    [hash],
+  );
+  const token = randomBytes(32).toString("base64url");
+  const csrf = randomBytes(32).toString("base64url");
+  const sessHash = createHash("sha256").update(token).digest("hex");
+  const now = Date.now();
+  await db.query(
+    "INSERT INTO sessions(hash,user_id,csrf,expires_at,created_at,activity_at,strong_at,auth_version) VALUES($1,$2,$3,$4,$5,$6,$7,1)",
+    [sessHash, opUser.id, csrf, now + 3600000, now, now, now],
+  );
+  const req = async (path, { method = "GET", body } = {}) => {
+    const res = await fetch(`http://127.0.0.1:${port}/api${path}`, {
+      method,
+      headers: {
+        origin: config.appOrigin,
+        cookie: `corz_session=${token}`,
+        "content-type": "application/json",
+        "x-csrf-token": csrf,
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    return { status: res.status, data: await res.json() };
+  };
+
+  // Register MikroTik router with commercial model name "hEX"
+  const created = await req("/companies/1/routers", {
+    method: "POST",
+    body: {
+      name: "MT Drift",
+      brand: "mikrotik",
+      model: "hEX",
+      managementHost: "192.168.112.2",
+      managementPort: 443,
+      transport: "https",
+      username: "corz_ro",
+      password: "mt-secret-password",
+      httpsTrustProfile: "mikrotik-lab",
+      lanNetworks: ["192.168.112.0/24"],
+      wanTargets: ["ether1"],
+    },
+  });
+  assert.equal(created.status, 201);
+
+  // Initial diagnostic on 7.24.7 (long-term)
+  const initialTest = await req(`/companies/1/routers/${created.data.id}/connection-test`, {
+    method: "POST",
+    body: {},
+  });
+  assert.equal(initialTest.status, 200);
+  assert.equal(initialTest.data.connectionStatus, "valid");
+  assert.equal(initialTest.data.observedModel, "RB750Gr3");
+  assert.equal(initialTest.data.firmware, "7.24.7 (long-term)");
+  assert.deepEqual(initialTest.data.availableActions, ["conntrack_clear", "port_forward", "dmz"]);
+
+  // Device upgrades out-of-band to 7.24.8 (long-term) with SAME configVersion=1
+  currentPatch = "7.24.8 (long-term)";
+
+  // Direct POST /operations must pass expectedProfile, catch ROUTER_PROFILE_CHANGED pre-send without deadlock on pool max=1,
+  // leave dispatched_at NULL, zero writes, invalidate diagnostics + availableActions=[]
+  const opAttempt = await req(`/companies/1/routers/${created.data.id}/operations`, {
+    method: "POST",
+    body: { type: "conntrack_clear", parameters: {}, idempotencyKey: "drift-op-1" },
+  });
+  assert.equal(opAttempt.status, 201);
+  assert.equal(opAttempt.data.status, "failed");
+  assert.equal(opAttempt.data.result.code, "precondition_failed");
+  assert.equal(JSON.stringify(opAttempt.data).includes("do-not-leak"), false);
+  assert.equal(executeCalls, 0);
+  assert.deepEqual(openCalls[0].expectedProfile, {
+    model: "RB750Gr3",
+    firmware: "7.24.7 (long-term)",
+  });
+
+  const {
+    rows: [opRow],
+  } = await db.query("SELECT dispatched_at FROM router_operations WHERE id=$1", [opAttempt.data.id]);
+  assert.equal(opRow.dispatched_at, null);
+
+  const afterDrift = await req("/companies/1/routers");
+  assert.equal(afterDrift.data.items[0].configVersion, 1);
+  assert.notEqual(afterDrift.data.items[0].connectionStatus, "valid");
+  assert.deepEqual(afterDrift.data.items[0].availableActions, []);
+
+  // Subsequent POST /operations before re-test is blocked with 409
+  const blockedOp = await req(`/companies/1/routers/${created.data.id}/operations`, {
+    method: "POST",
+    body: { type: "conntrack_clear", parameters: {}, idempotencyKey: "drift-op-2" },
+  });
+  assert.equal(blockedOp.status, 409);
+
+  // Re-test connection reveals new patch with zero availableActions
+  const retest = await req(`/companies/1/routers/${created.data.id}/connection-test`, {
+    method: "POST",
+    body: {},
+  });
+  assert.equal(retest.status, 200);
+  assert.equal(retest.data.connectionStatus, "unsupported_version");
+  assert.equal(retest.data.firmware, "7.24.8 (long-term)");
+  assert.equal(retest.data.observedModel, "RB750Gr3");
+  assert.equal(retest.data.observedIdentity, "MK-Bench");
+  assert.deepEqual(retest.data.availableActions, []);
+
+  // Drift persistence respects expectedConfigVersion and does not clobber newer configVersion
+  await db.query(
+    "UPDATE routers SET config_version=2, connection_status='valid', connection_tested_version=2, firmware='7.24.7 (long-term)', observed_model='RB750Gr3', observed_identity='MK-Bench', available_actions='[\"conntrack_clear\"]'::jsonb WHERE id=$1",
+    [created.data.id],
+  );
+  const {
+    rows: [staleSnapshot],
+  } = await db.query("SELECT * FROM routers WHERE id=$1", [created.data.id]);
+  staleSnapshot.config_version = 1;
+  staleSnapshot.connection_tested_version = 1;
+  await assert.rejects(
+    () => routerService.openTarget(staleSnapshot, {}),
+    (err) => err?.code === "PRECONDITION_FAILED" && err?.preSend === true,
+  );
+  assert.equal(openCalls.length, 2);
+  const {
+    rows: [stillV2],
+  } = await db.query(
+    "SELECT config_version, connection_status, observed_model, available_actions FROM routers WHERE id=$1",
+    [created.data.id],
+  );
+  assert.equal(stillV2.config_version, 2);
+  assert.equal(stillV2.connection_status, "valid");
+  assert.equal(stillV2.observed_model, "RB750Gr3");
+  assert.deepEqual(stillV2.available_actions, ["conntrack_clear"]);
+});
+
+test("UI: Routers page displays observedModel, observedIdentity, and registered model comparison", async (t) => {
+  const vite = await createViteServer({ server: { middlewareMode: true }, appType: "custom" });
+  const browser = new Window({ url: "http://localhost:3080" });
+  const originalFetch = globalThis.fetch;
+  const installed = ["window", "document", "navigator", "HTMLElement", "location", "IS_REACT_ACT_ENVIRONMENT"];
+  const descriptors = installed.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
+  for (const key of installed) {
+    Object.defineProperty(globalThis, key, {
+      value: key === "IS_REACT_ACT_ENVIRONMENT" ? true : browser[key],
+      configurable: true,
+      writable: true,
+    });
+  }
+  t.after(async () => {
+    globalThis.fetch = originalFetch;
+    for (const [key, descriptor] of descriptors) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+    await vite.close();
+    await browser.happyDOM.close();
+  });
+
+  globalThis.fetch = async (path) => {
+    let data;
+    if (path === "/api/companies") {
+      data = { items: [{ id: 1, name: "Empresa UI", active: true, role: "admin" }] };
+    } else if (path === "/api/companies/1/routers") {
+      data = {
+        items: [
+          {
+            id: 10,
+            companyId: 1,
+            name: "MikroTik Bancada",
+            brand: "mikrotik",
+            model: "hEX",
+            observedModel: "RB750Gr3",
+            observedIdentity: "MK-Hex-Lab",
+            managementHost: "192.168.112.2",
+            managementPort: 443,
+            transport: "https",
+            username: "corz",
+            firmware: "7.24.7 (long-term)",
+            active: true,
+            configVersion: 1,
+            hasCredential: true,
+            lanNetworks: ["192.168.112.0/24"],
+            wanTargets: ["ether1"],
+            connectionStatus: "valid",
+            connectionTestedAt: "2026-12-07T12:00:00.000Z",
+            connectionTestedVersion: 1,
+            availableActions: [],
+          },
+        ],
+      };
+    } else {
+      data = { items: [], total: 0, limit: 10, offset: 0 };
+    }
+    return { ok: true, json: async () => data };
+  };
+
+  const { default: Routers } = await vite.ssrLoadModule("/src/pages/Routers.jsx");
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => {
+      root.render(
+        createElement(Routers, {
+          currentUser: { id: 1, role: "admin", name: "Admin" },
+          revision: 0,
+          onChanged: () => {},
+          notify: () => {},
+        }),
+      );
+    });
+    const cardBtn = container.querySelector("button.router-card");
+    assert.ok(cardBtn);
+    await act(async () => {
+      cardBtn.click();
+    });
+    assert.match(container.textContent, /Modelo observado.*RB750Gr3/);
+    assert.match(container.textContent, /Cadastrado:\s*hEX/);
+    assert.match(container.textContent, /Identidade observada.*MK-Hex-Lab/);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
 });

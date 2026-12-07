@@ -107,3 +107,87 @@ test('database plaintext requires an explicit mode and exact private host opt-in
     else process.env.DATABASE_PLAINTEXT_HOST = previousHost;
   }
 });
+
+test('config validates ROUTER_MIKROTIK_BENCH_HOST only for development/test within management allowlist', async () => {
+  const { loadConfig } = await import('../server/config.mjs');
+
+  assert.equal(loadConfig(base).routerMikrotikBenchHost, null);
+  assert.equal(loadConfig({ ...base, ROUTER_MIKROTIK_BENCH_HOST: '' }).routerMikrotikBenchHost, null);
+  assert.equal(
+    loadConfig({
+      ...base,
+      NODE_ENV: 'production',
+      APP_ORIGIN: 'https://corz.interno.example',
+      COOKIE_SECURE: 'true',
+      RESOLVER_URL: 'https://resolver.interno.example',
+      SETUP_TOKEN: undefined,
+      ROUTER_MIKROTIK_BENCH_HOST: '',
+    }).routerMikrotikBenchHost,
+    null,
+  );
+
+  assert.throws(
+    () =>
+      loadConfig({
+        ...base,
+        NODE_ENV: 'production',
+        APP_ORIGIN: 'https://corz.interno.example',
+        COOKIE_SECURE: 'true',
+        RESOLVER_URL: 'https://resolver.interno.example',
+        SETUP_TOKEN: undefined,
+        ROUTER_MANAGEMENT_CIDRS: '192.168.112.0/24',
+        ROUTER_MIKROTIK_BENCH_HOST: '192.168.112.2',
+      }),
+    /ROUTER_MIKROTIK_BENCH_HOST/,
+  );
+
+  for (const bad of ['mikrotik.local', 'https://192.168.112.2', ' 192.168.112.2', '127.0.0.1', '169.254.1.1', '::1', 'fe80::1']) {
+    assert.throws(
+      () =>
+        loadConfig({
+          ...base,
+          NODE_ENV: 'test',
+          ROUTER_MANAGEMENT_CIDRS: '192.168.112.0/24,10.0.0.0/8,fd00:20::/48',
+          ROUTER_MIKROTIK_BENCH_HOST: bad,
+        }),
+      /ROUTER_MIKROTIK_BENCH_HOST/,
+      bad,
+    );
+  }
+
+  assert.throws(
+    () =>
+      loadConfig({
+        ...base,
+        NODE_ENV: 'development',
+        ROUTER_MANAGEMENT_CIDRS: '10.20.0.0/16',
+        ROUTER_MIKROTIK_BENCH_HOST: '192.168.112.2',
+      }),
+    /ROUTER_MIKROTIK_BENCH_HOST/,
+  );
+  assert.throws(
+    () =>
+      loadConfig({
+        ...base,
+        NODE_ENV: 'test',
+        ROUTER_MIKROTIK_BENCH_HOST: '192.168.112.2',
+      }),
+    /ROUTER_MIKROTIK_BENCH_HOST/,
+  );
+
+  const devCfg = loadConfig({
+    ...base,
+    NODE_ENV: 'development',
+    ROUTER_MANAGEMENT_CIDRS: '192.168.112.0/24,fd00:20::/48',
+    ROUTER_MIKROTIK_BENCH_HOST: '192.168.112.2',
+  });
+  assert.equal(devCfg.routerMikrotikBenchHost, '192.168.112.2');
+
+  const testV6Cfg = loadConfig({
+    ...base,
+    NODE_ENV: 'test',
+    ROUTER_MANAGEMENT_CIDRS: 'fd00:20::/48',
+    ROUTER_MIKROTIK_BENCH_HOST: 'fd00:0020:0000:0000::2',
+  });
+  assert.equal(testV6Cfg.routerMikrotikBenchHost, 'fd00:20::2');
+});

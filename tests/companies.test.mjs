@@ -94,6 +94,7 @@ test("incremental migration 003 preserves existing users/sessions and enforces c
     assert.deepEqual(result.applied, [
       "003-companies-and-routers.sql",
       "004-router-operations.sql",
+      "005-router-diagnostics.sql",
     ]);
 
     const persisted = await client.query(

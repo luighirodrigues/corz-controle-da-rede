@@ -380,7 +380,10 @@ test("incremental migration 004 enforces composite FK, idempotency, active/incon
     await client.query("COMMIT");
 
     const applied = await migrateSchema({ client });
-    assert.deepEqual(applied.applied, ["004-router-operations.sql"]);
+    assert.deepEqual(applied.applied, [
+      "004-router-operations.sql",
+      "005-router-diagnostics.sql",
+    ]);
 
     const rerun = await migrateSchema({ client });
     assert.deepEqual(rerun.applied, []);

@@ -32,6 +32,8 @@ export function normalizeRouterRow(row) {
     transport: row.transport,
     username: row.username,
     firmware: row.firmware ?? null,
+    observedModel: row.observed_model ?? row.observedModel ?? null,
+    observedIdentity: row.observed_identity ?? row.observedIdentity ?? null,
     active: Boolean(row.active),
     configVersion: Number(row.config_version ?? row.configVersion ?? 1),
     hasCredential: Boolean(row.has_credential ?? row.hasCredential),
@@ -63,6 +65,8 @@ export function toRouterDto(row, availableActions) {
     transport: r.transport,
     username: r.username,
     firmware: r.firmware,
+    observedModel: r.observedModel,
+    observedIdentity: r.observedIdentity,
     active: r.active,
     configVersion: r.configVersion,
     hasCredential: r.hasCredential,
@@ -77,7 +81,8 @@ export function toRouterDto(row, availableActions) {
 
 const ROUTER_SELECT_COLUMNS = `
   r.id, r.company_id, r.name, r.brand, r.model, r.management_host, r.management_port,
-  r.transport, r.username, r.firmware, r.active, r.config_version,
+  r.transport, r.username, r.firmware, r.observed_model, r.observed_identity,
+  r.active, r.config_version,
   r.ssh_host_fingerprint, r.https_trust_profile,
   r.lan_networks, r.wan_targets, r.connection_status,
   r.connection_tested_at, r.connection_tested_version, r.available_actions,
@@ -157,12 +162,13 @@ export function createRouterRepository() {
       } = await tx.query(
         `INSERT INTO routers (
            company_id, name, brand, model, management_host, management_port,
-           transport, username, firmware, active, config_version,
+           transport, username, firmware, observed_model, observed_identity,
+           active, config_version,
            ssh_host_fingerprint, https_trust_profile,
            lan_networks, wan_targets, connection_status,
            connection_tested_at, connection_tested_version, available_actions
          )
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULL,$9,1,$10,$11,$12::jsonb,$13::jsonb,'untested',NULL,NULL,'[]'::jsonb)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULL,NULL,NULL,$9,1,$10,$11,$12::jsonb,$13::jsonb,'untested',NULL,NULL,'[]'::jsonb)
          RETURNING *`,
         [
           data.companyId,
@@ -219,18 +225,20 @@ export function createRouterRepository() {
              transport = $6,
              username = $7,
              firmware = $8,
-             active = $9,
-             config_version = $10,
-             ssh_host_fingerprint = $11,
-             https_trust_profile = $12,
-             lan_networks = $13::jsonb,
-             wan_targets = $14::jsonb,
-             connection_status = $15,
-             connection_tested_at = $16,
-             connection_tested_version = $17,
-             available_actions = $18::jsonb,
+             observed_model = $9,
+             observed_identity = $10,
+             active = $11,
+             config_version = $12,
+             ssh_host_fingerprint = $13,
+             https_trust_profile = $14,
+             lan_networks = $15::jsonb,
+             wan_targets = $16::jsonb,
+             connection_status = $17,
+             connection_tested_at = $18,
+             connection_tested_version = $19,
+             available_actions = $20::jsonb,
              updated_at = now()
-         WHERE id = $19 AND company_id = $20
+         WHERE id = $21 AND company_id = $22
          RETURNING *`,
         [
           fields.name,
@@ -241,6 +249,8 @@ export function createRouterRepository() {
           fields.transport,
           fields.username,
           fields.firmware,
+          fields.observedModel ?? null,
+          fields.observedIdentity ?? null,
           fields.active,
           fields.configVersion,
           fields.sshHostFingerprint,
@@ -260,7 +270,17 @@ export function createRouterRepository() {
 
     async saveConnectionTest(
       tx,
-      { companyId, routerId, expectedConfigVersion, status, firmware, testedAt, availableActions },
+      {
+        companyId,
+        routerId,
+        expectedConfigVersion,
+        status,
+        firmware,
+        observedModel = null,
+        observedIdentity = null,
+        testedAt,
+        availableActions,
+      },
     ) {
       const {
         rows: [row],
@@ -268,15 +288,19 @@ export function createRouterRepository() {
         `UPDATE routers
          SET connection_status = $1,
              firmware = $2,
-             connection_tested_at = $3,
-             connection_tested_version = $4,
-             available_actions = $5::jsonb,
+             observed_model = $3,
+             observed_identity = $4,
+             connection_tested_at = $5,
+             connection_tested_version = $6,
+             available_actions = $7::jsonb,
              updated_at = now()
-         WHERE id = $6 AND company_id = $7 AND config_version = $8 AND active IS TRUE
+         WHERE id = $8 AND company_id = $9 AND config_version = $10 AND active IS TRUE
          RETURNING *`,
         [
           status,
           firmware,
+          observedModel,
+          observedIdentity,
           testedAt,
           expectedConfigVersion,
           JSON.stringify(availableActions),
@@ -284,6 +308,26 @@ export function createRouterRepository() {
           companyId,
           expectedConfigVersion,
         ],
+      );
+      return row ?? null;
+    },
+
+    async invalidateConnectionDiagnostics(exec, { companyId, routerId, expectedConfigVersion }) {
+      const {
+        rows: [row],
+      } = await exec.query(
+        `UPDATE routers
+         SET connection_status = 'untested',
+             firmware = NULL,
+             observed_model = NULL,
+             observed_identity = NULL,
+             connection_tested_at = NULL,
+             connection_tested_version = NULL,
+             available_actions = '[]'::jsonb,
+             updated_at = now()
+         WHERE id = $1 AND company_id = $2 AND config_version = $3
+         RETURNING *`,
+        [routerId, companyId, expectedConfigVersion],
       );
       return row ?? null;
     },

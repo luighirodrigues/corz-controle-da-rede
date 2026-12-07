@@ -1,7 +1,45 @@
+import { HttpError } from "../../errors.mjs";
 import { createHuaweiAr280Adapter } from "./huawei-ar280.mjs";
 import { createMikrotikRouterOsAdapter } from "./mikrotik-routeros.mjs";
 
-export function createAdapterRegistry({ config, overrides = null } = {}) {
+function createMikrotikSshUnsupportedAdapter() {
+  return {
+    brand: "mikrotik",
+    transport: "ssh",
+    supportedActions() {
+      return [];
+    },
+    async testConnection() {
+      return {
+        status: "unsupported_version",
+        model: null,
+        firmware: null,
+        identity: null,
+        observedState: null,
+      };
+    },
+    async open() {
+      const err = new HttpError(
+        501,
+        "Transporte SSH MikroTik não suportado nesta versão.",
+      );
+      err.code = "UNSUPPORTED_VERSION";
+      err.preSend = true;
+      throw err;
+    },
+  };
+}
+
+export function createAdapterRegistry({
+  config,
+  overrides = null,
+  mikrotikAdapterFactory = createMikrotikRouterOsAdapter,
+} = {}) {
+  const benchHost =
+    config?.nodeEnv === "development" || config?.nodeEnv === "test"
+      ? (config?.routerMikrotikBenchHost || null)
+      : null;
+
   const builtin = new Map([
     [
       "huawei:AR280:ssh",
@@ -9,8 +47,8 @@ export function createAdapterRegistry({ config, overrides = null } = {}) {
         connectTimeoutMs: config?.routerConnectTimeoutMs ?? 5000,
       }),
     ],
-    ["mikrotik:https", createMikrotikRouterOsAdapter()],
-    ["mikrotik:ssh", createMikrotikRouterOsAdapter()],
+    ["mikrotik:https", mikrotikAdapterFactory({ benchHost })],
+    ["mikrotik:ssh", createMikrotikSshUnsupportedAdapter()],
   ]);
 
   const injected = new Map();

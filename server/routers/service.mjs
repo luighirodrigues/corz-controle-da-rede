@@ -29,11 +29,20 @@ const READ_ONLY_FIELDS = [
   "companyId",
   "configVersion",
   "hasCredential",
+  "observedModel",
+  "observedIdentity",
   "connectionStatus",
   "connectionTestedAt",
   "connectionTestedVersion",
   "availableActions",
 ];
+
+function sanitizeObservedToken(value, maxLen = 64) {
+  if (typeof value !== "string") return null;
+  const clean = value.replace(/[\x00-\x1f\x7f]/g, "").trim();
+  if (!clean) return null;
+  return clean.slice(0, maxLen);
+}
 
 function validateName(raw) {
   if (typeof raw !== "string") throw badRequest("Nome do roteador inválido.");
@@ -153,6 +162,8 @@ export function createRouterService({ db, config, adapters = null, repository = 
 
     const rawSupported = adapter.supportedActions({
       ...r,
+      model: r.observedModel || r.model,
+      registeredModel: r.model,
       ...(observedState !== undefined ? { observedState } : {}),
     });
     if (!Array.isArray(rawSupported)) return [];
@@ -162,9 +173,18 @@ export function createRouterService({ db, config, adapters = null, repository = 
       wanTargets: r.wanTargets,
       observedState,
     });
+    const freshMikrotikIncomplete =
+      r.brand === "mikrotik" &&
+      observedState !== undefined &&
+      (!observedState ||
+        typeof observedState !== "object" ||
+        observedState.incomplete === true ||
+        !Array.isArray(observedState.lanNetworks) ||
+        !Array.isArray(observedState.wanTargets));
+    const natReady = nat.ready && !freshMikrotikIncomplete;
 
     const filtered = rawSupported.filter((action) => {
-      if (action === "port_forward" || action === "dmz") return nat.ready;
+      if (action === "port_forward" || action === "dmz") return natReady;
       return action === "conntrack_clear";
     });
 
@@ -410,6 +430,8 @@ export function createRouterService({ db, config, adapters = null, repository = 
           transport,
           username,
           firmware: targetChanged ? null : current.firmware,
+          observedModel: contextChanged ? null : current.observedModel,
+          observedIdentity: contextChanged ? null : current.observedIdentity,
           active,
           configVersion: nextConfigVersion,
           sshHostFingerprint,
@@ -495,15 +517,16 @@ export function createRouterService({ db, config, adapters = null, repository = 
       }
 
       const status = ALLOWED_STATUSES.has(result?.status) ? result.status : "error";
-      const firmware =
-        typeof result?.firmware === "string" && result.firmware.trim()
-          ? result.firmware.trim().slice(0, 64)
-          : null;
+      const firmware = sanitizeObservedToken(result?.firmware, 64);
+      const observedModel = sanitizeObservedToken(result?.model, 64);
+      const observedIdentity = sanitizeObservedToken(result?.identity, 64);
       const testedAt = new Date().toISOString();
 
       const candidateRow = {
         ...rawRow,
         firmware,
+        observed_model: observedModel,
+        observed_identity: observedIdentity,
         connection_status: status,
         connection_tested_version: router.configVersion,
       };
@@ -523,6 +546,8 @@ export function createRouterService({ db, config, adapters = null, repository = 
           expectedConfigVersion: router.configVersion,
           status,
           firmware,
+          observedModel,
+          observedIdentity,
           testedAt,
           availableActions: actions,
         });
@@ -590,20 +615,43 @@ export function createRouterService({ db, config, adapters = null, repository = 
       }
       const password = getVault().open(encrypted, r.id);
 
-      const handle = await adapter.open({
-        target: {
-          host: r.managementHost,
-          port: r.managementPort,
-          model: r.model,
-        },
-        credentials: {
-          username: r.username,
-          password,
-        },
-        trust,
-        timeoutMs: config?.routerConnectTimeoutMs ?? 5000,
-        signal,
-      });
+      let handle;
+      try {
+        handle = await adapter.open({
+          target: {
+            host: r.managementHost,
+            port: r.managementPort,
+            model: r.model,
+          },
+          expectedProfile: {
+            model: r.observedModel ?? null,
+            firmware: r.firmware ?? null,
+          },
+          credentials: {
+            username: r.username,
+            password,
+          },
+          trust,
+          timeoutMs: config?.routerConnectTimeoutMs ?? 5000,
+          signal,
+        });
+      } catch (error) {
+        if (error?.code === "ROUTER_PROFILE_CHANGED" && error?.preSend !== false) {
+          await repository.invalidateConnectionDiagnostics(exec, {
+            companyId: r.companyId,
+            routerId: r.id,
+            expectedConfigVersion: r.configVersion,
+          });
+          const mapped = new HttpError(
+            409,
+            "Perfil observado do equipamento mudou antes do envio; execute novo teste de conexão.",
+          );
+          mapped.code = "PRECONDITION_FAILED";
+          mapped.preSend = true;
+          throw mapped;
+        }
+        throw error;
+      }
 
       const allowedAtOpen = computeActions(routerRow);
 
