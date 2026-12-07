@@ -207,6 +207,7 @@ export function loadConfig(env = process.env) {
     resolverPassword,
     setupToken,
     databaseUrl,
+    databasePlaintextHost: env.DATABASE_PLAINTEXT_HOST ?? "",
     syncIntervalSeconds: integer("SYNC_INTERVAL_SECONDS", 30, 5, 86400),
     retentionDays: integer("RETENTION_DAYS", 90, 1, 3650),
     requestTimeoutMs: 8000,

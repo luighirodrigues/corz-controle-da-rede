@@ -168,17 +168,17 @@ export function isLoopbackHost(host) {
 export function postgresConnectionConfig(value, options = {}) {
   const config = normalizeDatabaseUrl(value, options);
   const loopback = isLoopbackHost(config.host);
-  let sslmode = config.sslmode;
-  if (!sslmode) {
-    if (!loopback)
-      throw new Error(
-        `${variableName(options)} com host remoto exige sslmode=verify-full.`,
-      );
-    sslmode = "disable";
-  }
-  if (!loopback && sslmode !== "verify-full")
+  const sslmode = config.sslmode ?? (loopback ? "disable" : undefined);
+  const plaintextHost = canonicalHost(
+    options.plaintextHost ?? process.env.DATABASE_PLAINTEXT_HOST,
+  );
+  // An operator can allow plaintext for one exact hostname on the private
+  // network. Every other non-loopback connection requires verified TLS.
+  const allowsPlaintext =
+    sslmode === "disable" && canonicalHost(config.host) === plaintextHost;
+  if (!loopback && sslmode !== "verify-full" && !allowsPlaintext)
     throw new Error(
-      `${variableName(options)} com host remoto exige sslmode=verify-full.`,
+      `${variableName(options)} com host remoto exige sslmode=verify-full ou sslmode=disable com DATABASE_PLAINTEXT_HOST igual ao host privado.`,
     );
   if (
     sslmode === "disable" &&

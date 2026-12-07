@@ -16,7 +16,11 @@ import {publicAssetPath} from './static-security.mjs';
 
 export async function startServer({config=loadConfig(),dev=process.argv.includes('--dev'),logger=console,sourceRoot=process.cwd()}={}){
   if(dev&&config.nodeEnv==='production')throw new Error('production + --dev é proibido.');
-  const postgres=createPostgres({databaseUrl:config.databaseUrl,options:config.databaseOptions}),db=openDatabase(postgres);
+  const postgres=createPostgres({
+    databaseUrl:config.databaseUrl,
+    options:config.databaseOptions,
+    plaintextHost:config.databasePlaintextHost,
+  }),db=openDatabase(postgres);
   let resolver=null,sync=null,blocks=null,routerService=null,routerOperations=null,app=null,vite=null,server=null,interval=null,closing=null;
   try{
     // A reachable database without the current migrations must not accept requests.

@@ -79,3 +79,31 @@ test('fixture rejects URLs that redirect the pool through connection parameters'
     return true;
   },testUrl);
 });
+
+test('database plaintext requires an explicit mode and exact private host opt-in', async () => {
+  const { loadConfig } = await import('../server/config.mjs');
+  const { pgConnectionConfig, postgresProcessEnv } = await import('../server/database-url.mjs');
+  const url = 'postgres://corz:senha-sintetica@advanced_corz-db:5432/corz?sslmode=disable';
+  const privateHost = 'advanced_corz-db';
+
+  assert.throws(() => pgConnectionConfig(url, { plaintextHost: '' }), /verify-full/);
+  assert.throws(() => pgConnectionConfig(url, { plaintextHost: 'outro-db' }), /verify-full/);
+  assert.throws(() => pgConnectionConfig(url.replace('?sslmode=disable', ''), { plaintextHost: privateHost }), /verify-full/);
+  assert.throws(() => pgConnectionConfig(url.replace('disable', 'require'), { plaintextHost: privateHost }), /verify-full/);
+
+  const config = loadConfig({ ...base, DATABASE_URL: url, DATABASE_PLAINTEXT_HOST: privateHost });
+  assert.equal(config.databasePlaintextHost, privateHost);
+  assert.equal(pgConnectionConfig(config.databaseUrl, { plaintextHost: config.databasePlaintextHost }).ssl, false);
+
+  const previousHost = process.env.DATABASE_PLAINTEXT_HOST;
+  try {
+    process.env.DATABASE_PLAINTEXT_HOST = privateHost;
+    assert.equal(postgresProcessEnv(url).PGSSLMODE, 'disable');
+    assert.throws(() => postgresProcessEnv(url.replace(privateHost, 'outro-db')), /verify-full/);
+    assert.throws(() => postgresProcessEnv(url + '&sslrootcert=/fake-ca.pem'), /certificados TLS/);
+    assert.equal(pgConnectionConfig(url.replace('disable', 'verify-full')).ssl.rejectUnauthorized, true);
+  } finally {
+    if (previousHost === undefined) delete process.env.DATABASE_PLAINTEXT_HOST;
+    else process.env.DATABASE_PLAINTEXT_HOST = previousHost;
+  }
+});

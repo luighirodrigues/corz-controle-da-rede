@@ -18,7 +18,10 @@ export async function runMigration({
 } = {}) {
   const value = databaseUrl ?? databaseUrlFromEnv(env);
   const client = new Client(
-    pgConnectionConfig(value, { applicationName: "corz-migrate" }),
+    pgConnectionConfig(value, {
+      applicationName: "corz-migrate",
+      plaintextHost: env.DATABASE_PLAINTEXT_HOST ?? "",
+    }),
   );
   try {
     await client.connect();

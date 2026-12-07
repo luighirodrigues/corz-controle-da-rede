@@ -11,6 +11,7 @@ services:
       APP_ORIGIN: ${CORZ_APP_ORIGIN:?origem HTTPS do painel obrigatoria}
       COOKIE_SECURE: "true"
       DATABASE_URL: ${DATABASE_URL:?URL do PostgreSQL externo obrigatoria}
+      DATABASE_PLAINTEXT_HOST: ${DATABASE_PLAINTEXT_HOST:-}
       MFA_KEY: ${CORZ_MFA_KEY:?chave MFA obrigatoria}
       ROUTER_CREDENTIAL_KEY: ${CORZ_ROUTER_KEY:?chave de equipamentos obrigatoria}
       RESOLVER_URL: ${RESOLVER_URL:-https://127.0.0.1:1}

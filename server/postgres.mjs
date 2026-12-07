@@ -55,6 +55,7 @@ export function postgresFromPool(pool, { logger = console } = {}) {
 
 export function createPostgres({
   databaseUrl,
+  plaintextHost,
   max = 10,
   connectionTimeoutMillis,
   idleTimeoutMillis = 30000,
@@ -64,7 +65,7 @@ export function createPostgres({
 } = {}) {
   // The pool uses the same normalized host/port/database/user/password/TLS as
   // pg_dump, pg_restore and psql; query-string overrides cannot redirect it.
-  const config = pgConnectionConfig(databaseUrl, { applicationName, options });
+  const config = pgConnectionConfig(databaseUrl, { applicationName, options, plaintextHost });
   const pool = new Pool({
     ...config,
     max,
