@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
+import https from "node:https";
+import { createHash, createSign, generateKeyPairSync, randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -35,7 +36,11 @@ import {
   parseHuaweiIdentity,
 } from "../server/routers/adapters/huawei-ar280.mjs";
 import { createAdapterRegistry } from "../server/routers/adapters/index.mjs";
-import { buildHttpsTrustOptions } from "../server/routers/adapters/mikrotik-routeros.mjs";
+import {
+  buildHttpsTrustOptions,
+  createMikrotikRouterOsAdapter,
+} from "../server/routers/adapters/mikrotik-routeros.mjs";
+import { createMikrotikRestClient } from "../server/routers/adapters/mikrotik-rest-client.mjs";
 import { createRouterService } from "../server/routers/service.mjs";
 import { createRouterOperations } from "../server/routers/operations.mjs";
 import { installRouterOperationRoutes } from "../server/routers/operation-routes.mjs";
@@ -900,16 +905,19 @@ test("integration: RBAC, scope 404/403, recent auth, secret stripping, PATCH par
 
 test("integration: connection-test does not overwrite newer configVersion and blocks NAT when LAN/WAN missing or divergent", async (t) => {
   let resolveSlowTest;
-  let slowTestStarted;
-  const slowStartedPromise = new Promise((r) => {
-    slowTestStarted = r;
-  });
+  let slowTestStarted = () => {};
+  const nextSlowStart = () =>
+    new Promise((r) => {
+      slowTestStarted = r;
+    });
+  const slowStartedPromise = nextSlowStart();
   const slowAdapter = makeSimulatedAdapter({
     async testConnection() {
-      slowTestStarted();
-      await new Promise((r) => {
+      const waitRelease = new Promise((r) => {
         resolveSlowTest = r;
       });
+      slowTestStarted();
+      await waitRelease;
       return {
         status: "valid",
         firmware: HUAWEI_AR280_SUPPORTED_FIRMWARE,
@@ -970,11 +978,12 @@ test("integration: connection-test does not overwrite newer configVersion and bl
   assert.equal(listAfterRace.data.items[0].connectionStatus, "untested");
 
   // Now complete test cleanly with divergent WAN -> conntrack_clear only, NAT blocked
+  const secondStartedPromise = nextSlowStart();
   const fastTestPromise = admin.req(`/companies/1/routers/${created.data.id}/connection-test`, {
     method: "POST",
     body: {},
   });
-  await new Promise((r) => setTimeout(r, 20));
+  await secondStartedPromise;
   resolveSlowTest();
   const fastResult = await fastTestPromise;
   assert.equal(fastResult.status, 200);
@@ -1031,14 +1040,38 @@ test("integration: MikroTik slot fails closed, openTarget validates state/allowl
   assert.equal(mt.data.managementHost, "fd00:20::1");
   assert.deepEqual(mt.data.availableActions, []);
 
-  // connection-test fails closed as unsupported_version
+  // connection-test against unreachable IPv6 target fails closed via real HTTPS adapter (no_route/timeout)
   const mtTest = await admin.req(`/companies/1/routers/${mt.data.id}/connection-test`, {
     method: "POST",
     body: {},
   });
   assert.equal(mtTest.status, 200);
-  assert.equal(mtTest.data.connectionStatus, "unsupported_version");
+  assert.ok(["no_route", "timeout"].includes(mtTest.data.connectionStatus), mtTest.data.connectionStatus);
   assert.deepEqual(mtTest.data.availableActions, []);
+
+  // MikroTik SSH slot fails closed as unsupported_version
+  const mtSsh = await admin.req("/companies/1/routers", {
+    method: "POST",
+    body: {
+      name: "MikroTik SSH",
+      brand: "mikrotik",
+      model: "RB750Gr3",
+      managementHost: "192.168.112.9",
+      managementPort: 22,
+      transport: "ssh",
+      username: "corz_ro",
+      password: "mt-secret-password",
+      sshHostFingerprint: VALID_FINGERPRINT,
+    },
+  });
+  assert.equal(mtSsh.status, 201);
+  const mtSshTest = await admin.req(`/companies/1/routers/${mtSsh.data.id}/connection-test`, {
+    method: "POST",
+    body: {},
+  });
+  assert.equal(mtSshTest.status, 200);
+  assert.equal(mtSshTest.data.connectionStatus, "unsupported_version");
+  assert.deepEqual(mtSshTest.data.availableActions, []);
 
   // openTarget fails on untested/unsupported_version and aborted signals
   const svc = createRouterService({ db, config, adapters: { "huawei:AR280:ssh": makeSimulatedAdapter() } });
@@ -1309,7 +1342,7 @@ test("integration: observedModel/observedIdentity sanitization, DTO, invalidatio
   assert.equal(tested.data.observedIdentity, "MK-Bench01");
   assert.equal(tested.data.firmware, "7.24.7 (long-term)");
   assert.deepEqual(tested.data.availableActions, ["conntrack_clear", "port_forward", "dmz"]);
-  assert.ok(supportedActionsCalls.some((c) => c.observedModel === "RB750Gr3"));
+  assert.ok(supportedActionsCalls.some((c) => c.model === "hEX" && c.observedModel === "RB750Gr3"));
 
   // Cosmetic PATCH preserves observedModel & observedIdentity
   const cosmetic = await admin.req(`/companies/1/routers/${mtCreated.data.id}`, {
@@ -1703,4 +1736,333 @@ test("UI: Routers page displays observedModel, observedIdentity, and registered 
     await act(async () => root.unmount());
     container.remove();
   }
+});
+
+test("integration A+C: divergent registered model and observedModel keeps distinct fields despite persisted diagnostics", async (t) => {
+  const { db, routerService, createSession } = await createRouterApp(t, {
+    configOverrides: {
+      nodeEnv: "test",
+      routerMikrotikBenchHost: "192.168.112.2",
+    },
+  });
+  await db.query("INSERT INTO companies(id,name,active) VALUES (1,'Empresa Divergente',true)");
+  const admin = await createSession({ username: "admin-div", role: "admin" });
+
+  // Register MikroTik with commercial model alias "hEX" (not "RB750Gr3")
+  const created = await admin.req("/companies/1/routers", {
+    method: "POST",
+    body: {
+      name: "MT Alias hEX",
+      brand: "mikrotik",
+      model: "hEX",
+      managementHost: "192.168.112.2",
+      managementPort: 443,
+      transport: "https",
+      username: "corz_ro",
+      password: "mt-secret-password",
+      httpsTrustProfile: "mikrotik-lab",
+      lanNetworks: ["192.168.112.0/24"],
+      wanTargets: ["ether1"],
+    },
+  });
+  assert.equal(created.status, 201);
+
+  // Simulate persisted DB row with valid date, observed_model='RB750Gr3', firmware='7.24.7 (long-term)', and persisted available_actions
+  await db.query(
+    `UPDATE routers
+     SET connection_status = 'valid',
+         firmware = '7.24.7 (long-term)',
+         observed_model = 'RB750Gr3',
+         observed_identity = 'MK-Lab',
+         connection_tested_at = '2026-12-07T12:00:00.000Z',
+         connection_tested_version = 1,
+         available_actions = '["conntrack_clear","port_forward","dmz"]'::jsonb
+     WHERE id = $1`,
+    [created.data.id],
+  );
+
+  // Service must NOT overwrite model ("hEX") with observedModel ("RB750Gr3"); real A must return []
+  const listed = await admin.req("/companies/1/routers");
+  assert.equal(listed.status, 200);
+  assert.equal(listed.data.items[0].model, "hEX");
+  assert.equal(listed.data.items[0].observedModel, "RB750Gr3");
+  assert.deepEqual(listed.data.items[0].availableActions, []);
+
+  const {
+    rows: [persistedRow],
+  } = await db.query("SELECT * FROM routers WHERE id=$1", [created.data.id]);
+  assert.deepEqual(routerService.actionsFor(persistedRow), []);
+  await assert.rejects(
+    () =>
+      routerService.openTarget(persistedRow, {}).then((handle) =>
+        handle.readState({ type: "conntrack_clear", parameters: {} }),
+      ),
+    (err) => err?.preSend === true,
+  );
+});
+
+function createSimpleLoopbackCert() {
+  const derLen = (len) => {
+    if (len < 0x80) return Buffer.from([len]);
+    const bytes = [];
+    let n = len;
+    while (n > 0) {
+      bytes.unshift(n & 0xff);
+      n >>= 8;
+    }
+    return Buffer.from([0x80 | bytes.length, ...bytes]);
+  };
+  const derTag = (tag, content) => {
+    const buf = Buffer.isBuffer(content) ? content : Buffer.concat(content);
+    return Buffer.concat([Buffer.from([tag]), derLen(buf.length), buf]);
+  };
+  const derSeq = (...items) => derTag(0x30, items);
+  const derSet = (...items) => derTag(0x31, items);
+  const derOctet = (buf) => derTag(0x04, buf);
+  const derUtf8 = (str) => derTag(0x0c, Buffer.from(str, "utf8"));
+  const derBitString = (buf) => derTag(0x03, Buffer.concat([Buffer.from([0x00]), buf]));
+  const derInt = (val) => {
+    let buf = Buffer.isBuffer(val) ? val : Buffer.from([val]);
+    if (buf[0] & 0x80) buf = Buffer.concat([Buffer.from([0x00]), buf]);
+    return derTag(0x02, buf);
+  };
+  const derOid = (oid) => {
+    const parts = oid.split(".").map(Number);
+    const out = [parts[0] * 40 + parts[1]];
+    for (let i = 2; i < parts.length; i++) {
+      let v = parts[i];
+      const enc = [v & 0x7f];
+      while (v >= 0x80) {
+        v >>= 7;
+        enc.unshift((v & 0x7f) | 0x80);
+      }
+      out.push(...enc);
+    }
+    return derTag(0x06, Buffer.from(out));
+  };
+  const derTime = (d) =>
+    derTag(
+      0x17,
+      Buffer.from(
+        `${String(d.getUTCFullYear()).slice(-2)}${String(d.getUTCMonth() + 1).padStart(2, "0")}${String(d.getUTCDate()).padStart(2, "0")}${String(d.getUTCHours()).padStart(2, "0")}${String(d.getUTCMinutes()).padStart(2, "0")}${String(d.getUTCSeconds()).padStart(2, "0")}Z`,
+        "ascii",
+      ),
+    );
+  const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const spki = publicKey.export({ type: "spki", format: "der" });
+  const algId = derSeq(derOid("1.2.840.113549.1.1.11"), derTag(0x05, Buffer.alloc(0)));
+  const name = derSeq(derSet(derSeq(derOid("2.5.4.3"), derUtf8("127.0.0.1"))));
+  const validity = derSeq(derTime(new Date(Date.now() - 3600_000)), derTime(new Date(Date.now() + 86400_000)));
+  const sanExt = derSeq(
+    derOid("2.5.29.17"),
+    derOctet(derSeq(derTag(0x87, Buffer.from([127, 0, 0, 1])))),
+  );
+  const bcExt = derSeq(derOid("2.5.29.19"), derTag(0x01, Buffer.from([0xff])), derOctet(derSeq()));
+  const tbs = derSeq(
+    derTag(0xa0, derInt(2)),
+    derInt(1),
+    algId,
+    name,
+    validity,
+    name,
+    spki,
+    derTag(0xa3, derSeq(sanExt, bcExt)),
+  );
+  const signer = createSign("SHA256");
+  signer.update(tbs);
+  const sig = signer.sign(privateKey);
+  const der = derSeq(tbs, algId, derBitString(sig));
+  const pem = `-----BEGIN CERTIFICATE-----\n${der.toString("base64").match(/.{1,64}/g).join("\n")}\n-----END CERTIFICATE-----\n`;
+  return { certPem: pem, keyPem: privateKey.export({ type: "pkcs8", format: "pem" }) };
+}
+
+test("integration A+B+C: fresh capability loss fails in readState before dispatched_at, and missing model on open maps identity_mismatch without invalidating diagnostics", async (t) => {
+  const { certPem, keyPem } = createSimpleLoopbackCert();
+  let omitRouterboardModel = false;
+  let dropAddresses = false;
+  let writeHits = 0;
+  const natTable = [];
+
+  const srv = https.createServer({ key: keyPem, cert: certPem }, (req, res) => {
+    const subPath = req.url.replace(/^\/rest/, "");
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      if (req.method === "PUT" && subPath === "/ip/firewall/nat") {
+        writeHits++;
+        const payload = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        const rule = { ".id": `*${natTable.length + 1}`, ...payload, disabled: "false", invalid: "false" };
+        natTable.push(rule);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(rule));
+        return;
+      }
+      if (["PUT", "POST", "PATCH", "DELETE"].includes(req.method)) {
+        writeHits++;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ".id": "*1" }));
+        return;
+      }
+      const routes = {
+        "/system/resource": { version: "7.24.7 (long-term)", "board-name": "hEX", platform: "MikroTik" },
+        "/system/routerboard": omitRouterboardModel ? { routerboard: "true" } : { routerboard: "true", model: "RB750Gr3" },
+        "/system/identity": { name: "MK-Real-Loopback" },
+        "/interface": [
+          { ".id": "*1", name: "ether1", type: "ether", running: "true", disabled: "false" },
+          { ".id": "*2", name: "bridge", type: "bridge", running: "true", disabled: "false" },
+        ],
+        "/ip/address": dropAddresses
+          ? []
+          : [
+              { ".id": "*1", address: "192.168.112.1/24", interface: "bridge", disabled: "false", invalid: "false" },
+              { ".id": "*2", address: "203.0.113.10/24", interface: "ether1", disabled: "false", invalid: "false" },
+            ],
+        "/ip/firewall/nat": natTable,
+        "/ip/firewall/filter": [],
+      };
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(routes[subPath] ?? []));
+    });
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise((r) => srv.close(r)));
+  const mtPort = srv.address().port;
+
+  const db = await createTestDatabase(t);
+  await ensureRouterSchema(db);
+  const config = testConfig({
+    nodeEnv: "test",
+    routerManagementCidrs: ["192.168.112.0/24"],
+    routerMikrotikBenchHost: "192.168.112.2",
+    routerHttpsTrustProfiles: {
+      "mt-loopback": { caPem: certPem, serverName: "127.0.0.1" },
+    },
+  });
+  const realAdapter = createMikrotikRouterOsAdapter({
+    benchHost: "192.168.112.2",
+    requestFactory: (opts) =>
+      createMikrotikRestClient({ ...opts, host: "127.0.0.1", port: mtPort }),
+  });
+  const routerService = createRouterService({
+    db,
+    config,
+    adapters: { "mikrotik:https": realAdapter },
+  });
+  const operations = createRouterOperations({ db, routerService });
+
+  await db.query("INSERT INTO companies(id,name,active) VALUES (1,'Empresa ABC',true)");
+  const {
+    rows: [adminUser],
+  } = await db.query(
+    "INSERT INTO users(name,username,password_hash,role,created_at,status) VALUES('Admin ABC','admin.abc','hash','admin',now()::text,'active') RETURNING *",
+  );
+
+  const created = await routerService.createRouter({
+    companyId: 1,
+    input: {
+      name: "RB750Gr3 Bancada Real",
+      brand: "mikrotik",
+      model: "RB750Gr3",
+      managementHost: "192.168.112.2",
+      managementPort: 443,
+      transport: "https",
+      username: "corz_ro",
+      password: "bench-secret-password",
+      httpsTrustProfile: "mt-loopback",
+      lanNetworks: ["192.168.112.0/24"],
+      wanTargets: ["ether1"],
+    },
+  });
+
+  const tested = await routerService.testConnection({
+    companyId: 1,
+    routerId: created.id,
+  });
+  assert.equal(tested.connectionStatus, "valid");
+  assert.equal(tested.observedModel, "RB750Gr3");
+  assert.deepEqual(tested.availableActions, ["conntrack_clear", "port_forward", "dmz"]);
+
+  // 1. Fresh probe during open() loses LAN/WAN capability -> rejected in readState BEFORE dispatched_at
+  dropAddresses = true;
+  const lostCap = await operations.execute({
+    user: adminUser,
+    companyId: 1,
+    routerId: created.id,
+    body: {
+      type: "port_forward",
+      parameters: {
+        protocol: "tcp",
+        externalPort: 8080,
+        internalIp: "192.168.112.50",
+        internalPort: 80,
+        wan: "ether1",
+      },
+      idempotencyKey: "abc-lost-cap-1",
+    },
+  });
+  assert.equal(lostCap.operation.status, "failed");
+  assert.equal(lostCap.operation.result.code, "precondition_failed");
+  assert.equal(writeHits, 0);
+  const {
+    rows: [lostCapRow],
+  } = await db.query("SELECT dispatched_at FROM router_operations WHERE id=$1", [
+    lostCap.operation.id,
+  ]);
+  assert.equal(lostCapRow.dispatched_at, null);
+
+  // 2. Missing routerboard.model on open() -> maps identity_mismatch, dispatched_at=NULL, and does NOT invalidate diagnostics
+  dropAddresses = false;
+  omitRouterboardModel = true;
+  const missingModelOp = await operations.execute({
+    user: adminUser,
+    companyId: 1,
+    routerId: created.id,
+    body: {
+      type: "conntrack_clear",
+      parameters: {},
+      idempotencyKey: "abc-missing-model-1",
+    },
+  });
+  assert.equal(missingModelOp.operation.status, "failed");
+  assert.equal(missingModelOp.operation.result.code, "identity_mismatch");
+  assert.equal(writeHits, 0);
+  const {
+    rows: [missingModelRow],
+  } = await db.query("SELECT dispatched_at FROM router_operations WHERE id=$1", [
+    missingModelOp.operation.id,
+  ]);
+  assert.equal(missingModelRow.dispatched_at, null);
+
+  const afterIdentityErr = await routerService.getRouter({
+    companyId: 1,
+    routerId: created.id,
+  });
+  assert.equal(afterIdentityErr.connectionStatus, "valid");
+  assert.equal(afterIdentityErr.observedModel, "RB750Gr3");
+  assert.deepEqual(afterIdentityErr.availableActions, [
+    "conntrack_clear",
+    "port_forward",
+    "dmz",
+  ]);
+
+  // 3. Healthy bench device -> real A + B + C executes port_forward and confirms via readback
+  omitRouterboardModel = false;
+  const confirmedOp = await operations.execute({
+    user: adminUser,
+    companyId: 1,
+    routerId: created.id,
+    body: {
+      type: "port_forward",
+      parameters: {
+        protocol: "tcp",
+        externalPort: 8080,
+        internalIp: "192.168.112.50",
+        internalPort: 80,
+        wan: "ether1",
+      },
+      idempotencyKey: "abc-pf-ok-1",
+    },
+  });
+  assert.equal(confirmedOp.operation.status, "confirmed");
+  assert.equal(writeHits, 1);
 });

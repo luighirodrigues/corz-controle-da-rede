@@ -138,6 +138,31 @@ export function createMikrotikRestClient({
   signal: clientSignal,
   maxResponseBytes = DEFAULT_MAX_RESPONSE_BYTES,
 } = {}) {
+  if (
+    typeof host !== "string" ||
+    host.length === 0 ||
+    host.trim() !== host ||
+    host.includes("%") ||
+    isIP(host) === 0
+  ) {
+    throw new MikrotikRestError(
+      "error",
+      "Host do roteador MikroTik exige um endereço IP literal válido.",
+      "CONNECTION_ERROR",
+    );
+  }
+  if (
+    typeof port !== "number" ||
+    !Number.isInteger(port) ||
+    port < 1 ||
+    port > 65535
+  ) {
+    throw new MikrotikRestError(
+      "error",
+      "Porta do roteador MikroTik inválida (1 a 65535).",
+      "CONNECTION_ERROR",
+    );
+  }
   if (!credentials?.username || !credentials?.password) {
     throw new MikrotikRestError(
       "auth_failed",
@@ -281,9 +306,9 @@ export function createMikrotikRestClient({
           ? { servername: trustOptions.servername }
           : {}),
         headers: reqHeaders,
-        checkServerIdentity(hostname, cert) {
+        checkServerIdentity(_hostname, cert) {
           const identityErr = tls.checkServerIdentity(
-            expectedIdentity || hostname,
+            expectedIdentity,
             cert,
           );
           if (identityErr) return identityErr;

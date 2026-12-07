@@ -162,8 +162,6 @@ export function createRouterService({ db, config, adapters = null, repository = 
 
     const rawSupported = adapter.supportedActions({
       ...r,
-      model: r.observedModel || r.model,
-      registeredModel: r.model,
       ...(observedState !== undefined ? { observedState } : {}),
     });
     if (!Array.isArray(rawSupported)) return [];
@@ -657,6 +655,15 @@ export function createRouterService({ db, config, adapters = null, repository = 
 
       return {
         async readState(context, options) {
+          if (
+            context?.type !== undefined &&
+            (typeof context.type !== "string" || !allowedAtOpen.includes(context.type))
+          ) {
+            const err = new HttpError(409, "Ação não autorizada ou incompatível com este roteador.");
+            err.code = "PRECONDITION_FAILED";
+            err.preSend = true;
+            throw err;
+          }
           return handle.readState(context, options);
         },
         async execute(action, options) {

@@ -12,6 +12,7 @@ import {
   buildHttpsTrustOptions,
   createMikrotikRouterOsAdapter,
 } from "../server/routers/adapters/mikrotik-routeros.mjs";
+import { createMikrotikRestClient } from "../server/routers/adapters/mikrotik-rest-client.mjs";
 
 // --- Pure Node.js X.509 v3 DER/PEM test certificate generator (no openssl binary required) ---
 
@@ -1064,15 +1065,31 @@ test("open blocks NAT execute when topology is incomplete and blocks all execute
     await handle.close();
   }
 
-  // Missing operationsFactory & absent module B fails closed with preSend: true
+  // Default lazy-import of module B resolves real operations handle; incomplete operationsFactory fails closed with preSend: true
   {
-    const adapter = createMikrotikRouterOsAdapter({
+    const adapterDefaultB = createMikrotikRouterOsAdapter({
       benchHost: "192.168.112.2",
       requestFactory: makeMockRequestFactory(makeStandardFixtures()),
     });
+    const defaultHandle = await adapterDefaultB.open({
+      target: { host: "192.168.112.2", port: 443, model: "RB750Gr3" },
+      expectedProfile: { model: "RB750Gr3", firmware: "7.24.7 (long-term)" },
+      credentials: creds,
+      trust,
+    });
+    assert.equal(typeof defaultHandle.readState, "function");
+    assert.equal(typeof defaultHandle.execute, "function");
+    assert.equal(typeof defaultHandle.verify, "function");
+    await defaultHandle.close();
+
+    const adapterIncomplete = createMikrotikRouterOsAdapter({
+      benchHost: "192.168.112.2",
+      requestFactory: makeMockRequestFactory(makeStandardFixtures()),
+      operationsFactory: () => ({}),
+    });
     await assert.rejects(
       () =>
-        adapter.open({
+        adapterIncomplete.open({
           target: { host: "192.168.112.2", port: 443, model: "RB750Gr3" },
           expectedProfile: { model: "RB750Gr3", firmware: "7.24.7 (long-term)" },
           credentials: creds,
@@ -1114,4 +1131,353 @@ test("testConnection returns no_route on refused port and unsupported_version on
     trust: { sshHostFingerprint: `SHA256:${"A".repeat(43)}` },
   });
   assert.equal(sshRes.status, "unsupported_version");
+});
+
+// --- 5. Close Review & Contract Regressions ---
+
+test("client rejects non-literal host and invalid port before creating any request (no localhost/DNS/default fallback)", async (t) => {
+  const { ca, leaf } = createPkiFixture({ ipAddresses: ["127.0.0.1"], dnsNames: ["localhost"] });
+  let hits = 0;
+  const srv = await startHttpsMock(t, {
+    keyPem: leaf.keyPem,
+    certPem: leaf.certPem,
+    handler(_req, res) {
+      hits++;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("{}");
+    },
+  });
+  const trustOptions = buildHttpsTrustOptions({ caPem: ca.certPem });
+  const credentials = { username: "u", password: "p" };
+
+  for (const badHost of [
+    undefined,
+    null,
+    "",
+    "   ",
+    "localhost",
+    "router.bench.local",
+    "https://127.0.0.1",
+    `127.0.0.1:${srv.port}`,
+    "[::1]",
+    " 127.0.0.1",
+    "127.0.0.1/32",
+  ]) {
+    assert.throws(
+      () =>
+        createMikrotikRestClient({
+          host: badHost,
+          port: srv.port,
+          credentials,
+          trustOptions,
+        }),
+      (err) => err?.code === "CONNECTION_ERROR" && err?.probeStatus === "error",
+      `Expected badHost=${String(badHost)} to throw`,
+    );
+  }
+
+  for (const badPort of [undefined, null, "", "443", 0, -1, 65536, 443.5, NaN]) {
+    assert.throws(
+      () =>
+        createMikrotikRestClient({
+          host: "127.0.0.1",
+          port: badPort,
+          credentials,
+          trustOptions,
+        }),
+      (err) => err?.code === "CONNECTION_ERROR" && err?.probeStatus === "error",
+      `Expected badPort=${String(badPort)} to throw`,
+    );
+  }
+
+  // Adapter open() also fails closed with preSend: true for invalid host/port
+  const adapter = createMikrotikRouterOsAdapter({ benchHost: "127.0.0.1" });
+  await assert.rejects(
+    () =>
+      adapter.open({
+        target: { host: "localhost", port: srv.port, model: "RB750Gr3" },
+        expectedProfile: { model: "RB750Gr3", firmware: "7.24.7 (long-term)" },
+        credentials,
+        trust: { httpsTrustProfile: { caPem: ca.certPem } },
+      }),
+    (err) => err?.preSend === true && err?.code === "CONNECTION_ERROR",
+  );
+  await assert.rejects(
+    () =>
+      adapter.open({
+        target: { host: "127.0.0.1", port: undefined, model: "RB750Gr3" },
+        expectedProfile: { model: "RB750Gr3", firmware: "7.24.7 (long-term)" },
+        credentials,
+        trust: { httpsTrustProfile: { caPem: ca.certPem } },
+      }),
+    (err) => err?.preSend === true && err?.code === "CONNECTION_ERROR",
+  );
+  assert.equal(hits, 0);
+});
+
+test("supportedActions without fresh observedState intersects persisted availableActions without restoring NAT", () => {
+  const benchAdapter = createMikrotikRouterOsAdapter({ benchHost: "192.168.112.2" });
+  const basePersisted = {
+    managementHost: "192.168.112.2",
+    model: "RB750Gr3",
+    observedModel: "RB750Gr3",
+    firmware: "7.24.7 (long-term)",
+    connectionStatus: "valid",
+  };
+
+  assert.deepEqual(
+    benchAdapter.supportedActions({ ...basePersisted, availableActions: [] }),
+    [],
+  );
+  assert.deepEqual(
+    benchAdapter.supportedActions({ ...basePersisted, availableActions: ["conntrack_clear"] }),
+    ["conntrack_clear"],
+  );
+  assert.deepEqual(
+    benchAdapter.supportedActions({
+      ...basePersisted,
+      availableActions: ["conntrack_clear", "port_forward", "unknown_extra"],
+    }),
+    ["conntrack_clear", "port_forward"],
+  );
+  assert.deepEqual(
+    benchAdapter.supportedActions({
+      ...basePersisted,
+      availableActions: ["conntrack_clear", "port_forward", "dmz"],
+    }),
+    ["conntrack_clear", "port_forward", "dmz"],
+  );
+  assert.deepEqual(
+    benchAdapter.supportedActions({
+      ...basePersisted,
+      connectionStatus: "untested",
+      availableActions: ["conntrack_clear", "port_forward", "dmz"],
+    }),
+    [],
+  );
+  assert.deepEqual(
+    benchAdapter.supportedActions(basePersisted),
+    ["conntrack_clear"],
+  );
+});
+
+test("open requires expectedProfile with both model and firmware, rejects missing/non-MikroTik identity with IDENTITY_MISMATCH (no drift), and rejects lost capability in readState before dispatched_at", async () => {
+  const trust = { httpsTrustProfile: { caPem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----" } };
+  const creds = { username: "u", password: "p" };
+
+  // 1. Missing or partial expectedProfile fails closed before probing or opening operations
+  let probeHits = 0;
+  let opsHits = 0;
+  const strictAdapter = createMikrotikRouterOsAdapter({
+    benchHost: "192.168.112.2",
+    requestFactory: makeMockRequestFactory(makeStandardFixtures(), {
+      onRequest: () => {
+        probeHits++;
+      },
+    }),
+    operationsFactory: () => {
+      opsHits++;
+      return { readState: async () => ({}), execute: async () => ({}), verify: async () => ({ verified: true }) };
+    },
+  });
+
+  for (const badProfile of [
+    undefined,
+    null,
+    {},
+    { model: "RB750Gr3" },
+    { firmware: "7.24.7 (long-term)" },
+    { model: "", firmware: "7.24.7 (long-term)" },
+    { model: "RB750Gr3", firmware: "   " },
+  ]) {
+    await assert.rejects(
+      () =>
+        strictAdapter.open({
+          target: { host: "192.168.112.2", port: 443, model: "RB750Gr3" },
+          expectedProfile: badProfile,
+          credentials: creds,
+          trust,
+        }),
+      (err) => err.code === "PRECONDITION_FAILED" && err.preSend === true,
+    );
+  }
+  assert.equal(probeHits, 0);
+  assert.equal(opsHits, 0);
+
+  // 2. Missing routerboard.model (with same OR different version) -> IDENTITY_MISMATCH, NOT ROUTER_PROFILE_CHANGED, no raw leak
+  for (const version of ["7.24.7 (long-term)", "7.24.8 (long-term)"]) {
+    const routes = makeStandardFixtures();
+    routes["/system/resource"].version = version;
+    delete routes["/system/routerboard"].model;
+    routes["/system/identity"].name = "SECRET-RAW-ROUTER-ID";
+    const adapter = createMikrotikRouterOsAdapter({
+      benchHost: "192.168.112.2",
+      requestFactory: makeMockRequestFactory(routes),
+      operationsFactory: () => ({}),
+    });
+    await assert.rejects(
+      () =>
+        adapter.open({
+          target: { host: "192.168.112.2", port: 443, model: "RB750Gr3" },
+          expectedProfile: { model: "RB750Gr3", firmware: "7.24.7 (long-term)" },
+          credentials: creds,
+          trust,
+        }),
+      (err) =>
+        err.code === "IDENTITY_MISMATCH" &&
+        err.status === 502 &&
+        err.preSend === true &&
+        !err.message.includes("SECRET-RAW-ROUTER-ID") &&
+        !err.message.includes("7.24.8"),
+    );
+  }
+
+  // 3. Non-MikroTik or missing platform -> IDENTITY_MISMATCH, NOT ROUTER_PROFILE_CHANGED
+  for (const platformVal of [undefined, "", "OpenWrt"]) {
+    const routes = makeStandardFixtures();
+    if (platformVal === undefined) delete routes["/system/resource"].platform;
+    else routes["/system/resource"].platform = platformVal;
+    routes["/system/resource"].version = "7.24.8 (long-term)";
+    routes["/system/routerboard"].model = "RB5009";
+    const adapter = createMikrotikRouterOsAdapter({
+      benchHost: "192.168.112.2",
+      requestFactory: makeMockRequestFactory(routes),
+      operationsFactory: () => ({}),
+    });
+    await assert.rejects(
+      () =>
+        adapter.open({
+          target: { host: "192.168.112.2", port: 443, model: "RB750Gr3" },
+          expectedProfile: { model: "RB750Gr3", firmware: "7.24.7 (long-term)" },
+          credentials: creds,
+          trust,
+        }),
+      (err) => err.code === "IDENTITY_MISMATCH" && err.status === 502 && err.preSend === true,
+    );
+  }
+
+  // 4. Fresh diagnosis/capability lost action -> rejected in readState (before dispatched_at / execute)
+  {
+    const routes = makeStandardFixtures();
+    routes["/ip/address"] = [];
+    let opsReadCalls = 0;
+    let opsExecCalls = 0;
+    const adapter = createMikrotikRouterOsAdapter({
+      benchHost: "192.168.112.2",
+      requestFactory: makeMockRequestFactory(routes),
+      operationsFactory: () => ({
+        readState: async () => {
+          opsReadCalls++;
+          return { lanNetworks: ["192.168.88.0/24"], wanTargets: ["ether1"], portForwards: [], dmz: {} };
+        },
+        execute: async () => {
+          opsExecCalls++;
+          return { ok: true };
+        },
+        verify: async () => ({ verified: true }),
+      }),
+    });
+    const handle = await adapter.open({
+      target: { host: "192.168.112.2", port: 443, model: "RB750Gr3" },
+      expectedProfile: { model: "RB750Gr3", firmware: "7.24.7 (long-term)" },
+      credentials: creds,
+      trust,
+    });
+    await assert.rejects(
+      () => handle.readState({ type: "port_forward", parameters: {} }),
+      (err) => err.code === "PRECONDITION_FAILED" && err.preSend === true,
+    );
+    await assert.rejects(
+      () => handle.readState({ type: "dmz", parameters: {} }),
+      (err) => err.code === "PRECONDITION_FAILED" && err.preSend === true,
+    );
+    assert.equal(opsReadCalls, 0);
+    assert.equal(opsExecCalls, 0);
+    await handle.close();
+  }
+
+  // 5. Production adapter (no benchHost) rejects even conntrack_clear in readState (before dispatched_at)
+  {
+    let opsReadCalls = 0;
+    const prodAdapter = createMikrotikRouterOsAdapter({
+      requestFactory: makeMockRequestFactory(makeStandardFixtures()),
+      operationsFactory: () => ({
+        readState: async () => {
+          opsReadCalls++;
+          return {};
+        },
+        execute: async () => ({ ok: true }),
+        verify: async () => ({ verified: true }),
+      }),
+    });
+    const handle = await prodAdapter.open({
+      target: { host: "192.168.112.2", port: 443, model: "RB750Gr3" },
+      expectedProfile: { model: "RB750Gr3", firmware: "7.24.7 (long-term)" },
+      credentials: creds,
+      trust,
+    });
+    await assert.rejects(
+      () => handle.readState({ type: "conntrack_clear", parameters: {} }),
+      (err) => err.code === "PRECONDITION_FAILED" && err.preSend === true,
+    );
+    assert.equal(opsReadCalls, 0);
+    await handle.close();
+  }
+
+  // 6. Auth failure and TLS mismatch on open() never accuse ROUTER_PROFILE_CHANGED
+  for (const probeCode of ["AUTH_FAILED", "IDENTITY_MISMATCH"]) {
+    const adapter = createMikrotikRouterOsAdapter({
+      benchHost: "192.168.112.2",
+      requestFactory: () => async () => {
+        const err = new Error("transport failure");
+        err.code = probeCode;
+        err.probeStatus = probeCode.toLowerCase();
+        throw err;
+      },
+      operationsFactory: () => ({}),
+    });
+    await assert.rejects(
+      () =>
+        adapter.open({
+          target: { host: "192.168.112.2", port: 443, model: "RB750Gr3" },
+          expectedProfile: { model: "RB750Gr3", firmware: "7.24.7 (long-term)" },
+          credentials: creds,
+          trust,
+        }),
+      (err) => err.code === probeCode && err.preSend === true,
+    );
+  }
+
+  // 7. ops.readState returning lost topology revokes NAT action before dispatched_at and blocks subsequent execute
+  {
+    let execCalls = 0;
+    const adapter = createMikrotikRouterOsAdapter({
+      benchHost: "192.168.112.2",
+      requestFactory: makeMockRequestFactory(makeStandardFixtures()),
+      operationsFactory: () => ({
+        readState: async () => ({ lanNetworks: [], wanTargets: ["ether1"], portForwards: [], dmz: {} }),
+        execute: async () => {
+          execCalls++;
+          return { ok: true };
+        },
+        verify: async () => ({ verified: true }),
+      }),
+    });
+    const handle = await adapter.open({
+      target: { host: "192.168.112.2", port: 443, model: "RB750Gr3" },
+      expectedProfile: { model: "RB750Gr3", firmware: "7.24.7 (long-term)" },
+      credentials: creds,
+      trust,
+    });
+    await assert.rejects(
+      () => handle.readState({ type: "port_forward", parameters: {} }),
+      (err) => err.code === "PRECONDITION_FAILED" && err.preSend === true,
+    );
+    await assert.rejects(
+      () => handle.execute({ type: "port_forward", parameters: {} }),
+      (err) => err.code === "PRECONDITION_FAILED" && err.preSend === true,
+    );
+    assert.equal(execCalls, 0);
+    await handle.close();
+  }
 });

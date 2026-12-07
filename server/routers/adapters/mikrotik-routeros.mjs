@@ -259,16 +259,18 @@ async function probeRouter({ request, target, signal }) {
 
   const observedModel = sanitizeShortToken(routerboard.model);
   const observedIdentity = sanitizeShortToken(identity.name);
+  const platformToken = sanitizeShortToken(resource.platform);
+  const platformConfirmed = Boolean(
+    platformToken && platformToken.toLowerCase() === "mikrotik",
+  );
 
-  if (
-    resource.platform !== undefined &&
-    String(resource.platform).trim().toLowerCase() !== "mikrotik"
-  ) {
+  if (!platformConfirmed) {
     return {
       status: "identity_mismatch",
-      model: observedModel,
-      firmware: parsedVersion.raw,
-      identity: observedIdentity,
+      platformConfirmed: false,
+      model: null,
+      firmware: null,
+      identity: null,
       observedState: null,
     };
   }
@@ -277,6 +279,7 @@ async function probeRouter({ request, target, signal }) {
   if (!observedModel || (expectedModel && observedModel !== expectedModel)) {
     return {
       status: "identity_mismatch",
+      platformConfirmed: true,
       model: observedModel,
       firmware: parsedVersion.raw,
       identity: observedIdentity,
@@ -287,6 +290,7 @@ async function probeRouter({ request, target, signal }) {
   if (!isSupportedDiagnosticLine(parsedVersion)) {
     return {
       status: "unsupported_version",
+      platformConfirmed: true,
       model: observedModel,
       firmware: parsedVersion.raw,
       identity: observedIdentity,
@@ -307,6 +311,7 @@ async function probeRouter({ request, target, signal }) {
 
   return {
     status: "valid",
+    platformConfirmed: true,
     model: observedModel,
     firmware: parsedVersion.raw,
     identity: observedIdentity,
@@ -411,13 +416,22 @@ export function createMikrotikRouterOsAdapter({
       return [];
     }
 
-    const hasFreshObservedState = Object.hasOwn(context, "observedState");
-    const natReady = hasFreshObservedState
-      ? isCompleteTopology(context.observedState)
-      : context.connectionStatus === "valid" &&
-        Array.isArray(context.availableActions);
-
-    return natReady ? [...CANDIDATE_ACTIONS] : ["conntrack_clear"];
+    if (Object.hasOwn(context, "observedState")) {
+      return isCompleteTopology(context.observedState)
+        ? [...CANDIDATE_ACTIONS]
+        : ["conntrack_clear"];
+    }
+    if (
+      Object.hasOwn(context, "connectionStatus") &&
+      context.connectionStatus !== "valid"
+    ) {
+      return [];
+    }
+    if (Array.isArray(context.availableActions)) {
+      const persisted = new Set(context.availableActions);
+      return CANDIDATE_ACTIONS.filter((action) => persisted.has(action));
+    }
+    return ["conntrack_clear"];
   }
 
   async function testConnection({
@@ -469,7 +483,14 @@ export function createMikrotikRouterOsAdapter({
         timeoutMs,
         signal,
       });
-      return await probeRouter({ request, target, signal });
+      const probe = await probeRouter({ request, target, signal });
+      return {
+        status: probe.status,
+        model: probe.model,
+        firmware: probe.firmware,
+        identity: probe.identity,
+        observedState: probe.observedState,
+      };
     } catch (failure) {
       return {
         status:
@@ -527,31 +548,49 @@ export function createMikrotikRouterOsAdapter({
       );
     }
 
+    const expectedModel = sanitizeShortToken(expectedProfile?.model);
+    const expectedFirmware = sanitizeShortToken(expectedProfile?.firmware);
+    if (!expectedModel || !expectedFirmware) {
+      throw makePreSendError(
+        409,
+        "Perfil esperado (modelo e firmware) do último diagnóstico é obrigatório.",
+        "PRECONDITION_FAILED",
+      );
+    }
+
     const handleAbortController = new AbortController();
     const openSignal = combineSignals(signal, handleAbortController.signal);
 
-    const rawRequest = clientFactory({
-      host: target?.host,
-      port: target?.port,
-      credentials,
-      trust,
-      trustOptions,
-      timeoutMs,
-      signal: openSignal,
-    });
-
+    let rawRequest;
     let probe;
     try {
+      rawRequest = clientFactory({
+        host: target?.host,
+        port: target?.port,
+        credentials,
+        trust,
+        trustOptions,
+        timeoutMs,
+        signal: openSignal,
+      });
       probe = await probeRouter({ request: rawRequest, target, signal: openSignal });
     } catch (failure) {
       throw mapProbeFailureToPreSend(failure);
     }
 
-    const expectedModel = sanitizeShortToken(expectedProfile?.model);
-    const expectedFirmware = sanitizeShortToken(expectedProfile?.firmware);
-    const modelDrifted = Boolean(expectedModel && probe.model !== expectedModel);
+    const platformConfirmed = probe.platformConfirmed === true;
+    const modelDrifted = Boolean(
+      platformConfirmed &&
+        expectedModel &&
+        probe.model &&
+        probe.model !== expectedModel,
+    );
     const firmwareDrifted = Boolean(
-      expectedFirmware && probe.firmware !== expectedFirmware,
+      platformConfirmed &&
+        probe.model &&
+        expectedFirmware &&
+        probe.firmware &&
+        probe.firmware !== expectedFirmware,
     );
 
     if (modelDrifted || firmwareDrifted) {
@@ -570,16 +609,30 @@ export function createMikrotikRouterOsAdapter({
     }
 
     if (probe.status !== "valid") {
+      if (probe.status === "unsupported_version") {
+        throw makePreSendError(
+          422,
+          "Versão ou firmware do equipamento ainda sem suporte.",
+          "UNSUPPORTED_VERSION",
+        );
+      }
+      if (probe.status === "identity_mismatch") {
+        throw makePreSendError(
+          502,
+          "Identidade do roteador não confere com o cadastro.",
+          "IDENTITY_MISMATCH",
+        );
+      }
       throw makePreSendError(
-        probe.status === "unsupported_version" ? 422 : 502,
-        `Perfil do roteador inválido para operação (${probe.status}).`,
+        502,
+        "Falha ao validar perfil do roteador MikroTik.",
         probe.status.toUpperCase(),
       );
     }
 
-    const allowedActions = supportedActions({
+    let allowedActions = supportedActions({
       managementHost: target?.host,
-      model: target?.model ?? expectedModel,
+      model: target?.model,
       observedModel: probe.model,
       firmware: probe.firmware,
       observedState: probe.observedState,
@@ -650,11 +703,40 @@ export function createMikrotikRouterOsAdapter({
     return {
       async readState(context, options) {
         assertOpen();
-        return ops.readState(context, options);
+        if (context?.type !== undefined) {
+          if (typeof context.type !== "string" || !allowedActions.includes(context.type)) {
+            throw makePreSendError(
+              409,
+              "Ação não autorizada ou incompatível com o perfil qualificado.",
+              "PRECONDITION_FAILED",
+            );
+          }
+        }
+        const state = await ops.readState(context, options);
+        if (context?.type === "port_forward" || context?.type === "dmz") {
+          const freshAllowed = supportedActions({
+            managementHost: target?.host,
+            model: target?.model,
+            observedModel: probe.model,
+            firmware: probe.firmware,
+            observedState: state,
+          });
+          allowedActions = freshAllowed;
+          if (!freshAllowed.includes(context.type)) {
+            throw makePreSendError(
+              409,
+              "Capacidade de NAT do roteador foi perdida no diagnóstico atual.",
+              "PRECONDITION_FAILED",
+            );
+          }
+        }
+        return state;
       },
       async execute(action, options) {
         assertOpen();
         if (
+          !expectedModel ||
+          !expectedFirmware ||
           !action ||
           typeof action !== "object" ||
           !allowedActions.includes(action.type)
