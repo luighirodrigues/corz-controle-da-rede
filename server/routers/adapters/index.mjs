@@ -39,6 +39,10 @@ export function createAdapterRegistry({
     config?.nodeEnv === "development" || config?.nodeEnv === "test"
       ? (config?.routerMikrotikBenchHost || null)
       : null;
+  const mikrotikOptions = { benchHost };
+  if (config?.routerMikrotikConntrackBenchHost) {
+    mikrotikOptions.conntrackBenchHost = config.routerMikrotikConntrackBenchHost;
+  }
 
   const builtin = new Map([
     [
@@ -47,13 +51,7 @@ export function createAdapterRegistry({
         connectTimeoutMs: config?.routerConnectTimeoutMs ?? 5000,
       }),
     ],
-    [
-      "mikrotik:https",
-      mikrotikAdapterFactory({
-        benchHost,
-        conntrackBenchHost: config?.routerMikrotikConntrackBenchHost,
-      }),
-    ],
+    ["mikrotik:https", mikrotikAdapterFactory(mikrotikOptions)],
     ["mikrotik:ssh", createMikrotikSshUnsupportedAdapter()],
   ]);
 
