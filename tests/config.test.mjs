@@ -216,3 +216,39 @@ test('config allows a single conntrack bench host with production settings', asy
     );
   }
 });
+
+test('config allows a NAT bench host with production settings and rejects combining it with the dev bench host', async () => {
+  const { loadConfig } = await import('../server/config.mjs');
+  const production = {
+    ...base,
+    NODE_ENV: 'production',
+    APP_ORIGIN: 'https://corz.interno.example',
+    COOKIE_SECURE: 'true',
+    RESOLVER_URL: 'https://resolver.interno.example',
+    SETUP_TOKEN: undefined,
+    ROUTER_MANAGEMENT_CIDRS: '192.168.112.0/24',
+  };
+  assert.equal(loadConfig(production).routerMikrotikNatBenchHost, null);
+  assert.equal(
+    loadConfig({ ...production, ROUTER_MIKROTIK_NAT_BENCH_HOST: '192.168.112.2' })
+      .routerMikrotikNatBenchHost,
+    '192.168.112.2',
+  );
+  for (const invalid of ['192.168.113.2', '192.168.112.0/24', 'router.local', '127.0.0.1']) {
+    assert.throws(
+      () => loadConfig({ ...production, ROUTER_MIKROTIK_NAT_BENCH_HOST: invalid }),
+      /ROUTER_MIKROTIK_NAT_BENCH_HOST/,
+    );
+  }
+  assert.throws(
+    () =>
+      loadConfig({
+        ...base,
+        NODE_ENV: 'test',
+        ROUTER_MANAGEMENT_CIDRS: '192.168.112.0/24',
+        ROUTER_MIKROTIK_BENCH_HOST: '192.168.112.2',
+        ROUTER_MIKROTIK_NAT_BENCH_HOST: '192.168.112.3',
+      }),
+    /Use apenas ROUTER_MIKROTIK_BENCH_HOST ou ROUTER_MIKROTIK_NAT_BENCH_HOST/,
+  );
+});

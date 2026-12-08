@@ -898,6 +898,75 @@ test("the production bench opt-in allows only conntrack on the exact host and fi
   await handle.close();
 });
 
+test("the production NAT bench opt-in allows port forward, DMZ and conntrack on the exact host and firmware", async () => {
+  const host = "192.168.112.2";
+  const model = "RB750Gr3";
+  const firmware = "7.24.7 (long-term)";
+  const topology = { lanNetworks: ["192.168.88.0/24"], wanTargets: ["ether1"] };
+  const executed = [];
+  const makeRegistry = (config) =>
+    createAdapterRegistry({
+      config,
+      mikrotikAdapterFactory: (options) => createMikrotikRouterOsAdapter({
+        ...options,
+        requestFactory: makeMockRequestFactory(makeStandardFixtures()),
+        operationsFactory: () => ({
+          readState: async () => ({ ...topology }),
+          execute: async ({ type }) => executed.push(type),
+          verify: async () => ({ verified: true }),
+        }),
+      }),
+    });
+  const diagnosis = {
+    managementHost: host,
+    model,
+    observedModel: model,
+    firmware,
+    observedState: topology,
+  };
+
+  // The conntrack-only opt-in on the same IP must not hide the NAT actions.
+  const adapter = makeRegistry({
+    nodeEnv: "production",
+    routerMikrotikNatBenchHost: host,
+    routerMikrotikConntrackBenchHost: host,
+  }).resolve({ brand: "mikrotik", model, transport: "https" });
+  assert.deepEqual(adapter.supportedActions(diagnosis), ["conntrack_clear", "port_forward", "dmz"]);
+  assert.deepEqual(adapter.supportedActions({ ...diagnosis, managementHost: "192.168.112.3" }), []);
+  assert.deepEqual(adapter.supportedActions({ ...diagnosis, observedModel: "RB760iGS" }), []);
+  assert.deepEqual(adapter.supportedActions({ ...diagnosis, firmware: "7.24.8 (long-term)" }), []);
+  assert.deepEqual(
+    adapter.supportedActions({ ...diagnosis, observedState: { lanNetworks: [], wanTargets: ["ether1"] } }),
+    ["conntrack_clear"],
+  );
+
+  // A different conntrack-only host keeps its narrower scope.
+  const split = makeRegistry({
+    nodeEnv: "production",
+    routerMikrotikNatBenchHost: host,
+    routerMikrotikConntrackBenchHost: "192.168.112.3",
+  }).resolve({ brand: "mikrotik", model, transport: "https" });
+  assert.deepEqual(split.supportedActions({ ...diagnosis, managementHost: "192.168.112.3" }), ["conntrack_clear"]);
+
+  // Without any opt-in, production stays closed.
+  const closed = makeRegistry({ nodeEnv: "production", routerMikrotikBenchHost: host })
+    .resolve({ brand: "mikrotik", model, transport: "https" });
+  assert.deepEqual(closed.supportedActions(diagnosis), []);
+
+  const handle = await adapter.open({
+    target: { host, model, port: 443 },
+    expectedProfile: { model, firmware },
+    credentials: { username: "u", password: "p" },
+    trust: { httpsTrustProfile: { caPem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----" } },
+  });
+  for (const type of ["port_forward", "dmz", "conntrack_clear"]) {
+    await handle.readState({ type });
+    await handle.execute({ type });
+  }
+  assert.deepEqual(executed, ["port_forward", "dmz", "conntrack_clear"]);
+  await handle.close();
+});
+
 test("open reprobes before handle, rejects observed profile drift with ROUTER_PROFILE_CHANGED, and distinguishes probe failures", async () => {
   const trust = { httpsTrustProfile: { caPem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----" } };
   const creds = { username: "u", password: "p" };

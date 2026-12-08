@@ -35,12 +35,18 @@ export function createAdapterRegistry({
   overrides = null,
   mikrotikAdapterFactory = createMikrotikRouterOsAdapter,
 } = {}) {
-  const benchHost =
+  const devBenchHost =
     config?.nodeEnv === "development" || config?.nodeEnv === "test"
       ? (config?.routerMikrotikBenchHost || null)
       : null;
+  // A liberação de NAT vale em qualquer NODE_ENV e já inclui conntrack.
+  const natBenchHost = config?.routerMikrotikNatBenchHost || null;
+  const benchHost = devBenchHost || natBenchHost;
   const mikrotikOptions = { benchHost };
-  if (config?.routerMikrotikConntrackBenchHost) {
+  if (
+    config?.routerMikrotikConntrackBenchHost &&
+    config.routerMikrotikConntrackBenchHost !== natBenchHost
+  ) {
     mikrotikOptions.conntrackBenchHost = config.routerMikrotikConntrackBenchHost;
   }
 

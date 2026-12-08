@@ -226,6 +226,12 @@ export function loadConfig(env = process.env) {
   }
   const routerMikrotikBenchHost = readRouterBenchHost("ROUTER_MIKROTIK_BENCH_HOST");
   const routerMikrotikConntrackBenchHost = readRouterBenchHost("ROUTER_MIKROTIK_CONNTRACK_BENCH_HOST");
+  const routerMikrotikNatBenchHost = readRouterBenchHost("ROUTER_MIKROTIK_NAT_BENCH_HOST");
+  if (routerMikrotikBenchHost && routerMikrotikNatBenchHost) {
+    throw new Error(
+      "Use apenas ROUTER_MIKROTIK_BENCH_HOST ou ROUTER_MIKROTIK_NAT_BENCH_HOST.",
+    );
+  }
 
   return {
     nodeEnv,
@@ -251,5 +257,6 @@ export function loadConfig(env = process.env) {
     routerCompanyRoutes,
     routerMikrotikBenchHost,
     routerMikrotikConntrackBenchHost,
+    routerMikrotikNatBenchHost,
   };
 }

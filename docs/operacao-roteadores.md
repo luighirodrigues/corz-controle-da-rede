@@ -1,6 +1,6 @@
 # Operação de roteadores, homologação e limites
 
-> As ações de escrita iniciam desabilitadas em produção. A liberação temporária de conntrack é reservada a instâncias internas de testes com um IP de bancada configurado.
+> As ações de escrita iniciam desabilitadas em produção. As liberações temporárias de conntrack e de NAT são reservadas a instâncias internas de testes com um IP de bancada configurado.
 
 ## 1. Configuração, migrações e limites de confiança
 
@@ -14,11 +14,12 @@
   - `ROUTER_COMPANY_ROUTES`: mapa JSON `{ "<companyId>": { "routeId": "...", "cidrs": [...] } }` exigido quando duas empresas distintas utilizam o mesmo IP de gerenciamento em rotas separadas.
   - `ROUTER_MIKROTIK_BENCH_HOST`: variável exclusiva para desenvolvimento e testes isolados (`NODE_ENV=development` ou `NODE_ENV=test`), vazia (`null`) por padrão e **rejeitada na inicialização em `NODE_ENV=production`**. Exige IP literal não proibido contido em `ROUTER_MANAGEMENT_CIDRS` e é repassada somente ao adaptador `mikrotik:https` (o slot `mikrotik:ssh` permanece sem transporte HTTPS e sem suporte a escrita). Mesmo com `ROUTER_MIKROTIK_BENCH_HOST` definido, a qualificação exige correspondência exata de IP, modelo cadastrado e observado, firmware, canal e topologia completa.
   - `ROUTER_MIKROTIK_CONNTRACK_BENCH_HOST`: liberação temporária apenas de `conntrack_clear` para um IP literal em `ROUTER_MANAGEMENT_CIDRS`, inclusive em uma instância de testes executada com `NODE_ENV=production`. Exige HTTPS validado e o perfil exato `RB750Gr3` com RouterOS `7.24.7 (long-term)`. Aplique a variável e rode **Testar conexão** para atualizar as ações do equipamento. Remova a variável e reaplique a configuração ao terminar.
+  - `ROUTER_MIKROTIK_NAT_BENCH_HOST`: liberação temporária de `port_forward`, `dmz` e `conntrack_clear` para um IP literal em `ROUTER_MANAGEMENT_CIDRS`, inclusive em uma instância de testes executada com `NODE_ENV=production`. Mantém as mesmas exigências de HTTPS validado, perfil exato `RB750Gr3` com RouterOS `7.24.7 (long-term)` e topologia completa com `lanNetworks` e `wanTargets` compatíveis. Não pode ser combinada com `ROUTER_MIKROTIK_BENCH_HOST`. Quando `ROUTER_MIKROTIK_CONNTRACK_BENCH_HOST` usa o mesmo IP, a liberação de NAT prevalece. Aplique a variável e rode **Testar conexão** para atualizar as ações. Remova a variável e reaplique a configuração ao terminar.
 - **Limites operacionais e gate de origem**:
   - Endereços de gerenciamento exigem IP literal IPv4 ou IPv6 (sem resolução DNS, redirecionamentos HTTP ou proxy de ambiente; `createMikrotikRestClient` valida IP literal e porta `1..65535` antes de abrir requisição, sem fallback implícito para `localhost` ou porta padrão).
   - Credenciais `Basic` no REST HTTPS são anexadas e enviadas somente após handshake TLS autenticado (`socket.encrypted && socket.authorized`), sem seguir redirecionamentos `3xx` e com limite de corpo de `1 MiB`.
   - Toda mutação na API HTTP exige sessão válida, proteção CSRF, checagem estrita de `Origin` contra `APP_ORIGIN`, isolamento por empresa (`company_id` + `router_id`, retornando `404` fora do escopo e `403` para `viewer`), e autenticação recente (`requireStrong`) para alterações cadastrais, execução de operações e resolução de pendências.
-  - O inventário não permite habilitar adaptadores simulados nem publicar ações de escrita. O teste temporário de conntrack exige configuração explícita no serviço.
+  - O inventário não permite habilitar adaptadores simulados nem publicar ações de escrita. Os testes temporários de conntrack e de NAT exigem configuração explícita no serviço.
 
 ## 2. Separação entre conexão, diagnóstico, ação e verificação
 
@@ -46,7 +47,7 @@ No **MikroTik RouterOS 7.24.x (`mikrotik:https`)**:
 - O painel persiste `observed_model` e `observed_identity` de forma sanitizada e somente leitura na API HTTP (`POST`/`PATCH` rejeitam esses campos na entrada; alterações cadastrais relevantes os limpam junto do status de conexão), mantendo o `model` cadastrado e o `observedModel` em campos distintos.
 - **Diagnóstico (`connection-test`)**: aceita a linha `7.24.x` sem sufixo prerelease para leitura; versões fora da linha retornam `unsupported_version` preservando o `firmware` detectado; ausência de `platform: "MikroTik"` ou divergência/ausência de `routerboard.model` retorna `identity_mismatch`.
 - **Chave exata de escrita na bancada**: `supportedActions` libera ações apenas quando **todos** os critérios coincidem simultaneamente:
-  1. `ROUTER_MIKROTIK_BENCH_HOST` igual ao `managementHost` canônico em `development` ou `test`. Para testar somente `conntrack_clear`, use `ROUTER_MIKROTIK_CONNTRACK_BENCH_HOST` com o mesmo IP em qualquer modo de execução;
+  1. `ROUTER_MIKROTIK_BENCH_HOST` igual ao `managementHost` canônico em `development` ou `test`. Em qualquer modo de execução, use `ROUTER_MIKROTIK_NAT_BENCH_HOST` para testar as três ações ou `ROUTER_MIKROTIK_CONNTRACK_BENCH_HOST` para testar somente `conntrack_clear`;
   2. `model` cadastrado **e** `observedModel` iguais ao código exato `"RB750Gr3"` (o apelido comercial `"hEX"` nunca autoriza escrita);
   3. Versão exata `"7.24.7"` e canal `"long-term"` sem prerelease;
   4. Para `port_forward` e `dmz`, diagnóstico fresh com `lanNetworks` IPv4 (excluindo `/32` e faixas proibidas) e `wanTargets` (excluindo o IP de gerenciamento e interfaces inativas/loopback) não vazios e compatíveis com o cadastro; sem `observedState` fresh, `supportedActions` intersecta apenas as ações persistidas em `availableActions` e nunca restaura NAT a partir de array vazio ou `conntrack_clear` isolado.
@@ -60,7 +61,7 @@ No **Huawei eKit AR280** (`V600R025C10SPC200B833`), o levantamento inicial regis
 
 Por segurança operacional:
 - Nenhuma operação real de hardware é declarada como comprovada sem evidência de bancada e aceite pelo painel.
-- `supportedActions()` inicia com `[]` em produção. Para homologar a limpeza pelo painel em uma instância interna de testes, use a liberação temporária de conntrack.
+- `supportedActions()` inicia com `[]` em produção. Para homologar pelo painel em uma instância interna de testes, use a liberação temporária de conntrack ou de NAT.
 - A publicação permanente de cada ação em `availableActions` exige homologação completa em equipamento de bancada e atualização explícita da matriz de versões aprovadas.
 
 ## 4. Topologia de NAT, pré-requisitos e diferenças de resultado
@@ -113,6 +114,6 @@ Host interno (internalIp dentro de lanNetworks)
    - Somente quando o equipamento confirma `platform: "MikroTik"` e reporta modelo ou firmware positivo diferente do diagnosticado, `open()` lança `ROUTER_PROFILE_CHANGED` (`preSend: true`); o serviço invalida os diagnósticos (`connection_status = 'untested'`, `available_actions = '[]'`, mantendo `config_version`) no mesmo executor sem deadlock e bloqueia a operação (`failed: precondition_failed` com `dispatched_at` nulo).
    - Erros de autenticação, TLS, timeout ou ausência de `routerboard.model` não fingem drift: retornam o código sanitizado correspondente (inclusive `identity_mismatch` sem vazar diagnóstico bruto) e preservam o diagnóstico existente. Se o diagnóstico fresh ou `readState` perder a capacidade para a ação solicitada (ex.: topologia esvaziada), a sessão falha com `preSend: true` em `readState` antes de gravar `dispatched_at`.
 5. **Rollback imediato**:
-   - **No painel/serviço**: remova `ROUTER_MIKROTIK_BENCH_HOST` e `ROUTER_MIKROTIK_CONNTRACK_BENCH_HOST` e reaplique a configuração para fechar as ações MikroTik. Caso exista operação `inconclusive`, confirme manualmente o estado real no roteador antes de registrar a resolução administrativa.
+   - **No painel/serviço**: remova `ROUTER_MIKROTIK_BENCH_HOST`, `ROUTER_MIKROTIK_CONNTRACK_BENCH_HOST` e `ROUTER_MIKROTIK_NAT_BENCH_HOST` e reaplique a configuração para fechar as ações MikroTik. Caso exista operação `inconclusive`, confirme manualmente o estado real no roteador antes de registrar a resolução administrativa.
    - **No equipamento**: restaure o estado anterior registrado (`previous_state` em DMZ) ou remova manualmente apenas as regras criadas com prefixo `corz-panel:` (`pf:v1`, `dmz:v1`, `dmz-mgmt-exclude:v1`), confirmando que o acesso de gerenciamento e as regras preexistentes permanecem intactos.
    - **No banco de dados**: a migração `005-router-diagnostics.sql` é puramente aditiva com colunas opcionais; reversões de código da aplicação continuam compatíveis com o schema sem perda de registros.
