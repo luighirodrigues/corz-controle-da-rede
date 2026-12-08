@@ -2098,6 +2098,7 @@ function createInMemoryOperationsHarness(sim) {
           liveLockHeld = false;
           return { rows: [{ unlocked: true }] };
         }
+        if (text.includes("set_config(name")) return { rows: [] };
         if (text.includes("FROM router_operations") && text.includes("idempotency_key=$3")) {
           const found = rows.find(
             (r) =>

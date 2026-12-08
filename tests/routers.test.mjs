@@ -1229,6 +1229,7 @@ test("incremental migration 005 adds optional observed_model/observed_identity p
     assert.deepEqual(applied.applied, [
       "005-router-diagnostics.sql",
       "006-router-operation-removals.sql",
+      "007-security-audit-detail.sql",
     ]);
 
     const {

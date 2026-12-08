@@ -29,6 +29,19 @@ const REMOVAL_ACTIONS = ["port_forward_remove", "dmz_remove"];
 // RESERVE serializes short Phase 1 checks; LIVE guards operation lifetime in PG.
 const ROUTER_OPERATION_RESERVE_LOCK_PREFIX = "corz:router-op:reserve:";
 const ROUTER_OPERATION_LIVE_LOCK_PREFIX = "corz:router-op:live:";
+// Limites da sessão PostgreSQL que segura o lock LIVE. O lock é de sessão: se o processo
+// travar com a sessão aberta, ou a conexão ficar meio aberta (o PostgreSQL só percebe pelo
+// keepalive do TCP, horas depois), a sessão "zumbi" seguraria o lock e a operação ficaria
+// `running` para sempre, inclusive depois de reiniciar o painel. Com estes limites o
+// próprio PostgreSQL encerra a sessão parada, o lock cai e a reconciliação periódica
+// resolve a operação. Parâmetro inexistente na versão do servidor é ignorado
+// (idle_session_timeout só existe a partir do PostgreSQL 14).
+const LIVE_SESSION_LIMITS = Object.freeze([
+  "idle_session_timeout",
+  "idle_in_transaction_session_timeout",
+  "statement_timeout",
+]);
+const MIN_LIVE_SESSION_TIMEOUT_MS = 60000;
 
 async function resolveScopeWithHooks(
   executor,
@@ -357,6 +370,18 @@ async function tryAcquireRouterLiveLock(executor, session, routerId) {
   }
 }
 
+async function limitLiveLockSession(executor, session, limitMs) {
+  try {
+    await executor.query(
+      "SELECT set_config(name, $1, false) FROM pg_settings WHERE name = ANY($2::text[])",
+      [String(limitMs), LIVE_SESSION_LIMITS],
+    );
+  } catch (error) {
+    session.destroy();
+    throw error;
+  }
+}
+
 async function releaseRouterLiveLock(session, routerId) {
   try {
     const {
@@ -367,7 +392,13 @@ async function releaseRouterLiveLock(session, routerId) {
     );
     if (!row?.unlocked) {
       session.destroy();
+      return;
     }
+    // A conexão volta ao pool sem os limites da operação.
+    await session.query(
+      "SELECT set_config(name, reset_val, false) FROM pg_settings WHERE name = ANY($1::text[])",
+      [LIVE_SESSION_LIMITS],
+    );
   } catch {
     session.destroy();
   }
@@ -395,6 +426,7 @@ export function createRouterOperations({
   authorizeCompany,
   authorizeRouter,
   operationTimeoutMs = DEFAULT_OPERATION_TIMEOUT_MS,
+  liveSessionTimeoutMs = null,
 } = {}) {
   if (!db || typeof db.query !== "function" || typeof db.transaction !== "function") {
     throw new Error("Interface PostgreSQL inválida para operações.");
@@ -404,6 +436,12 @@ export function createRouterOperations({
     Number.isInteger(operationTimeoutMs) && operationTimeoutMs > 0
       ? operationTimeoutMs
       : DEFAULT_OPERATION_TIMEOUT_MS;
+  // Folga larga sobre o tempo máximo de uma operação: a sessão dona do lock só fica
+  // parada enquanto o painel conversa com o equipamento (limitado por timeoutMs).
+  const liveSessionLimitMs =
+    Number.isInteger(liveSessionTimeoutMs) && liveSessionTimeoutMs > 0
+      ? liveSessionTimeoutMs
+      : Math.max(MIN_LIVE_SESSION_TIMEOUT_MS, timeoutMs * 8);
 
   const scopeArgs = { authorizeCompany, authorizeRouter };
 
@@ -641,6 +679,7 @@ export function createRouterOperations({
             );
           }
           liveLockRouterId = scope.router.id;
+          await limitLiveLockSession(tx, session, liveSessionLimitMs);
 
           if (!scope.company.active) {
             throw new HttpError(409, "Empresa desativada.");
@@ -1148,7 +1187,31 @@ export function createRouterOperations({
     }
   }
 
-  async function reconcileInterrupted() {
+  // Roda na inicialização e periodicamente com o painel no ar. Execuções sobrepostas
+  // (intervalo + chamada manual) compartilham a mesma rodada; depois de close() não
+  // começa outra.
+  let reconcileInFlight = null;
+  let closed = false;
+  function reconcileInterrupted() {
+    if (closed) {
+      return Promise.resolve({ checked: 0, confirmed: 0, failed: 0, inconclusive: 0 });
+    }
+    if (!reconcileInFlight) {
+      reconcileInFlight = runReconcile().finally(() => {
+        reconcileInFlight = null;
+      });
+    }
+    return reconcileInFlight;
+  }
+
+  async function close() {
+    closed = true;
+    try {
+      await reconcileInFlight;
+    } catch {}
+  }
+
+  async function runReconcile() {
     const summary = { checked: 0, confirmed: 0, failed: 0, inconclusive: 0 };
     const seenIds = new Set();
 
@@ -1176,6 +1239,7 @@ export function createRouterOperations({
               return { liveSkippedId: op.id };
             }
             lockedRouterId = op.router_id;
+            await limitLiveLockSession(tx, session, liveSessionLimitMs);
 
             let router = null;
             if (
@@ -1335,5 +1399,6 @@ export function createRouterOperations({
     resolve,
     beforeRouterUpdate,
     reconcileInterrupted,
+    close,
   };
 }

@@ -16,7 +16,13 @@ import { installCompanyRoutes } from "../server/companies/routes.mjs";
 import { createRouterOperations } from "../server/routers/operations.mjs";
 import { installRouterOperationRoutes } from "../server/routers/operation-routes.mjs";
 
-function createOperationsApp({ db, config, routerService, operationTimeoutMs = 5000 }) {
+function createOperationsApp({
+  db,
+  config,
+  routerService,
+  operationTimeoutMs = 5000,
+  liveSessionTimeoutMs = null,
+}) {
   const app = express();
   app.use((req, res, next) => {
     req.requestId = randomBytes(16).toString("hex");
@@ -66,6 +72,7 @@ function createOperationsApp({ db, config, routerService, operationTimeoutMs = 5
     db,
     routerService,
     operationTimeoutMs,
+    liveSessionTimeoutMs,
   });
   installRouterOperationRoutes(api, { db, auth, operations, audit });
   api.use((_req, _res, next) =>
@@ -310,7 +317,10 @@ function createFakeRouterService(initialStateByRouter = {}) {
   return service;
 }
 
-async function setupHttpFixture(t, { routerService, operationTimeoutMs = 5000 } = {}) {
+async function setupHttpFixture(
+  t,
+  { routerService, operationTimeoutMs = 5000, liveSessionTimeoutMs = null } = {},
+) {
   const db = await createTestDatabase(t);
   const config = {
     nodeEnv: "test",
@@ -326,6 +336,7 @@ async function setupHttpFixture(t, { routerService, operationTimeoutMs = 5000 } 
     config,
     routerService: service,
     operationTimeoutMs,
+    liveSessionTimeoutMs,
   });
   const server = app.listen(0, "127.0.0.1");
   await new Promise((r) => server.once("listening", r));
@@ -490,6 +501,7 @@ test("incremental migration 004 enforces composite FK, idempotency, active/incon
       "004-router-operations.sql",
       "005-router-diagnostics.sql",
       "006-router-operation-removals.sql",
+      "007-security-audit-detail.sql",
     ]);
 
     const rerun = await migrateSchema({ client });
@@ -1586,7 +1598,10 @@ test("incremental migration 006 widens the type CHECK without losing operations"
     await client.query("COMMIT");
 
     const applied = await migrateSchema({ client });
-    assert.deepEqual(applied.applied, ["006-router-operation-removals.sql"]);
+    assert.deepEqual(applied.applied, [
+      "006-router-operation-removals.sql",
+      "007-security-audit-detail.sql",
+    ]);
     assert.deepEqual((await migrateSchema({ client })).applied, []);
 
     const { rows: kept } = await client.query(
@@ -2348,4 +2363,181 @@ test("reconcileInterrupted: órfã sem dispatched_at falha como interrupted_befo
   });
   assert.deepEqual(await reconcile(), { checked: 1, confirmed: 1, failed: 0, inconclusive: 0 });
   assert.equal((await rowOf(removalSent)).status, "confirmed");
+});
+
+const LIVE_LIMITS_SQL = `SELECT pg_backend_pid() AS pid,
+  current_setting('idle_session_timeout') AS idle,
+  current_setting('idle_in_transaction_session_timeout') AS "idleInTx",
+  current_setting('statement_timeout') AS statement`;
+
+test("sessão dona do lock: limites do PostgreSQL durante a operação e conexão devolvida ao pool sem eles", async (t) => {
+  const { db, company, router, operator, routerService } = await setupRemovalFixture(t, {
+    liveSessionTimeoutMs: 90000,
+  });
+  const { rows: [defaults] } = await db.query(LIVE_LIMITS_SQL);
+  let during = null;
+  const originalOpen = routerService.openTarget.bind(routerService);
+  routerService.openTarget = async (row, context) => {
+    // `tx` é a sessão que segura o lock LIVE durante a conversa com o equipamento.
+    during = (await context.tx.query(LIVE_LIMITS_SQL)).rows[0];
+    return originalOpen(row, context);
+  };
+
+  const res = await operator.request(opsPath(company.id, router.id), {
+    type: "conntrack_clear",
+    parameters: {},
+    idempotencyKey: "limites-da-sessao",
+  });
+  assert.equal(res.status, 201);
+  assert.equal(res.data.status, "confirmed");
+  assert.deepEqual(
+    { idle: during.idle, idleInTx: during.idleInTx, statement: during.statement },
+    { idle: "90s", idleInTx: "90s", statement: "90s" },
+  );
+
+  // A mesma conexão volta ao pool com os valores padrão (pega todas as conexões do pool
+  // ao mesmo tempo para achar a que serviu a operação).
+  const clients = await Promise.all(Array.from({ length: 4 }, () => db.pool.connect()));
+  try {
+    const seen = await Promise.all(clients.map(async (client) => (await client.query(LIVE_LIMITS_SQL)).rows[0]));
+    const reused = seen.find((row) => row.pid === during.pid);
+    assert.ok(reused, "a conexão da operação voltou ao pool");
+    assert.deepEqual(
+      { idle: reused.idle, idleInTx: reused.idleInTx, statement: reused.statement },
+      { idle: defaults.idle, idleInTx: defaults.idleInTx, statement: defaults.statement },
+    );
+  } finally {
+    for (const client of clients) client.release();
+  }
+});
+
+test("sessão zumbi: o PostgreSQL encerra a sessão parada, o lock cai e a reconciliação com o painel no ar libera o roteador sem reinício", async (t) => {
+  const { db, company, router, operator, routerService, operations } = await setupRemovalFixture(t, {
+    liveSessionTimeoutMs: 1000,
+  });
+  const url = opsPath(company.id, router.id);
+  const originalOpen = routerService.openTarget.bind(routerService);
+  let entered;
+  const enteredOpen = new Promise((resolve) => {
+    entered = resolve;
+  });
+  let unblock;
+  const stuck = new Promise((_resolve, reject) => {
+    unblock = () => reject(new Error("liberado pelo teste"));
+  });
+  // Processo "travado": a conversa com o equipamento nunca termina e ignora o sinal de
+  // tempo limite, com a sessão do lock aberta e parada.
+  routerService.openTarget = async () => {
+    entered();
+    return stuck;
+  };
+
+  const pending = operator.request(url, {
+    type: "conntrack_clear",
+    parameters: {},
+    idempotencyKey: "travada",
+  });
+  // Sem liberar o processo travado, a conexão nunca volta ao pool e o encerramento do
+  // teste ficaria preso: libera sempre, inclusive quando uma asserção falha.
+  let pendingSettled = false;
+  try {
+    await enteredOpen;
+    const { rows: [running] } = await db.query(
+      "SELECT id, status, dispatched_at FROM router_operations WHERE idempotency_key='travada'",
+    );
+    assert.equal(running.status, "running");
+    assert.equal(running.dispatched_at, null);
+
+    // Enquanto a sessão está viva, a reconciliação não toca na operação.
+    assert.deepEqual(await operations.reconcileInterrupted(), {
+      checked: 0,
+      confirmed: 0,
+      failed: 0,
+      inconclusive: 0,
+    });
+    const blocked = await operator.request(url, {
+      type: "conntrack_clear",
+      parameters: {},
+      idempotencyKey: "bloqueada-pela-travada",
+    });
+    assert.equal(blocked.status, 409);
+
+    // Depois do limite de ociosidade o PostgreSQL encerra a sessão e o lock cai; a próxima
+    // rodada periódica resolve a operação sem reiniciar o painel.
+    let summary;
+    const deadline = Date.now() + 10000;
+    do {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      summary = await operations.reconcileInterrupted();
+    } while (summary.checked === 0 && Date.now() < deadline);
+    assert.deepEqual(summary, { checked: 1, confirmed: 0, failed: 1, inconclusive: 0 });
+    const { rows: [row] } = await db.query(
+      "SELECT status, result FROM router_operations WHERE id=$1",
+      [running.id],
+    );
+    assert.equal(row.status, "failed");
+    assert.equal(row.result.code, "interrupted_before_send");
+
+    // O processo travado acorda depois: a sessão já morreu, ele não sobrescreve o resultado.
+    unblock();
+    const late = await pending;
+    pendingSettled = true;
+    assert.equal(late.status, 500);
+    assert.equal(
+      (await db.query("SELECT status FROM router_operations WHERE id=$1", [running.id])).rows[0].status,
+      "failed",
+    );
+
+    // O roteador está livre.
+    routerService.openTarget = originalOpen;
+    const next = await operator.request(url, {
+      type: "conntrack_clear",
+      parameters: {},
+      idempotencyKey: "depois-da-zumbi",
+    });
+    assert.equal(next.status, 201);
+    assert.equal(next.data.status, "confirmed");
+  } finally {
+    if (!pendingSettled) {
+      unblock();
+      await pending.catch(() => {});
+    }
+  }
+});
+
+test("reconciliação periódica: rodadas sobrepostas compartilham a mesma execução e nada começa depois de close()", async (t) => {
+  const { db, company, router, operator, routerService } = await setupRemovalFixture(t);
+  const operations = createRouterOperations({ db, routerService, operationTimeoutMs: 2000 });
+  const seed = async (key) =>
+    (
+      await db.query(
+        `INSERT INTO router_operations(company_id,router_id,user_id,config_version,type,parameters,idempotency_key,status)
+         VALUES($1,$2,$3,1,'port_forward','{"protocol":"tcp","externalPort":9100,"internalIp":"192.168.112.15","internalPort":9100}'::jsonb,$4,'running')
+         RETURNING id`,
+        [company.id, router.id, operator.user.id, key],
+      )
+    ).rows[0].id;
+
+  const first = await seed("orfa-sobreposta");
+  const a = operations.reconcileInterrupted();
+  const b = operations.reconcileInterrupted();
+  assert.equal(a, b);
+  assert.deepEqual(await a, { checked: 1, confirmed: 0, failed: 1, inconclusive: 0 });
+  assert.equal(
+    (await db.query("SELECT status FROM router_operations WHERE id=$1", [first])).rows[0].status,
+    "failed",
+  );
+
+  const second = await seed("orfa-depois-do-close");
+  await operations.close();
+  assert.deepEqual(await operations.reconcileInterrupted(), {
+    checked: 0,
+    confirmed: 0,
+    failed: 0,
+    inconclusive: 0,
+  });
+  assert.equal(
+    (await db.query("SELECT status FROM router_operations WHERE id=$1", [second])).rows[0].status,
+    "running",
+  );
 });

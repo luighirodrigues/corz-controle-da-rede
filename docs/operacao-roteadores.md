@@ -4,11 +4,12 @@
 
 ## 1. Configuração, migrações e limites de confiança
 
-- **Migrações obrigatórias**: execute `npm run db:migrate` antes de iniciar o painel; o servidor exige `001-initial.sql`, `002-auth-credentials-at.sql`, `003-companies-and-routers.sql`, `004-router-operations.sql`, `005-router-diagnostics.sql` e `006-router-operation-removals.sql`. A migração `005-router-diagnostics.sql` adiciona as colunas opcionais `observed_model` e `observed_identity` em `routers`, preservando registros existentes. A migração `006-router-operation-removals.sql` amplia o `CHECK` de `router_operations.type` para aceitar `port_forward_remove` e `dmz_remove`, sem alterar nem apagar nenhuma operação já registrada.
+- **Migrações obrigatórias**: execute `npm run db:migrate` antes de iniciar o painel; o servidor exige `001-initial.sql`, `002-auth-credentials-at.sql`, `003-companies-and-routers.sql`, `004-router-operations.sql`, `005-router-diagnostics.sql`, `006-router-operation-removals.sql` e `007-security-audit-detail.sql`. A migração `005-router-diagnostics.sql` adiciona as colunas opcionais `observed_model` e `observed_identity` em `routers`, preservando registros existentes. A migração `006-router-operation-removals.sql` amplia o `CHECK` de `router_operations.type` para aceitar `port_forward_remove` e `dmz_remove`, sem alterar nem apagar nenhuma operação já registrada. A migração `007-security-audit-detail.sql` adiciona a coluna anulável `detail` (`jsonb`) em `security_audit`, usada pelo registro de tentativas negadas (ver 3.3).
 - **Variáveis de ambiente** (ver [.env.example](../.env.example)):
   - `ROUTER_CREDENTIAL_KEY_FILE` (ou `ROUTER_CREDENTIAL_KEY`): chave AES-256 base64 de 32 bytes externa ao PostgreSQL e aos backups para cifrar credenciais em `router_credentials` (`ciphertext`, `secret_ref`, `key_version`). Não há fallback para `MFA_KEY`.
   - `ROUTER_MANAGEMENT_CIDRS`: lista separada por vírgula de CIDRs permitidos para `managementHost` (padrão vazio nega tudo, fail-closed; faixas especiais como loopback, link-local e multicast são sempre rejeitadas).
   - `ROUTER_CONNECT_TIMEOUT_MS`: tempo limite finito em milissegundos para conexão e sondagem (500 a 30000; padrão 5000).
+  - `ROUTER_RECONCILE_INTERVAL_SECONDS`: intervalo, em segundos, da reconciliação periódica de operações que ficaram `running` (10 a 3600; padrão 60). Ver 5.
   - `ROUTER_HTTPS_TRUST_PROFILES_FILE` / `ROUTER_HTTPS_TRUST_PROFILES`: perfis TLS nomeados com CA PEM (`caPem` / `caFile`) e/ou pin SHA-256 (`sha256Pins` no formato `SHA256:<base64>` sobre o certificado DER), `minVersion` (`TLSv1.2` ou `TLSv1.3`) e `serverName` opcional (proibido `rejectUnauthorized: false`; mesmo usando apenas pin, a validação de cadeia confiável permanece ativa).
     - **Uso de `serverName` como identidade TLS explícita**: quando informado no perfil, `serverName` é enviado como SNI para nomes DNS (omitido para IP literal por compatibilidade com `DEP0123`) e sobrepõe o `managementHost` na verificação de identidade/SAN do certificado (`tls.checkServerIdentity`). Caso um perfil com `serverName` compartilhado seja reutilizado em múltiplos equipamentos, qualquer roteador que apresente certificado válido para esse `serverName` satisfará a checagem de nome; recomenda-se emitir **CA própria + SAN com o IP de gerenciamento de cada roteador** ou configurar **pin SHA-256 individual por equipamento** quando um nome compartilhado for necessário.
   - `ROUTER_COMPANY_ROUTES`: mapa JSON `{ "<companyId>": { "routeId": "...", "cidrs": [...] } }` exigido quando duas empresas distintas utilizam o mesmo IP de gerenciamento em rotas separadas.
@@ -63,8 +64,14 @@ No **MikroTik RouterOS** (`RB750Gr3`, `7.24.7 (long-term)`), as três ações j�
 - O desfazer (`port_forward_remove`, `dmz_remove` e a leitura das regras ativas) foi homologado pelo painel no hEX real (ver 3.4). A restauração do estado anterior a partir de `previous_state` (que hoje guarda o retrato do que foi removido) continua não existindo como ação.
 - `conntrack_clear` pelo painel: depois das correções `e194aab` e `ecdfd19`, 4 de 5 execuções terminaram `confirmed`. A outra terminou `inconclusive` por tempo esgotado após o envio (`post_send_timeout`, 6,4 s no total). A causa não foi identificada: o padrão é o de uma única requisição à RB que não respondeu dentro do limite por chamada (`ROUTER_CONNECT_TIMEOUT_MS`, 5 s). Nas quatro execuções seguintes, a RB respondeu em 50–350 ms e nenhuma conexão do painel ficou presa. O resultado é seguro (nada é confirmado sem leitura), mas exige resolução por admin global.
 - A limpeza apaga as conexões uma a uma (`DELETE` por `.id`, ~150–350 ms cada na bancada), dentro do limite por chamada. Num roteador de cliente com milhares de conexões, isso não cabe no tempo da operação. Antes de liberar em produção, é preciso remover em lote ou dividir a limpeza.
-- Tentativas negadas (`403`/`404`) não geram linha em `security_audit`: hoje só aparecem nos logs de acesso.
-- A reconciliação roda apenas na inicialização do servidor. Uma operação cujo lock consultivo ficasse preso por uma sessão PostgreSQL "zumbi" continuaria `running` até o próximo reinício (risco teórico, não observado).
+
+Resolvido nesta etapa (antes listado como pendência):
+- **Tentativas negadas na auditoria**: toda negação de acesso de um usuário autenticado na API gera uma linha `access.denied` (`result = 'denied'`) em `security_audit`, com `actor`, IP, `request_id` e, em `detail`: método, rota (o padrão, sem valores; quando a negação acontece antes do roteamento, como no CSRF, o caminho com os números trocados por `:id`), status, motivo e os IDs de empresa, roteador, operação ou usuário envolvidos (`invalid` quando o valor enviado não é um ID válido). `target` recebe o roteador, senão a empresa, senão o usuário. Os motivos são:
+  - `forbidden`: `403` por perfil (leitor tentando executar, leitor global etc.);
+  - `csrf`: `403` por token CSRF inválido;
+  - `out_of_scope`: `404` de um usuário que não é admin global numa rota com ID (empresa ou equipamento de outra empresa, ID inexistente).
+  Ficam de fora o pedido de reautenticação (`REAUTH_REQUIRED`), `401` sem sessão, rota inexistente e `404` de admin global (que enxerga tudo). Repetições da mesma tentativa (mesmo usuário, método, rota, status, motivo e IDs) em 10 minutos atualizam a mesma linha (`detail.count` e `detail.lastAt`) em vez de criar outra. Falha ao gravar a auditoria é registrada no log e não muda a resposta. A retenção segue a da tabela (90 dias). Consulta: `GET /api/security-audit` (somente admin global, últimas 100 linhas).
+- **Operação presa `running`**: a sessão PostgreSQL que segura o lock consultivo da operação passa a ter `idle_session_timeout`, `idle_in_transaction_session_timeout` e `statement_timeout` (padrão: o maior entre 60 s e 8× o tempo da operação, hoje 120 s). Se o processo travar ou a conexão ficar "zumbi", o PostgreSQL encerra a sessão e libera o lock. A reconciliação também passa a rodar periodicamente (ver 5), então a operação deixa de ficar `running` até o próximo reinício: no pior caso, ela é reconciliada em cerca de 3 minutos (limite da sessão + intervalo). Os limites são restaurados antes de a conexão voltar ao pool.
 
 Por segurança operacional:
 - Nenhuma operação real de hardware é declarada como comprovada sem evidência de bancada e aceite pelo painel.
@@ -76,7 +83,7 @@ Por segurança operacional:
 **Ambiente**:
 - **Painel**: instância interna de testes (EasyPanel) com `NODE_ENV=production` e `ROUTER_MIKROTIK_NAT_BENCH_HOST` apontando para a bancada.
 - **Equipamento**: `RB750Gr3` ("hEX") com RouterOS `7.24.7 (long-term)`.
-  - WAN `ether2` = `192.168.99.38/24`, endereço recebido por DHCP.
+  - WAN `ether2` = `192.168.99.38/24`, recebido por DHCP com o IP reservado para a RB.
   - LAN `bridge1` = `10.10.10.0/24`.
   - NAT original: somente `masquerade` de `10.10.10.0/24`. Sem regras de filtro.
 - **Cadastro**: LAN `10.10.10.0/24`, WAN `ether2`, gerência `192.168.99.38:443` (HTTPS).
@@ -130,7 +137,7 @@ Por segurança operacional:
 
 **Observações para quem for operar**:
 - **Porta 443 do host em DMZ**: a exceção de gerência criada com a DMZ vale para toda TCP 443 que entra pela WAN (`in-interface=ether2`, sem `dst-address`). O host em DMZ não recebe a porta 443 vinda da internet.
-- **IP da WAN**: a WAN da bancada recebe IP por DHCP. Se o endereço mudar, o painel perde o acesso ao equipamento. Reserve o IP no servidor DHCP ou use IP fixo.
+- **IP da WAN**: a WAN da bancada recebe por DHCP um IP reservado. Em um roteador de cliente com WAN dinâmica sem reserva, uma troca de endereço faria o painel perder o acesso ao equipamento.
 - **Limpeza da bancada**: ao fim dos testes, as regras `corz-panel:` foram removidas na ordem DMZ → exceção de gerência → redirecionamento, e o NAT voltou a ter somente o `masquerade`.
 
 ## 4. Topologia de NAT, pré-requisitos e diferenças de resultado
@@ -166,7 +173,7 @@ Host interno (internalIp dentro de lanNetworks)
 
 ## 5. Reconciliação após reinício e resolução administrativa
 
-- Na inicialização, `reconcileInterrupted()` inspeciona linhas `running` usando `FOR UPDATE SKIP LOCKED` e o mesmo lock consultivo do PostgreSQL usado pelo executor. O lock distingue tentativas órfãs de operações ativas em outros processos. A reconciliação verifica o estado por leitura e preserva o bloqueio de tentativas inconclusivas.
+- Na inicialização e depois a cada `ROUTER_RECONCILE_INTERVAL_SECONDS` (padrão 60 s), `reconcileInterrupted()` inspeciona linhas `running` usando `FOR UPDATE SKIP LOCKED` e o mesmo lock consultivo do PostgreSQL usado pelo executor. O lock distingue tentativas órfãs de operações ativas em outros processos. A reconciliação verifica o estado por leitura e preserva o bloqueio de tentativas inconclusivas. Operações em andamento seguram o lock e são puladas. Rodadas não se sobrepõem: uma chamada durante uma rodada em andamento reaproveita essa rodada.
 - **Órfã sem `dispatched_at`** (qualquer tipo, inclusive `port_forward_remove` e `dmz_remove`): termina `failed` com o código `interrupted_before_send` e a mensagem "O servidor parou antes de enviar a alteração; nada foi aplicado no equipamento.". O `dispatched_at` é gravado e confirmado no banco antes de qualquer escrita no equipamento, então `NULL` prova que nada foi enviado: não há o que conferir (o equipamento nem é aberto), o equipamento não fica bloqueado e não é preciso resolução de administrador. O histórico mostra o rótulo "Interrompida antes do envio" e essa mensagem. O resumo da reconciliação conta essas linhas em `failed`.
 - As regras a seguir valem para órfãs **com** `dispatched_at`.
 - Tentativas órfãs de `conntrack_clear` tornam-se sempre `inconclusive`.
@@ -174,10 +181,10 @@ Host interno (internalIp dentro de lanNetworks)
 - Tentativas órfãs de `port_forward_remove` e `dmz_remove` seguem a mesma regra de leitura positiva, com a lógica inversa e só quando há `dispatched_at`: `confirmed` apenas se a leitura comprovar a **ausência** da regra exata (e, na DMZ, também das exceções de gerência do painel); regra ainda presente, leitura com dúvida ou com erro mantém `inconclusive`. Isso é seguro porque `dispatched_at` só é gravado depois de a leitura ter provado que a regra existia e antes do `DELETE`; logo, se ela não existe agora, o estado desejado foi alcançado e nada precisa ser reenviado. A reconciliação nunca chama `execute()` de novo e, com a configuração do equipamento alterada, a operação fica `inconclusive` sem sequer ler o equipamento.
 - Uma operação `inconclusive` exige verificação manual fora do painel e resolução por administrador global com autenticação recente (`POST /api/operations/:operationId/resolve` ou a rota com escopo `POST /api/companies/:companyId/routers/:routerId/operations/:operationId/resolve`, com `{ reason }`), preservando `status: 'inconclusive'` no histórico e liberando novas operações no equipamento.
 
-## 6. Passos operacionais: migrações 005 e 006, diagnóstico, testes, drift e rollback
+## 6. Passos operacionais: migrações 005, 006 e 007, diagnóstico, testes, drift e rollback
 
-1. **Migrações 005 e 006 e preparação**:
-   - Execute `npm run db:migrate` para aplicar `005-router-diagnostics.sql` (colunas anuláveis `observed_model` e `observed_identity`, preservando cadastros existentes e histórico) e `006-router-operation-removals.sql` (amplia o `CHECK` de tipos de operação para o desfazer, sem perda de dados).
+1. **Migrações 005, 006 e 007 e preparação**:
+   - Execute `npm run db:migrate` para aplicar `005-router-diagnostics.sql` (colunas anuláveis `observed_model` e `observed_identity`, preservando cadastros existentes e histórico) e `006-router-operation-removals.sql` (amplia o `CHECK` de tipos de operação para o desfazer, sem perda de dados) e `007-security-audit-detail.sql` (coluna anulável `detail` em `security_audit`).
    - Valide acesso na rede de gerenciamento, hora NTP do equipamento e backup da configuração atual fora do painel. Em ambiente isolado de desenvolvimento/teste, configure `ROUTER_MANAGEMENT_CIDRS`, `ROUTER_HTTPS_TRUST_PROFILES` (preferencialmente CA + SAN do IP ou pin individual) e, apenas quando autorizado para ensaio na bancada, `ROUTER_MIKROTIK_BENCH_HOST`. Nunca aponte variáveis de teste ao banco ou equipamento de produção.
 2. **Diagnóstico e testes automatizados**:
    - Execute `connection-test` pelo painel e confirme `connectionStatus: "valid"`, `observedModel: "RB750Gr3"`, `firmware: "7.24.7 (long-term)"`, `observedIdentity` e compatibilidade de `lanNetworks`/`wanTargets`.
@@ -194,4 +201,4 @@ Host interno (internalIp dentro de lanNetworks)
 5. **Rollback imediato**:
    - **No painel/serviço**: remova `ROUTER_MIKROTIK_BENCH_HOST`, `ROUTER_MIKROTIK_CONNTRACK_BENCH_HOST` e `ROUTER_MIKROTIK_NAT_BENCH_HOST` e reaplique a configuração para fechar as ações MikroTik. Caso exista operação `inconclusive`, confirme manualmente o estado real no roteador antes de registrar a resolução administrativa.
    - **No equipamento**: use o desfazer do painel ("Regras ativas no equipamento") ou, se ele não estiver disponível, restaure o estado anterior registrado (`previous_state` em DMZ) ou remova manualmente apenas as regras criadas com prefixo `corz-panel:` (`pf:v1`, `dmz:v1`, `dmz-mgmt-exclude:v1`), sempre nesta ordem: DMZ, exceção de gerência, redirecionamento. Confirme que o acesso de gerenciamento e as regras preexistentes permanecem intactos.
-   - **No banco de dados**: as migrações `005-router-diagnostics.sql` (colunas opcionais) e `006-router-operation-removals.sql` (`CHECK` mais amplo) são aditivas; reverter o código da aplicação continua compatível com o schema. Só não apague linhas `port_forward_remove` ou `dmz_remove` do histórico antes de voltar a um código que não conheça esses tipos, pois o `CHECK` ampliado permanece no banco.
+   - **No banco de dados**: as migrações `005-router-diagnostics.sql` (colunas opcionais) , `006-router-operation-removals.sql` (`CHECK` mais amplo) e `007-security-audit-detail.sql` (coluna opcional) são aditivas; reverter o código da aplicação continua compatível com o schema. Só não apague linhas `port_forward_remove` ou `dmz_remove` do histórico antes de voltar a um código que não conheça esses tipos, pois o `CHECK` ampliado permanece no banco.

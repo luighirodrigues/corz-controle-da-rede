@@ -21,7 +21,7 @@ export async function startServer({config=loadConfig(),dev=process.argv.includes
     options:config.databaseOptions,
     plaintextHost:config.databasePlaintextHost,
   }),db=openDatabase(postgres);
-  let resolver=null,sync=null,blocks=null,routerService=null,routerOperations=null,app=null,vite=null,server=null,interval=null,closing=null;
+  let resolver=null,sync=null,blocks=null,routerService=null,routerOperations=null,app=null,vite=null,server=null,interval=null,reconcileInterval=null,closing=null;
   try{
     // A reachable database without the current migrations must not accept requests.
     await assertSchemaCurrent(db);
@@ -38,9 +38,15 @@ export async function startServer({config=loadConfig(),dev=process.argv.includes
     server=app.listen(config.port,config.host);await new Promise((resolve,reject)=>{server.once('listening',resolve);server.once('error',reject);});
     const run=()=>sync.run().catch(()=>logger.error('Falha na sincronização. Consulte o estado no painel.'));
     run();interval=setInterval(run,config.syncIntervalSeconds*1000);interval.unref();
+    // Operação de roteador órfã (finalização falhou, sessão do lock encerrada pelo PostgreSQL)
+    // não espera o próximo reinício: a reconciliação também roda periodicamente.
+    const reconcile=()=>routerOperations.reconcileInterrupted().catch(()=>logger.error('Falha na reconciliação de operações de roteador.'));
+    reconcileInterval=setInterval(reconcile,(config.routerReconcileIntervalSeconds??60)*1000);reconcileInterval.unref();
     logger.info(`Painel Corz: ${config.appOrigin}`);
   }catch(error){
     if(interval)clearInterval(interval);
+    if(reconcileInterval)clearInterval(reconcileInterval);
+    await routerOperations?.close?.();
     resolver?.close();
     await sync?.close();
     await blocks?.close();
@@ -50,6 +56,7 @@ export async function startServer({config=loadConfig(),dev=process.argv.includes
   }
   const close=()=>{if(closing)return closing;closing=(async()=>{
     clearInterval(interval);
+    clearInterval(reconcileInterval);
     const stopped=new Promise((resolve,reject)=>server.close(error=>error?reject(error):resolve()));
     const force=setTimeout(()=>server.closeAllConnections(),5000);force.unref();
     try{await stopped;}finally{
@@ -57,7 +64,7 @@ export async function startServer({config=loadConfig(),dev=process.argv.includes
       // Period jobs are drained before the pool closes; the resolver aborts any
       // call still pending so the queues can settle.
       resolver.close();
-      await Promise.all([sync.close(),blocks.close()]);
+      await Promise.all([sync.close(),blocks.close(),routerOperations.close?.()]);
       await vite?.close();
       await db.close();
     }

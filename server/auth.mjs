@@ -186,7 +186,11 @@ export function createAuth({ db, config }) {
     requireStrong(req, _res, next) {
       return req.session && req.session.strongAt > Date.now() - 5 * 60000
         ? next()
-        : next(new HttpError(403, "Reautentique para continuar."));
+        : next(
+            Object.assign(new HttpError(403, "Reautentique para continuar."), {
+              code: "REAUTH_REQUIRED",
+            }),
+          );
     },
     async session(req) {
       const {

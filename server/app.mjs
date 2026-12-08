@@ -17,6 +17,7 @@ import { createRouterOperations } from "./routers/operations.mjs";
 import { installRouterOperationRoutes } from "./routers/operation-routes.mjs";
 import { randomUUID } from "node:crypto";
 import { validateHiddenDomains } from "./insights.mjs";
+import { createAccessDeniedAudit } from "./security-audit.mjs";
 
 export function createApp({
   config,
@@ -80,7 +81,10 @@ export function createApp({
       !safeEqual(req.get("x-csrf-token"), req.session.csrf)
     )
       return next(
-        new HttpError(403, "Sessão de formulário inválida. Atualize a página."),
+        Object.assign(
+          new HttpError(403, "Sessão de formulário inválida. Atualize a página."),
+          { code: "CSRF_INVALID" },
+        ),
       );
     next();
   });
@@ -216,6 +220,9 @@ export function createApp({
   api.use((_req, _res, next) =>
     next(new HttpError(404, "Rota não encontrada.")),
   );
+  // Tentativas negadas (403 e 404 fora do escopo) de usuários autenticados entram na
+  // auditoria de segurança antes de a resposta sair.
+  api.use(createAccessDeniedAudit({ db }).middleware);
   app.use((error, _req, res, _next) => {
     // Only the case-insensitive login index maps to the expected 409. Any other
     // constraint violation stays a generic 500 without database details.

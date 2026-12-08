@@ -253,6 +253,7 @@ export function loadConfig(env = process.env) {
     routerCredentialKey,
     routerManagementCidrs,
     routerConnectTimeoutMs: integer("ROUTER_CONNECT_TIMEOUT_MS", 5000, 500, 30000),
+    routerReconcileIntervalSeconds: integer("ROUTER_RECONCILE_INTERVAL_SECONDS", 60, 10, 3600),
     routerHttpsTrustProfiles,
     routerCompanyRoutes,
     routerMikrotikBenchHost,
