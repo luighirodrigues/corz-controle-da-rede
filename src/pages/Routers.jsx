@@ -1075,9 +1075,8 @@ function RouterWorkspace({
           {!rulesResource.error && rulesData?.available && rulesData.divergent > 0 ? (
             <p className="field-hint">
               {rulesData.divergent === 1
-                ? '1 regra com a marca do painel foi alterada ou duplicada fora do painel'
-                : `${rulesData.divergent} regras com a marca do painel foram alteradas ou duplicadas fora do painel`}
-              {' '}e, por segurança, não aparece nesta lista nem pode ser removida por aqui.
+                ? '1 regra com a marca do painel foi alterada ou duplicada fora do painel e, por segurança, não aparece nesta lista nem pode ser removida por aqui.'
+                : `${rulesData.divergent} regras com a marca do painel foram alteradas ou duplicadas fora do painel e, por segurança, não aparecem nesta lista nem podem ser removidas por aqui.`}
             </p>
           ) : null}
           {!rulesResource.error && rulesData?.available && rulesData.readAt ? (
