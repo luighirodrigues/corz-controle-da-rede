@@ -1103,6 +1103,11 @@ test("open wires B callbacks over real HTTPS, enforces action guards and close s
     timeoutMs: 2000,
   });
 
+  // O IP e a porta de gerência do alvo chegam às operações (a DMZ depende
+  // deles para manter a porta do painel fora da regra de DMZ).
+  assert.equal(capturedDeps.managementHost, "127.0.0.1");
+  assert.equal(capturedDeps.managementPort, srv.port);
+
   const state = await handle.readState({});
   assert.deepEqual(state.lanNetworks, ["192.168.88.0/24", "203.0.113.0/24"]);
 

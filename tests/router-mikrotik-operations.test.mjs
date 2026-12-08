@@ -3216,3 +3216,76 @@ test("cobertura extra: WAN IP exclusion scope, negadores/listas em dstnat/forwar
     assert.equal(hDmz.wasDispatched(), false);
   }
 });
+
+test("bancada: DMZ preserva a porta de gerência recebida do alvo mesmo sem filtro e sem gerência na topologia observada", async () => {
+  // Reproduz a RB de bancada: WAN por interface, nenhuma regra de filtro e a
+  // topologia observada sem dados de gerência. Só o alvo (IP e porta) informa
+  // qual porta precisa continuar chegando ao roteador.
+  const topology = {
+    lanNetworks: ["10.10.10.0/24"],
+    wanTargets: ["192.168.99.38", "bridge-lan", "ether2"],
+  };
+  const dmzReq = {
+    type: "dmz",
+    wan: "ether2",
+    lanNetworks: topology.lanNetworks,
+    wanTargets: topology.wanTargets,
+    parameters: { internalIp: "10.10.10.253", wan: "ether2" },
+  };
+
+  const sim = createSimulatedRouterOs({
+    natRules: [
+      { ".id": "*1", chain: "srcnat", action: "masquerade", "src-address": "10.10.10.0/24", disabled: "false", invalid: "false" },
+    ],
+    topology,
+  });
+  const h = createMikrotikOperations({
+    request: sim.request,
+    observeTopology: sim.observeTopology,
+    managementHost: "192.168.99.38",
+    managementPort: 443,
+  });
+  await h.readState(dmzReq);
+  const exec = await h.execute({ type: "dmz", wan: "ether2", parameters: dmzReq.parameters });
+  const ver = await h.verify({ type: "dmz", wan: "ether2", parameters: dmzReq.parameters, executeResult: exec });
+  assert.equal(ver.verified, true);
+
+  const exclIdx = sim.state.natRules.findIndex(
+    (r) =>
+      r.chain === "dstnat" &&
+      r.action === "accept" &&
+      r.protocol === "tcp" &&
+      r["dst-port"] === "443" &&
+      r["in-interface"] === "ether2",
+  );
+  const dmzIdx = sim.state.natRules.findIndex((r) => r[".id"] === exec.ruleId);
+  assert.ok(exclIdx >= 0, "a exceção da porta 443 precisa existir");
+  assert.ok(exclIdx < dmzIdx, "a exceção da porta 443 precisa vir antes da DMZ");
+
+  // Redirecionar a própria porta de gerência continua proibido.
+  const pfSim = createSimulatedRouterOs({ topology });
+  const pf = createMikrotikOperations({
+    request: pfSim.request,
+    observeTopology: pfSim.observeTopology,
+    managementHost: "192.168.99.38",
+    managementPort: 443,
+  });
+  const pfReq = {
+    type: "port_forward",
+    wan: "ether2",
+    lanNetworks: topology.lanNetworks,
+    wanTargets: topology.wanTargets,
+    parameters: { protocol: "tcp", externalPort: 443, internalIp: "10.10.10.253", internalPort: 443, wan: "ether2" },
+  };
+  await assert.rejects(
+    async () => {
+      await pf.readState(pfReq);
+      await pf.execute({ type: "port_forward", wan: "ether2", parameters: pfReq.parameters });
+    },
+    (err) => err.code === "RULE_CONFLICT" && err.preSend === true,
+  );
+  assert.equal(
+    pfSim.calls.some((c) => c.path?.startsWith("/ip/firewall/nat") && c.method !== "GET"),
+    false,
+  );
+});

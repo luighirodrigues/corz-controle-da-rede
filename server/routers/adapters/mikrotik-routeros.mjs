@@ -673,11 +673,15 @@ export function createMikrotikRouterOsAdapter({
     };
 
     const createOps = await resolveOperationsFactory(operationsFactory);
+    // O IP e a porta de gerência permitem que a DMZ preserve o acesso do painel
+    // (exceção da porta de gerência antes da regra de DMZ).
     const ops = await createOps({
       request: guardedRequest,
       observeTopology,
       signal: openSignal,
       timeoutMs,
+      managementHost: target?.host ?? null,
+      managementPort: target?.port ?? null,
     });
 
     if (
