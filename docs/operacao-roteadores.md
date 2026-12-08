@@ -57,12 +57,49 @@ No **MikroTik RouterOS 7.24.x (`mikrotik:https`)**:
 No **Huawei eKit AR280** (`V600R025C10SPC200B833`), o levantamento inicial registrou apenas viabilidade de consultas via SSH/MDCLI (ver [RESUMO.md](../RESUMO.md)). **Ainda não foram comprovados em bancada física**:
 - Se o canal SSH `exec` com `"display version"` responde diretamente no AR280 ou se o equipamento exige sessão `shell` interativa no MDCLI;
 - O esquema JSON exato retornado pelo AR280 `V600R025C10SPC200B833` e o comando real para descoberta automática de interfaces/sub-redes `lanNetworks` e `wanTargets`;
-- Comandos de escrita, persistência pós-reinício e reversão para `conntrack_clear`, `port_forward` e `dmz` no Huawei AR280 e no fluxo completo pelo painel do MikroTik RouterOS.
+- Comandos de escrita, persistência pós-reinício e reversão para `conntrack_clear`, `port_forward` e `dmz` no Huawei AR280.
+
+No **MikroTik RouterOS** (`RB750Gr3`, `7.24.7 (long-term)`), as três ações já foram homologadas pelo painel em bancada (ver 3.4). Ainda faltam:
+- Desfazer pelo painel: não existe ação para remover redirecionamento ou DMZ, e a restauração de `previous_state` não foi exercitada. Na bancada, a limpeza foi manual (regras `corz-panel:` removidas pela API REST).
+- Isolamento RBAC entre empresas e reconciliação após queda do servidor no meio de uma operação, ambos ainda sem teste no equipamento real.
 
 Por segurança operacional:
 - Nenhuma operação real de hardware é declarada como comprovada sem evidência de bancada e aceite pelo painel.
 - `supportedActions()` inicia com `[]` em produção. Para homologar pelo painel em uma instância interna de testes, use a liberação temporária de conntrack ou de NAT.
 - A publicação permanente de cada ação em `availableActions` exige homologação completa em equipamento de bancada e atualização explícita da matriz de versões aprovadas.
+
+### 3.4 Evidência de aceite pelo painel: MikroTik hEX RB750Gr3 (08/12/2026)
+
+**Ambiente**:
+- **Painel**: instância interna de testes (EasyPanel) com `NODE_ENV=production` e `ROUTER_MIKROTIK_NAT_BENCH_HOST` apontando para a bancada.
+- **Equipamento**: `RB750Gr3` ("hEX") com RouterOS `7.24.7 (long-term)`.
+  - WAN `ether2` = `192.168.99.38/24`, endereço recebido por DHCP.
+  - LAN `bridge1` = `10.10.10.0/24`.
+  - NAT original: somente `masquerade` de `10.10.10.0/24`. Sem regras de filtro.
+- **Cadastro**: LAN `10.10.10.0/24`, WAN `ether2`, gerência `192.168.99.38:443` (HTTPS).
+- **Host interno**: `10.10.10.253`, com ouvintes TCP 8080 e UDP 9000.
+- **Origem dos testes de tráfego**: um computador fora da LAN, acessando pela WAN.
+
+| Teste pelo painel | Resultado |
+|---|---|
+| `conntrack_clear` | `confirmed` |
+| `port_forward` TCP 18080 → `10.10.10.253:8080` | `confirmed`; tráfego externo chega ao host |
+| `port_forward` UDP 19000 → `10.10.10.253:9000` | `confirmed`; tráfego externo chega ao host |
+| `dmz` → `10.10.10.253` | `confirmed`; TCP 8080 e UDP 9000 chegam ao host; **Testar conexão** continua `valid` com a DMZ ativa |
+| Redirecionamento + DMZ juntos | Ordem no equipamento: `pf`, `dmz-mgmt-exclude` (TCP 443), `dmz`. A leitura do painel informa `dmzPrecedence: specific_first`; a porta 18080 segue o redirecionamento e as demais seguem a DMZ |
+| Reinício do equipamento com as regras ativas | NAT idêntico após o boot (mesmos `.id` e ordem); tráfego e **Testar conexão** continuam OK; o painel reconhece o redirecionamento como `managed` e a DMZ sem conflito |
+| `port_forward` na porta de gerência (443) | Recusado antes do envio (`RULE_CONFLICT`). Comprovado apenas por teste automatizado, não no equipamento |
+
+**Falha encontrada e corrigida durante a homologação**:
+- **Sintoma**: a primeira DMZ pelo painel não criou a exceção da porta de gerência e passou a encaminhar também a TCP 443 para o host interno. O painel perdeu o acesso ao roteador e a operação ficou `inconclusive`.
+- **Causa**: `adapter.open()` não repassava `managementHost`/`managementPort` do alvo às operações. Sem regras de filtro que expusessem a gerência, nada indicava a porta a proteger.
+- **Correção**: commit `c57d5d4`, coberto por testes no adaptador e nas operações.
+- **Recuperação**: regras `corz-panel:` removidas por SSH a partir da LAN; operação resolvida por administrador global.
+
+**Observações para quem for operar**:
+- **Porta 443 do host em DMZ**: a exceção de gerência criada com a DMZ vale para toda TCP 443 que entra pela WAN (`in-interface=ether2`, sem `dst-address`). O host em DMZ não recebe a porta 443 vinda da internet.
+- **IP da WAN**: a WAN da bancada recebe IP por DHCP. Se o endereço mudar, o painel perde o acesso ao equipamento. Reserve o IP no servidor DHCP ou use IP fixo.
+- **Limpeza da bancada**: ao fim dos testes, as regras `corz-panel:` foram removidas na ordem DMZ → exceção de gerência → redirecionamento, e o NAT voltou a ter somente o `masquerade`.
 
 ## 4. Topologia de NAT, pré-requisitos e diferenças de resultado
 
