@@ -7,6 +7,7 @@ import {
   NAT_OPERATION_TYPES,
   REMOVAL_OPERATION_TYPES,
   buildConfirmedResult,
+  buildInterruptedBeforeSendResult,
   canonicalJsonEqual,
   ipInAnyCidr,
   mapSanitizedError,
@@ -1148,7 +1149,7 @@ export function createRouterOperations({
   }
 
   async function reconcileInterrupted() {
-    const summary = { checked: 0, confirmed: 0, inconclusive: 0 };
+    const summary = { checked: 0, confirmed: 0, failed: 0, inconclusive: 0 };
     const seenIds = new Set();
 
     while (true) {
@@ -1214,6 +1215,16 @@ export function createRouterOperations({
               "Operação interrompida antes da confirmação; resolução administrativa necessária.",
             reconciled: true,
           };
+
+          // dispatched_at é gravado (e confirmado no banco) ANTES de qualquer escrita no
+          // equipamento: NULL prova que nada foi enviado. Uma órfã sem o marco não deixou
+          // rastro no roteador, então não há o que conferir nem motivo para bloquear o
+          // equipamento até uma resolução de administrador: termina como falha, para todos
+          // os tipos (inclusive port_forward_remove e dmz_remove).
+          if (!op.dispatched_at) {
+            finalStatus = "failed";
+            finalResult = buildInterruptedBeforeSendResult();
+          }
 
           // Never treat current conntrack state as ex-post proof, never re-send execute(),
           // and never auto-confirm without durable dispatched_at or matching config_version.
@@ -1299,6 +1310,7 @@ export function createRouterOperations({
           if (saved) {
             summary.checked++;
             if (saved.status === "confirmed") summary.confirmed++;
+            else if (saved.status === "failed") summary.failed++;
             else summary.inconclusive++;
           }
 

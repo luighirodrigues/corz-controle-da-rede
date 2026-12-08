@@ -22,6 +22,7 @@ import {
   isReauthError,
   newIdempotencyKey,
   number,
+  operationResultCodeLabel,
   operationStatusMeta,
   operationTypeLabel,
 } from '../api';
@@ -152,6 +153,15 @@ function safeResultSummary(result) {
   if (!result) return '';
   if (typeof result === 'string') return result;
   return result.summary || result.message || result.error || '';
+}
+
+// Mensagem do resultado precedida do rótulo do código, quando ele for conhecido
+// (ex.: "Interrompida antes do envio — O servidor parou antes de enviar a alteração…").
+function resultDetail(result) {
+  const summary = safeResultSummary(result);
+  const label = result && typeof result === 'object' ? operationResultCodeLabel(result.code) : null;
+  if (!label) return summary;
+  return summary ? `${label} — ${summary}` : label;
 }
 
 function RouterFormModal({ company, router, currentUser, onClose, onSaved }) {
@@ -946,8 +956,8 @@ function RouterWorkspace({
                   {operationTypeLabel(lastOperation.type)} —{' '}
                   {operationStatusMeta(lastOperation.status).label}
                 </strong>
-                {safeResultSummary(lastOperation.result) ? (
-                  <span>{safeResultSummary(lastOperation.result)}</span>
+                {resultDetail(lastOperation.result) ? (
+                  <span>{resultDetail(lastOperation.result)}</span>
                 ) : null}
               </div>
             </div>
@@ -1119,7 +1129,7 @@ function RouterWorkspace({
                   <tbody>
                     {opsItems.map((op) => {
                       const statusMeta = operationStatusMeta(op.status);
-                      const summary = safeResultSummary(op.result);
+                      const summary = resultDetail(op.result);
                       return (
                         <tr key={op.id}>
                           <td className="date-cell">{dateTime(op.createdAt)}</td>

@@ -550,6 +550,18 @@ export function mapSanitizedError(error, fallbackCode = "connection_error") {
   };
 }
 
+// Resultado de uma operação órfã (servidor caiu com a linha `running`) que ainda não tinha
+// `dispatched_at`: o marco é gravado antes de qualquer escrita no equipamento, então nada foi
+// enviado. É falha definitiva, não inconclusão, e não bloqueia o equipamento.
+export function buildInterruptedBeforeSendResult() {
+  return {
+    ok: false,
+    code: "interrupted_before_send",
+    message: "O servidor parou antes de enviar a alteração; nada foi aplicado no equipamento.",
+    reconciled: true,
+  };
+}
+
 export function buildConfirmedResult({ type, parameters, wan, executeResult, previousDmz, reconciled = false }) {
   const messages = {
     conntrack_clear: "Tabela de conexões limpa; novas conexões podem surgir imediatamente.",

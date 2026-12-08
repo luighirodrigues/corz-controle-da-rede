@@ -130,6 +130,19 @@ export function operationStatusMeta(status) {
   return OPERATION_STATUSES[status] ?? { label: status || 'Desconhecido', tone: 'neutral' };
 }
 
+// Rótulo curto do código do resultado, mostrado antes da mensagem no histórico de operações.
+const OPERATION_RESULT_CODES = {
+  interrupted_before_send: 'Interrompida antes do envio',
+  interrupted: 'Interrompida',
+  verification_failed: 'Verificação não confirmou',
+  post_send_timeout: 'Tempo esgotado após o envio',
+  post_send_error: 'Falha após o envio',
+};
+
+export function operationResultCodeLabel(code) {
+  return OPERATION_RESULT_CODES[code] ?? null;
+}
+
 export function newIdempotencyKey() {
   if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
   return `${Date.now().toString(16)}-${Math.random().toString(16).slice(2)}-${Math.random().toString(16).slice(2)}`;

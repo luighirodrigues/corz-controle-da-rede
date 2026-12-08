@@ -1354,12 +1354,12 @@ test("concurrency, beforeRouterUpdate 409 lock, and reconcileInterrupted skips l
   );
 
   // Seed orphaned 'running' operations on routerB (simulating crashed worker processes):
-  // 1) orphaned conntrack_clear -> must become inconclusive (even if conntrack is 0!)
+  // 1) orphaned conntrack_clear (já enviada: dispatched_at) -> must become inconclusive (even if conntrack is 0!)
   const {
     rows: [orphanClear],
   } = await db.query(
-    `INSERT INTO router_operations(company_id,router_id,user_id,config_version,type,parameters,idempotency_key,status)
-     VALUES($1,$2,$3,1,'conntrack_clear','{}'::jsonb,'orphan-clear','running') RETURNING id`,
+    `INSERT INTO router_operations(company_id,router_id,user_id,config_version,type,parameters,idempotency_key,status,dispatched_at)
+     VALUES($1,$2,$3,1,'conntrack_clear','{}'::jsonb,'orphan-clear','running',now()) RETURNING id`,
     [compA.id, routerB.id, opA.user.id],
   );
   // Temporarily allow a second running row? No, partial index allows 1 running per router; test one per router or sequentially.
@@ -2182,7 +2182,7 @@ test("reconcileInterrupted for removals: confirms only proven absence and keeps 
   // 1) Ausência comprovada por leitura positiva => confirmed.
   useVerify(() => ({ verified: true }));
   const absentPf = await seedRunning("port_forward_remove", PF_PARAMS, "rec-pf");
-  assert.deepEqual(await reconcile(), { checked: 1, confirmed: 1, inconclusive: 0 });
+  assert.deepEqual(await reconcile(), { checked: 1, confirmed: 1, failed: 0, inconclusive: 0 });
   const confirmedRow = await rowOf(absentPf);
   assert.equal(confirmedRow.status, "confirmed");
   assert.equal(confirmedRow.result.reconciled, true);
@@ -2192,13 +2192,13 @@ test("reconcileInterrupted for removals: confirms only proven absence and keeps 
 
   // 2) DMZ idem.
   const absentDmz = await seedRunning("dmz_remove", DMZ_PARAMS, "rec-dmz");
-  assert.deepEqual(await reconcile(), { checked: 1, confirmed: 1, inconclusive: 0 });
+  assert.deepEqual(await reconcile(), { checked: 1, confirmed: 1, failed: 0, inconclusive: 0 });
   assert.equal((await rowOf(absentDmz)).status, "confirmed");
 
   // 3) Regra ainda presente (ou DMZ sem a exceção removida) => inconclusive.
   useVerify(() => ({ verified: false }));
   const stillThere = await seedRunning("port_forward_remove", PF_PARAMS, "rec-presente");
-  assert.deepEqual(await reconcile(), { checked: 1, confirmed: 0, inconclusive: 1 });
+  assert.deepEqual(await reconcile(), { checked: 1, confirmed: 0, failed: 0, inconclusive: 1 });
   assert.equal((await rowOf(stillThere)).status, "inconclusive");
   await resolve(stillThere);
 
@@ -2207,22 +2207,24 @@ test("reconcileInterrupted for removals: confirms only proven absence and keeps 
     throw new Error("password=segredo-bruto");
   });
   const unreadable = await seedRunning("dmz_remove", DMZ_PARAMS, "rec-erro");
-  assert.deepEqual(await reconcile(), { checked: 1, confirmed: 0, inconclusive: 1 });
+  assert.deepEqual(await reconcile(), { checked: 1, confirmed: 0, failed: 0, inconclusive: 1 });
   const unreadableRow = await rowOf(unreadable);
   assert.equal(unreadableRow.status, "inconclusive");
   assert.equal(JSON.stringify(unreadableRow.result).includes("segredo-bruto"), false);
   await resolve(unreadable);
 
-  // 5) Sem marco durável de envio, nem se tenta ler: inconclusive.
+  // 5) Sem marco durável de envio nada foi enviado: nem se tenta ler, a operação falha sem
+  // bloquear o equipamento (em vez de ficar inconclusiva à espera de resolução de administrador).
   const verifiesBefore = verifyCalls.length;
   useVerify(() => ({ verified: true }));
   const neverSent = await seedRunning("port_forward_remove", PF_PARAMS, "rec-sem-envio", {
     dispatched: false,
   });
-  assert.deepEqual(await reconcile(), { checked: 1, confirmed: 0, inconclusive: 1 });
-  assert.equal((await rowOf(neverSent)).status, "inconclusive");
+  assert.deepEqual(await reconcile(), { checked: 1, confirmed: 0, failed: 1, inconclusive: 0 });
+  const neverSentRow = await rowOf(neverSent);
+  assert.equal(neverSentRow.status, "failed");
+  assert.equal(neverSentRow.result.code, "interrupted_before_send");
   assert.equal(verifyCalls.length, verifiesBefore);
-  await resolve(neverSent);
 
   // 6) Configuração do equipamento mudou depois da operação: não confirma por leitura.
   await db.query(
@@ -2230,7 +2232,120 @@ test("reconcileInterrupted for removals: confirms only proven absence and keeps 
     [router.id],
   );
   const changedConfig = await seedRunning("dmz_remove", DMZ_PARAMS, "rec-config");
-  assert.deepEqual(await reconcile(), { checked: 1, confirmed: 0, inconclusive: 1 });
+  assert.deepEqual(await reconcile(), { checked: 1, confirmed: 0, failed: 0, inconclusive: 1 });
   assert.equal((await rowOf(changedConfig)).status, "inconclusive");
   assert.equal(verifyCalls.length, verifiesBefore);
+});
+
+test("reconcileInterrupted: órfã sem dispatched_at falha como interrupted_before_send, não bloqueia o roteador e nem abre o equipamento; com dispatched_at segue as regras antigas", async (t) => {
+  const { db, company, router, operator, routerService } = await setupRemovalFixture(t);
+  const url = opsPath(company.id, router.id);
+  const reconcile = () =>
+    createRouterOperations({ db, routerService, operationTimeoutMs: 2000 }).reconcileInterrupted();
+  const seedRunning = async (type, parameters, key, { dispatched }) => {
+    const {
+      rows: [row],
+    } = await db.query(
+      `INSERT INTO router_operations(company_id,router_id,user_id,config_version,type,parameters,idempotency_key,status,dispatched_at)
+       VALUES($1,$2,$3,1,$4,$5::jsonb,$6,'running',${dispatched ? "now()" : "NULL"}) RETURNING id`,
+      [company.id, router.id, operator.user.id, type, JSON.stringify(parameters), key],
+    );
+    return row.id;
+  };
+  const rowOf = async (id) =>
+    (
+      await db.query(
+        "SELECT status, result, finished_at, resolved_at, dispatched_at FROM router_operations WHERE id=$1",
+        [id],
+      )
+    ).rows[0];
+
+  // Qualquer leitura do equipamento seria um erro: sem dispatched_at não há o que conferir.
+  let opened = 0;
+  routerService.setOpenTarget(async () => {
+    opened += 1;
+    throw new Error("a reconciliação não deve abrir o equipamento");
+  });
+
+  const cases = [
+    ["conntrack_clear", {}],
+    ["port_forward", { protocol: "tcp", externalPort: 9000, internalIp: "192.168.112.15", internalPort: 9000 }],
+    ["dmz", { internalIp: "192.168.112.55" }],
+    ["port_forward_remove", PF_PARAMS],
+    ["dmz_remove", DMZ_PARAMS],
+  ];
+  for (const [type, parameters] of cases) {
+    const id = await seedRunning(type, parameters, `antes-${type}`, { dispatched: false });
+    assert.deepEqual(
+      await reconcile(),
+      { checked: 1, confirmed: 0, failed: 1, inconclusive: 0 },
+      type,
+    );
+    const row = await rowOf(id);
+    assert.equal(row.status, "failed", type);
+    assert.deepEqual(
+      row.result,
+      {
+        ok: false,
+        code: "interrupted_before_send",
+        message: "O servidor parou antes de enviar a alteração; nada foi aplicado no equipamento.",
+        reconciled: true,
+      },
+      type,
+    );
+    assert.ok(row.finished_at, type);
+    assert.equal(row.resolved_at, null, type);
+    assert.equal(row.dispatched_at, null, type);
+    // A linha seguinte do mesmo roteador só entra no loop porque a anterior não bloqueia.
+  }
+  assert.equal(opened, 0);
+
+  // O roteador continua livre: uma operação normal passa (não há 409 por pendência).
+  routerService.setOpenTarget(null);
+  const next = await operator.request(url, {
+    type: "conntrack_clear",
+    parameters: {},
+    idempotencyKey: "depois-da-orfa",
+  });
+  assert.equal(next.status, 201);
+  assert.equal(next.data.status, "confirmed");
+
+  // O histórico expõe o código e a mensagem para a tela.
+  const history = await operator.request(`${url}?limit=20`);
+  const interrupted = history.data.items.filter((item) => item.result?.code === "interrupted_before_send");
+  assert.equal(interrupted.length, cases.length);
+  assert.ok(interrupted.every((item) => item.status === "failed" && item.resolution === null));
+
+  // Com dispatched_at nada muda: conntrack_clear é sempre inconclusiva (e bloqueia até resolver)...
+  const clearSent = await seedRunning("conntrack_clear", {}, "depois-conntrack", { dispatched: true });
+  assert.deepEqual(await reconcile(), { checked: 1, confirmed: 0, failed: 0, inconclusive: 1 });
+  const clearRow = await rowOf(clearSent);
+  assert.equal(clearRow.status, "inconclusive");
+  assert.equal(clearRow.result.code, "interrupted");
+  const blocked = await operator.request(url, {
+    type: "conntrack_clear",
+    parameters: {},
+    idempotencyKey: "bloqueada",
+  });
+  assert.equal(blocked.status, 409);
+  await db.query(
+    "UPDATE router_operations SET resolved_at=now(), resolved_by=$1, resolution_reason='conferido' WHERE id=$2",
+    [operator.user.id, clearSent],
+  );
+
+  // ...e a remoção com dispatched_at ainda pode confirmar por leitura positiva.
+  routerService.setOpenTarget(async () => ({
+    async execute() {
+      throw new Error("reconcileInterrupted nunca reenvia execute");
+    },
+    async verify() {
+      return { verified: true };
+    },
+    async close() {},
+  }));
+  const removalSent = await seedRunning("port_forward_remove", PF_PARAMS, "depois-remocao", {
+    dispatched: true,
+  });
+  assert.deepEqual(await reconcile(), { checked: 1, confirmed: 1, failed: 0, inconclusive: 0 });
+  assert.equal((await rowOf(removalSent)).status, "confirmed");
 });

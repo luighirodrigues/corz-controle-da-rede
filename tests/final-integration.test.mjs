@@ -732,8 +732,8 @@ test("reactivation revalidates managementHost CIDR, SSH read error is typed Erro
   const {
     rows: [orphan],
   } = await db.query(
-    `INSERT INTO router_operations(company_id,router_id,user_id,config_version,type,parameters,idempotency_key,status)
-     VALUES(1,$1,$2,1,'conntrack_clear','{}'::jsonb,'boot-orphan','running') RETURNING id`,
+    `INSERT INTO router_operations(company_id,router_id,user_id,config_version,type,parameters,idempotency_key,status,dispatched_at)
+     VALUES(1,$1,$2,1,'conntrack_clear','{}'::jsonb,'boot-orphan','running',now()) RETURNING id`,
     [created.id, user.id],
   );
 

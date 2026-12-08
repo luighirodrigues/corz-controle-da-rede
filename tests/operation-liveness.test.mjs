@@ -350,7 +350,7 @@ test("two instances on same schema: startup reconcileInterrupted respects live o
     RETURNING id`,
     [company.id, routerOrphanPf.id, operator.id],
   );
-  // 2) pre-dispatch port_forward (dispatched_at IS NULL) -> must NOT auto-confirm, must stay inconclusive
+  // 2) pre-dispatch port_forward (dispatched_at IS NULL) -> must NOT auto-confirm; nothing was sent, so it fails without blocking
   const {
     rows: [orphanPre],
   } = await dbA.query(
@@ -421,7 +421,8 @@ test("two instances on same schema: startup reconcileInterrupted respects live o
     const rec = await opsB.reconcileInterrupted();
     assert.equal(rec.checked, 2);
     assert.equal(rec.confirmed, 1);
-    assert.equal(rec.inconclusive, 1);
+    assert.equal(rec.failed, 1);
+    assert.equal(rec.inconclusive, 0);
 
     // Instance B NEVER touched routerLive and NEVER re-sent execute() on any orphan
     assert.equal(
@@ -455,8 +456,9 @@ test("two instances on same schema: startup reconcileInterrupted respects live o
     assert.equal(pfAfter.status, "confirmed");
     const {
       rows: [preAfter],
-    } = await dbB.query("SELECT status FROM router_operations WHERE id=$1", [orphanPre.id]);
-    assert.equal(preAfter.status, "inconclusive");
+    } = await dbB.query("SELECT status, result FROM router_operations WHERE id=$1", [orphanPre.id]);
+    assert.equal(preAfter.status, "failed");
+    assert.equal(preAfter.result.code, "interrupted_before_send");
   } finally {
     releaseLiveOp();
   }

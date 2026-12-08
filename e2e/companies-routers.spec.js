@@ -1158,3 +1158,46 @@ test('operação em execução ou inconclusiva pendente desabilita os botões de
   expect(mock.state.operationPayloads).toHaveLength(0);
   expect(consoleWatch.unexpected()).toEqual([]);
 });
+
+test('histórico mostra o rótulo e a mensagem da operação interrompida antes do envio, sem bloquear nem pedir resolução', async ({ page }) => {
+  const mock = createMockServer({
+    operationsByRouter: {
+      10: [
+        {
+          id: 400,
+          companyId: 1,
+          routerId: 10,
+          userId: 1,
+          configVersion: 1,
+          type: 'port_forward',
+          parameters: { protocol: 'tcp', externalPort: 8443, internalIp: '192.168.10.25', internalPort: 443, wan: 'GE0/0/1' },
+          status: 'failed',
+          createdAt: '2026-12-08T11:00:00.000Z',
+          finishedAt: '2026-12-08T11:00:05.000Z',
+          result: {
+            ok: false,
+            code: 'interrupted_before_send',
+            message: 'O servidor parou antes de enviar a alteração; nada foi aplicado no equipamento.',
+            reconciled: true,
+          },
+          resolution: null,
+        },
+      ],
+      11: [],
+      20: [],
+    },
+  });
+  await mock.install(page);
+
+  await page.goto('/#routers');
+  await page.getByLabel('Empresa', { exact: true }).selectOption('1');
+  await page.locator('.router-card', { hasText: 'AR280 Matriz' }).click();
+
+  await expect(page.getByText('Falhou', { exact: true })).toBeVisible();
+  await expect(
+    page.getByText(/Interrompida antes do envio — O servidor parou antes de enviar a alteração; nada foi aplicado no equipamento\./),
+  ).toBeVisible();
+  // Falha definitiva: não há resolução pendente nem aviso de bloqueio.
+  await expect(page.getByRole('button', { name: 'Resolver', exact: true })).toHaveCount(0);
+  await expect(page.getByText(/Novas execuções ficam bloqueadas/)).toHaveCount(0);
+});
