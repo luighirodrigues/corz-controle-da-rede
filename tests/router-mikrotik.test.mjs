@@ -13,6 +13,7 @@ import {
   createMikrotikRouterOsAdapter,
 } from "../server/routers/adapters/mikrotik-routeros.mjs";
 import { createMikrotikRestClient } from "../server/routers/adapters/mikrotik-rest-client.mjs";
+import { createAdapterRegistry } from "../server/routers/adapters/index.mjs";
 
 // --- Pure Node.js X.509 v3 DER/PEM test certificate generator (no openssl binary required) ---
 
@@ -828,6 +829,74 @@ test("supportedActions stays closed by default and unlocks only exact bench cand
 });
 
 // --- 4. open(): Reprobe Drift, Action Guard, Close, and Operations Callbacks ---
+
+test("the production bench opt-in allows only conntrack on the exact host and firmware", async () => {
+  const host = "192.168.112.2";
+  const model = "RB750Gr3";
+  const firmware = "7.24.7 (long-term)";
+  const executed = [];
+  const registry = createAdapterRegistry({
+    config: {
+      nodeEnv: "production",
+      routerMikrotikConntrackBenchHost: host,
+      routerMikrotikBenchHost: host,
+    },
+    mikrotikAdapterFactory: (options) => createMikrotikRouterOsAdapter({
+      ...options,
+      requestFactory: makeMockRequestFactory(makeStandardFixtures()),
+      operationsFactory: () => ({
+        readState: async () => ({}),
+        execute: async ({ type }) => executed.push(type),
+        verify: async () => ({ verified: true }),
+      }),
+    }),
+  });
+  const adapter = registry.resolve({ brand: "mikrotik", model, transport: "https" });
+  const diagnosis = {
+    managementHost: host,
+    model,
+    observedModel: model,
+    firmware,
+    observedState: { lanNetworks: ["192.168.88.0/24"], wanTargets: ["ether1"] },
+  };
+  assert.deepEqual(adapter.supportedActions(diagnosis), ["conntrack_clear"]);
+  assert.deepEqual(adapter.supportedActions({ ...diagnosis, managementHost: "192.168.112.3" }), []);
+  assert.deepEqual(adapter.supportedActions({ ...diagnosis, observedModel: "RB760iGS" }), []);
+  assert.deepEqual(adapter.supportedActions({ ...diagnosis, firmware: "7.24.8 (long-term)" }), []);
+  assert.deepEqual(adapter.supportedActions({ ...diagnosis, firmware: "7.24.7 (stable)" }), []);
+  assert.deepEqual(
+    adapter.supportedActions({
+      managementHost: host,
+      model,
+      observedModel: model,
+      firmware,
+      connectionStatus: "valid",
+      availableActions: ["conntrack_clear", "port_forward", "dmz"],
+    }),
+    ["conntrack_clear"],
+  );
+
+  const handle = await adapter.open({
+    target: { host, model, port: 443 },
+    expectedProfile: { model, firmware },
+    credentials: { username: "u", password: "p" },
+    trust: { httpsTrustProfile: { caPem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----" } },
+  });
+  for (const type of ["port_forward", "dmz"]) {
+    await assert.rejects(
+      () => handle.readState({ type }),
+      (err) => err.code === "PRECONDITION_FAILED" && err.preSend === true,
+    );
+    await assert.rejects(
+      () => handle.execute({ type }),
+      (err) => err.code === "PRECONDITION_FAILED" && err.preSend === true,
+    );
+  }
+  await handle.readState({ type: "conntrack_clear" });
+  await handle.execute({ type: "conntrack_clear" });
+  assert.deepEqual(executed, ["conntrack_clear"]);
+  await handle.close();
+});
 
 test("open reprobes before handle, rejects observed profile drift with ROUTER_PROFILE_CHANGED, and distinguishes probe failures", async () => {
   const trust = { httpsTrustProfile: { caPem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----" } };

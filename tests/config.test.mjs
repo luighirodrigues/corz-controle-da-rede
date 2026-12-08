@@ -191,3 +191,28 @@ test('config validates ROUTER_MIKROTIK_BENCH_HOST only for development/test with
   });
   assert.equal(testV6Cfg.routerMikrotikBenchHost, 'fd00:20::2');
 });
+
+test('config allows a single conntrack bench host with production settings', async () => {
+  const { loadConfig } = await import('../server/config.mjs');
+  const production = {
+    ...base,
+    NODE_ENV: 'production',
+    APP_ORIGIN: 'https://corz.interno.example',
+    COOKIE_SECURE: 'true',
+    RESOLVER_URL: 'https://resolver.interno.example',
+    SETUP_TOKEN: undefined,
+    ROUTER_MANAGEMENT_CIDRS: '192.168.112.0/24',
+  };
+  assert.equal(loadConfig(production).routerMikrotikConntrackBenchHost, null);
+  assert.equal(
+    loadConfig({ ...production, ROUTER_MIKROTIK_CONNTRACK_BENCH_HOST: '192.168.112.2' })
+      .routerMikrotikConntrackBenchHost,
+    '192.168.112.2',
+  );
+  for (const invalid of ['192.168.113.2', '192.168.112.0/24', 'router.local', '127.0.0.1']) {
+    assert.throws(
+      () => loadConfig({ ...production, ROUTER_MIKROTIK_CONNTRACK_BENCH_HOST: invalid }),
+      /ROUTER_MIKROTIK_CONNTRACK_BENCH_HOST/,
+    );
+  }
+});

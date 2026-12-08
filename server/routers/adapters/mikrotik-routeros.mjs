@@ -385,22 +385,24 @@ async function resolveOperationsFactory(injectedFactory) {
 
 export function createMikrotikRouterOsAdapter({
   benchHost = null,
+  conntrackBenchHost = null,
   requestFactory = null,
   operationsFactory = null,
   connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
 } = {}) {
   const canonicalBenchHost = canonicalIpOrNull(benchHost);
+  const canonicalConntrackBenchHost = canonicalIpOrNull(conntrackBenchHost);
   const clientFactory =
     typeof requestFactory === "function"
       ? requestFactory
       : (opts) => createMikrotikRestClient(opts);
 
   function supportedActions(context) {
-    if (!canonicalBenchHost || !context || typeof context !== "object") {
+    if (!context || typeof context !== "object") {
       return [];
     }
     const mgmtHost = canonicalIpOrNull(context.managementHost);
-    if (!mgmtHost || mgmtHost !== canonicalBenchHost) {
+    if (!mgmtHost || (mgmtHost !== canonicalBenchHost && mgmtHost !== canonicalConntrackBenchHost)) {
       return [];
     }
     const registeredModel = sanitizeShortToken(context.model);
@@ -416,8 +418,9 @@ export function createMikrotikRouterOsAdapter({
       return [];
     }
 
+    const conntrackOnly = mgmtHost === canonicalConntrackBenchHost;
     if (Object.hasOwn(context, "observedState")) {
-      return isCompleteTopology(context.observedState)
+      return !conntrackOnly && isCompleteTopology(context.observedState)
         ? [...CANDIDATE_ACTIONS]
         : ["conntrack_clear"];
     }
@@ -429,7 +432,8 @@ export function createMikrotikRouterOsAdapter({
     }
     if (Array.isArray(context.availableActions)) {
       const persisted = new Set(context.availableActions);
-      return CANDIDATE_ACTIONS.filter((action) => persisted.has(action));
+      const eligible = conntrackOnly ? ["conntrack_clear"] : CANDIDATE_ACTIONS;
+      return eligible.filter((action) => persisted.has(action));
     }
     return ["conntrack_clear"];
   }

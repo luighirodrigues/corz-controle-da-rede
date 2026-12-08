@@ -47,7 +47,13 @@ export function createAdapterRegistry({
         connectTimeoutMs: config?.routerConnectTimeoutMs ?? 5000,
       }),
     ],
-    ["mikrotik:https", mikrotikAdapterFactory({ benchHost })],
+    [
+      "mikrotik:https",
+      mikrotikAdapterFactory({
+        benchHost,
+        conntrackBenchHost: config?.routerMikrotikConntrackBenchHost,
+      }),
+    ],
     ["mikrotik:ssh", createMikrotikSshUnsupportedAdapter()],
   ]);
 

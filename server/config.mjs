@@ -200,30 +200,32 @@ export function loadConfig(env = process.env) {
     }
   }
 
-  let routerMikrotikBenchHost = null;
-  if (env.ROUTER_MIKROTIK_BENCH_HOST !== undefined && env.ROUTER_MIKROTIK_BENCH_HOST !== "") {
-    if (nodeEnv === "production") {
-      throw new Error("ROUTER_MIKROTIK_BENCH_HOST não é permitido em produção.");
-    }
+  function readRouterBenchHost(name) {
+    if (env[name] === undefined || env[name] === "") return null;
     let benchIp;
     try {
-      benchIp = parseIpLiteral(env.ROUTER_MIKROTIK_BENCH_HOST, "ROUTER_MIKROTIK_BENCH_HOST");
+      benchIp = parseIpLiteral(env[name], name);
     } catch {
-      throw new Error("ROUTER_MIKROTIK_BENCH_HOST exige um endereço IP literal válido.");
+      throw new Error(`${name} exige um endereço IP literal válido.`);
     }
     if (isForbiddenIp(benchIp)) {
-      throw new Error("ROUTER_MIKROTIK_BENCH_HOST não pode usar faixa de IP especial proibida.");
+      throw new Error(`${name} não pode usar faixa de IP especial proibida.`);
     }
     if (
-      routerManagementCidrs.length === 0 ||
       !routerManagementCidrs.some((cidr) =>
         ipInCidr(benchIp, parseCidr(cidr, { label: "ROUTER_MANAGEMENT_CIDRS" })),
       )
     ) {
-      throw new Error("ROUTER_MIKROTIK_BENCH_HOST deve pertencer a ROUTER_MANAGEMENT_CIDRS.");
+      throw new Error(`${name} deve pertencer a ROUTER_MANAGEMENT_CIDRS.`);
     }
-    routerMikrotikBenchHost = benchIp.canonical;
+    return benchIp.canonical;
   }
+
+  if (nodeEnv === "production" && env.ROUTER_MIKROTIK_BENCH_HOST) {
+    throw new Error("ROUTER_MIKROTIK_BENCH_HOST não é permitido em produção.");
+  }
+  const routerMikrotikBenchHost = readRouterBenchHost("ROUTER_MIKROTIK_BENCH_HOST");
+  const routerMikrotikConntrackBenchHost = readRouterBenchHost("ROUTER_MIKROTIK_CONNTRACK_BENCH_HOST");
 
   return {
     nodeEnv,
@@ -248,5 +250,6 @@ export function loadConfig(env = process.env) {
     routerHttpsTrustProfiles,
     routerCompanyRoutes,
     routerMikrotikBenchHost,
+    routerMikrotikConntrackBenchHost,
   };
 }
