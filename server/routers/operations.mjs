@@ -4,6 +4,8 @@ import {
   resolveRouterScope,
 } from "../companies/scope.mjs";
 import {
+  NAT_OPERATION_TYPES,
+  REMOVAL_OPERATION_TYPES,
   buildConfirmedResult,
   canonicalJsonEqual,
   ipInAnyCidr,
@@ -11,6 +13,7 @@ import {
   normalizeWanComparable,
   parseIpAddress,
   sanitizePreviousDmzState,
+  sanitizeRemovedRuleSnapshot,
   sanitizeRouterLanNetworks,
   sanitizeRouterWanTargets,
   serializeOperation,
@@ -20,6 +23,7 @@ import {
 } from "./operation-validation.mjs";
 
 const DEFAULT_OPERATION_TIMEOUT_MS = 15000;
+const REMOVAL_ACTIONS = ["port_forward_remove", "dmz_remove"];
 // Schema-scoped 2-int4 advisory-lock namespaces (disjoint from 1-arg hashtext locks):
 // RESERVE serializes short Phase 1 checks; LIVE guards operation lifetime in PG.
 const ROUTER_OPERATION_RESERVE_LOCK_PREFIX = "corz:router-op:reserve:";
@@ -159,8 +163,8 @@ function validateReadStateAgainstRequest({
   lanNetworks,
   wanTargets,
 }) {
-  if (type !== "port_forward" && type !== "dmz") {
-    return { previousDmz: null };
+  if (!NAT_OPERATION_TYPES.has(type)) {
+    return { previousState: null };
   }
   if (!state || typeof state !== "object") {
     return { failure: mapSanitizedError({ code: "TOPOLOGY_MISMATCH" }) };
@@ -187,6 +191,16 @@ function validateReadStateAgainstRequest({
     !wanTargets.every((wan) => reportedWans.includes(wan))
   ) {
     return { failure: mapSanitizedError({ code: "TOPOLOGY_MISMATCH" }) };
+  }
+
+  if (REMOVAL_OPERATION_TYPES.has(type)) {
+    // A regra exata do painel tem de existir agora; o retrato do que será removido
+    // vai para previous_state. Sem ele, nada é enviado.
+    const snapshot = sanitizeRemovedRuleSnapshot(type, state.removal?.snapshot);
+    if (!snapshot || !removalSnapshotMatches(type, snapshot, parameters, effectiveWan)) {
+      return { failure: mapSanitizedError({ code: "RULE_NOT_FOUND" }) };
+    }
+    return { previousState: snapshot };
   }
 
   if (type === "port_forward") {
@@ -233,7 +247,7 @@ function validateReadStateAgainstRequest({
     if (hasConflict) {
       return { failure: mapSanitizedError({ code: "RULE_CONFLICT" }) };
     }
-    return { previousDmz: null };
+    return { previousState: null };
   }
 
   // type === "dmz"
@@ -259,8 +273,22 @@ function validateReadStateAgainstRequest({
     }
   }
   return {
-    previousDmz: sanitizePreviousDmzState(dmz, effectiveWan),
+    previousState: sanitizePreviousDmzState(dmz, effectiveWan),
   };
+}
+
+function removalSnapshotMatches(type, snapshot, parameters, effectiveWan) {
+  if (snapshot.wan !== effectiveWan || snapshot.internalIp !== parameters.internalIp) {
+    return false;
+  }
+  if (type === "port_forward_remove") {
+    return (
+      snapshot.protocol === parameters.protocol &&
+      snapshot.externalPort === parameters.externalPort &&
+      snapshot.internalPort === parameters.internalPort
+    );
+  }
+  return true;
 }
 
 function buildExecutionParameters(type, parameters, effectiveWan) {
@@ -463,6 +491,76 @@ export function createRouterOperations({
       limit: page.limit,
       offset: page.offset,
     };
+  }
+
+  // Leitura das regras criadas pelo painel, em tempo real, sem criar operação e sem
+  // escrever no equipamento. Equipamento sem suporte responde "indisponível" sem erro.
+  async function listManagedRules({ user, companyId, routerId, signal } = {}) {
+    const scope = await resolveScopeWithHooks(db, {
+      ...scopeArgs,
+      user,
+      companyId,
+      routerId,
+      requiredRoles: ["admin", "operator", "viewer"],
+      allowInactiveAdmin: true,
+      requireActiveRouter: false,
+    });
+    const unavailable = {
+      available: false,
+      portForwards: [],
+      dmz: [],
+      divergent: 0,
+      readAt: null,
+    };
+    const { router } = scope;
+    if (!scope.company?.active || !router.active) return unavailable;
+    const published = resolvePublishedActions(routerService, router);
+    const wanTargets = sanitizeRouterWanTargets(router.wan_targets);
+    if (
+      !REMOVAL_ACTIONS.some((action) => published.includes(action)) ||
+      wanTargets.length === 0 ||
+      typeof routerService?.openTarget !== "function"
+    ) {
+      return unavailable;
+    }
+
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    if (signal?.aborted) controller.abort();
+    else signal?.addEventListener("abort", onExternalAbort, { once: true });
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
+
+    let target = null;
+    try {
+      target = await routerService.openTarget(router, { signal: controller.signal });
+      if (!target || typeof target.listManagedRules !== "function") {
+        throw Object.assign(new Error("Leitura indisponível."), {
+          code: "UNSUPPORTED_VERSION",
+        });
+      }
+      const rules = await target.listManagedRules(
+        { wanTargets },
+        { signal: controller.signal },
+      );
+      return {
+        available: true,
+        portForwards: Array.isArray(rules?.portForwards) ? rules.portForwards : [],
+        dmz: Array.isArray(rules?.dmz) ? rules.dmz : [],
+        divergent: Number.isInteger(rules?.divergent) && rules.divergent > 0 ? rules.divergent : 0,
+        readAt: new Date().toISOString(),
+      };
+    } catch (error) {
+      const sanitized = mapSanitizedError(
+        controller.signal.aborted ? { name: "AbortError", code: "TIMEOUT" } : error,
+        "connection_error",
+      );
+      throw new HttpError(sanitized.code === "timeout" ? 504 : 502, sanitized.message);
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onExternalAbort);
+      await closeTargetSafely(target);
+    }
   }
 
   async function execute({ user, companyId, routerId, body, onAudit, requireStrong } = {}) {
@@ -680,7 +778,7 @@ export function createRouterOperations({
         let sent = false;
         let finalStatus = "failed";
         let finalResult = null;
-        let previousDmz = null;
+        let previousState = null;
 
         try {
           target = await routerService.openTarget(router, {
@@ -700,7 +798,7 @@ export function createRouterOperations({
             natNow.effectiveWan,
           );
 
-          let readValidation = { previousDmz: null };
+          let readValidation = { previousState: null };
           if (typeof target.readState === "function") {
             const state = await target.readState(
               {
@@ -720,7 +818,7 @@ export function createRouterOperations({
               lanNetworks: natNow.lanNetworks,
               wanTargets: natNow.wanTargets,
             });
-          } else if (lockedOp.type === "port_forward" || lockedOp.type === "dmz") {
+          } else if (NAT_OPERATION_TYPES.has(lockedOp.type)) {
             readValidation = {
               failure: mapSanitizedError({ code: "TOPOLOGY_MISMATCH" }),
             };
@@ -733,7 +831,7 @@ export function createRouterOperations({
             if (controller.signal.aborted) {
               throw makeAbortError();
             }
-            previousDmz = readValidation.previousDmz ?? null;
+            previousState = readValidation.previousState ?? null;
 
             // Phase 2B: Re-verify actor/scope/router preconditions & persist durable
             // pre-send milestone (dispatched_at & DMZ previous_state) BEFORE target.execute().
@@ -766,7 +864,7 @@ export function createRouterOperations({
                  SET dispatched_at=now(), previous_state=$1::jsonb
                  WHERE id=$2 AND status='running'
                  RETURNING id`,
-                [previousDmz ? JSON.stringify(previousDmz) : null, lockedOp.id],
+                [previousState ? JSON.stringify(previousState) : null, lockedOp.id],
               );
               if (!milestone) {
                 return { preconditionFailed: true };
@@ -786,7 +884,7 @@ export function createRouterOperations({
                   type: lockedOp.type,
                   parameters: execParams,
                   wan: natNow.effectiveWan,
-                  previousState: previousDmz,
+                  previousState,
                 },
                 { signal: controller.signal },
               );
@@ -798,7 +896,7 @@ export function createRouterOperations({
                     type: lockedOp.type,
                     parameters: execParams,
                     wan: natNow.effectiveWan,
-                    previousState: previousDmz,
+                    previousState,
                     executeResult,
                   },
                   { signal: controller.signal },
@@ -828,7 +926,7 @@ export function createRouterOperations({
                       : {}),
                     ...(clearedCount !== undefined ? { clearedCount } : {}),
                   },
-                  previousDmz,
+                  previousDmz: REMOVAL_OPERATION_TYPES.has(lockedOp.type) ? null : previousState,
                 });
               } else {
                 finalStatus = "inconclusive";
@@ -876,7 +974,7 @@ export function createRouterOperations({
               [
                 finalStatus,
                 JSON.stringify(finalResult),
-                previousDmz ? JSON.stringify(previousDmz) : null,
+                previousState ? JSON.stringify(previousState) : null,
                 lockedOp.id,
               ],
             );
@@ -1081,7 +1179,7 @@ export function createRouterOperations({
             let router = null;
             if (
               op.dispatched_at &&
-              (op.type === "port_forward" || op.type === "dmz") &&
+              NAT_OPERATION_TYPES.has(op.type) &&
               typeof routerService?.openTarget === "function"
             ) {
               const {
@@ -1121,7 +1219,7 @@ export function createRouterOperations({
           // and never auto-confirm without durable dispatched_at or matching config_version.
           if (
             op.dispatched_at &&
-            (op.type === "port_forward" || op.type === "dmz") &&
+            NAT_OPERATION_TYPES.has(op.type) &&
             router &&
             router.company_active &&
             router.active &&
@@ -1169,7 +1267,9 @@ export function createRouterOperations({
                       parameters: op.parameters,
                       wan: nat.effectiveWan,
                       executeResult: verifyResult,
-                      previousDmz: op.previous_state ?? null,
+                      previousDmz: REMOVAL_OPERATION_TYPES.has(op.type)
+                        ? null
+                        : op.previous_state ?? null,
                       reconciled: true,
                     });
                   }
@@ -1218,6 +1318,7 @@ export function createRouterOperations({
 
   return {
     list,
+    listManagedRules,
     execute,
     resolve,
     beforeRouterUpdate,

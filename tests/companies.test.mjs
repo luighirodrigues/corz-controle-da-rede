@@ -95,6 +95,7 @@ test("incremental migration 003 preserves existing users/sessions and enforces c
       "003-companies-and-routers.sql",
       "004-router-operations.sql",
       "005-router-diagnostics.sql",
+      "006-router-operation-removals.sql",
     ]);
 
     const persisted = await client.query(

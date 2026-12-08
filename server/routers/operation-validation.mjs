@@ -5,6 +5,23 @@ export const OPERATION_TYPES = new Set([
   "conntrack_clear",
   "port_forward",
   "dmz",
+  "port_forward_remove",
+  "dmz_remove",
+]);
+
+// Operações que mudam o NAT do equipamento e, por isso, passam pelo mesmo
+// contexto de LAN/WAN autorizadas e pela leitura de topologia.
+export const NAT_OPERATION_TYPES = new Set([
+  "port_forward",
+  "dmz",
+  "port_forward_remove",
+  "dmz_remove",
+]);
+
+// Operações que desfazem uma regra criada pelo painel.
+export const REMOVAL_OPERATION_TYPES = new Set([
+  "port_forward_remove",
+  "dmz_remove",
 ]);
 
 const PORT_FORWARD_KEYS = new Set([
@@ -55,6 +72,11 @@ const ERROR_MESSAGES = Object.freeze({
   PRECONDITION_FAILED: {
     code: "precondition_failed",
     message: "Os requisitos do equipamento mudaram antes do envio.",
+  },
+  RULE_NOT_FOUND: {
+    code: "rule_not_found",
+    message:
+      "A regra do painel não existe mais no equipamento ou foi alterada fora do painel. Atualize a lista de regras.",
   },
 });
 
@@ -279,11 +301,14 @@ export function validateOperationPayload(body) {
     throw badRequest("Parâmetros da operação inválidos.");
   }
 
-  if (type === "port_forward") {
+  if (type === "port_forward" || type === "port_forward_remove") {
+    const removal = type === "port_forward_remove";
     assertAllowedKeys(
       parameters,
       PORT_FORWARD_KEYS,
-      "Parâmetros não permitidos para redirecionamento de porta.",
+      removal
+        ? "Parâmetros não permitidos para remover redirecionamento de porta."
+        : "Parâmetros não permitidos para redirecionamento de porta.",
     );
     const rawProto =
       typeof parameters.protocol === "string"
@@ -300,20 +325,25 @@ export function validateOperationPayload(body) {
     };
     const wan = normalizeWan(parameters.wan);
     if (wan !== undefined) normalized.wan = wan;
+    else if (removal) throw badRequest("Informe a WAN do redirecionamento a remover.");
     return { type, parameters: normalized, idempotencyKey: cleanKey };
   }
 
-  // type === "dmz"
+  // type === "dmz" || type === "dmz_remove"
+  const removal = type === "dmz_remove";
   assertAllowedKeys(
     parameters,
     DMZ_KEYS,
-    "Parâmetros não permitidos para configuração de DMZ.",
+    removal
+      ? "Parâmetros não permitidos para desativar a DMZ."
+      : "Parâmetros não permitidos para configuração de DMZ.",
   );
   const normalized = {
     internalIp: normalizeTargetIp(parameters.internalIp),
   };
   const wan = normalizeWan(parameters.wan);
   if (wan !== undefined) normalized.wan = wan;
+  else if (removal) throw badRequest("Informe a WAN da DMZ a desativar.");
   return { type, parameters: normalized, idempotencyKey: cleanKey };
 }
 
@@ -432,6 +462,63 @@ export function sanitizePreviousDmzState(dmzState, fallbackWan = null) {
   };
 }
 
+function sanitizeSnapshotText(value, maxLen = 256) {
+  if (typeof value !== "string") return null;
+  const clean = value.replace(/[\x00-\x1f\x7f]/g, "").trim();
+  return clean && clean.length <= maxLen ? clean : null;
+}
+
+function sanitizeSnapshotPort(value) {
+  return Number.isInteger(value) && value >= 1 && value <= 65535 ? value : null;
+}
+
+// Retrato do que a remoção vai apagar, guardado em previous_state para auditoria.
+// Só campos conhecidos e limitados chegam ao banco, nunca a resposta crua do roteador.
+export function sanitizeRemovedRuleSnapshot(type, snapshot) {
+  if (!isPlainObject(snapshot)) return null;
+  const wan = sanitizeSnapshotText(snapshot.wan, 128);
+  const internalIp = parseIpAddress(snapshot.internalIp)?.normalized ?? null;
+  const comment = sanitizeSnapshotText(snapshot.comment);
+  const ruleId = sanitizeSnapshotText(snapshot.ruleId, 64);
+  if (!wan || !internalIp || !comment) return null;
+  if (type === "port_forward_remove") {
+    const protocol = ["tcp", "udp"].includes(snapshot.protocol) ? snapshot.protocol : null;
+    const externalPort = sanitizeSnapshotPort(snapshot.externalPort);
+    const internalPort = sanitizeSnapshotPort(snapshot.internalPort);
+    if (!protocol || !externalPort || !internalPort) return null;
+    return {
+      kind: "port_forward",
+      wan,
+      protocol,
+      externalPort,
+      internalIp,
+      internalPort,
+      comment,
+      ruleId,
+    };
+  }
+  if (type === "dmz_remove") {
+    const exceptions = Array.isArray(snapshot.managementExceptions)
+      ? snapshot.managementExceptions.slice(0, 16).flatMap((entry) => {
+          const port = sanitizeSnapshotPort(entry?.port);
+          const exComment = sanitizeSnapshotText(entry?.comment);
+          return port && exComment
+            ? [{ port, comment: exComment, ruleId: sanitizeSnapshotText(entry?.ruleId, 64) }]
+            : [];
+        })
+      : [];
+    return {
+      kind: "dmz",
+      wan,
+      internalIp,
+      comment,
+      ruleId,
+      managementExceptions: exceptions,
+    };
+  }
+  return null;
+}
+
 export function mapSanitizedError(error, fallbackCode = "connection_error") {
   if (fallbackCode === "post_send_timeout") {
     return {
@@ -464,15 +551,17 @@ export function mapSanitizedError(error, fallbackCode = "connection_error") {
 }
 
 export function buildConfirmedResult({ type, parameters, wan, executeResult, previousDmz, reconciled = false }) {
+  const messages = {
+    conntrack_clear: "Tabela de conexões limpa; novas conexões podem surgir imediatamente.",
+    port_forward: "Redirecionamento de porta aplicado e verificado.",
+    dmz: "DMZ aplicada e verificada.",
+    port_forward_remove: "Redirecionamento de porta removido e verificado.",
+    dmz_remove: "DMZ desativada e verificada.",
+  };
   const base = {
     ok: true,
     code: "confirmed",
-    message:
-      type === "conntrack_clear"
-        ? "Tabela de conexões limpa; novas conexões podem surgir imediatamente."
-        : type === "port_forward"
-          ? "Redirecionamento de porta aplicado e verificado."
-          : "DMZ aplicada e verificada.",
+    message: messages[type] ?? messages.dmz,
     ...(reconciled ? { reconciled: true } : {}),
   };
   if (type === "conntrack_clear") {
@@ -484,20 +573,30 @@ export function buildConfirmedResult({ type, parameters, wan, executeResult, pre
     }
     return base;
   }
-  if (type === "port_forward") {
-    base.rule = {
+  if (type === "port_forward" || type === "port_forward_remove") {
+    const rule = {
       protocol: parameters.protocol,
       externalPort: parameters.externalPort,
       internalIp: parameters.internalIp,
       internalPort: parameters.internalPort,
       wan,
     };
+    if (type === "port_forward_remove") base.removed = rule;
+    else base.rule = rule;
     return base;
   }
-  base.dmz = {
+  const dmz = {
     internalIp: parameters.internalIp,
     wan,
   };
+  if (type === "dmz_remove") {
+    base.removed = dmz;
+    if (Array.isArray(executeResult?.removedExceptionIds)) {
+      base.removedManagementExceptions = executeResult.removedExceptionIds.length;
+    }
+    return base;
+  }
+  base.dmz = dmz;
   if (previousDmz) {
     base.previousDmz = previousDmz;
   }

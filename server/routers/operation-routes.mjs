@@ -38,6 +38,30 @@ export function installRouterOperationRoutes(
     },
   );
 
+  // Leitura em tempo real das regras criadas pelo painel. Somente leitura: não cria
+  // operação, não grava no equipamento e não exige autenticação recente.
+  api.get(
+    "/companies/:companyId/routers/:routerId/managed-rules",
+    async (req, res) => {
+      const controller = new AbortController();
+      const onClose = () => {
+        if (!res.writableFinished) controller.abort();
+      };
+      res.on("close", onClose);
+      try {
+        const result = await operations.listManagedRules({
+          user: req.user,
+          companyId: req.params.companyId,
+          routerId: req.params.routerId,
+          signal: controller.signal,
+        });
+        res.json(result);
+      } finally {
+        res.off("close", onClose);
+      }
+    },
+  );
+
   api.post(
     "/companies/:companyId/routers/:routerId/operations",
     async (req, res) => {

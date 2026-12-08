@@ -26,6 +26,7 @@ const RECOGNIZED_CODES = new Set([
   "DMZ_CONFLICT",
   "TOPOLOGY_MISMATCH",
   "PRECONDITION_FAILED",
+  "RULE_NOT_FOUND",
 ]);
 
 function makeOpError(code, message, { preSend = false } = {}) {
@@ -1120,6 +1121,184 @@ function isValidMgmtExcludeRule(
   return !shadowedByDmz;
 }
 
+// ---------------------------------------------------------------------------
+// Regras gerenciadas: localizar com exatidão antes de remover.
+//
+// Uma regra só é do painel quando o comentário `corz-panel:` e os campos da
+// regra dizem a mesma coisa. Comentário sem campos coerentes, ou campos
+// idênticos sem comentário, nunca são tratados como regra do painel.
+// ---------------------------------------------------------------------------
+
+function isActiveStaticRule(rule) {
+  return !isDisabled(rule) && !isInvalid(rule) && !asBool(rule?.dynamic);
+}
+
+function managedWanSpec(rawWan) {
+  try {
+    return classifyWanTarget(rawWan, { preSend: true });
+  } catch {
+    return null;
+  }
+}
+
+function resolveManagementHost(rawHost) {
+  const parsed = rawHost ? parseIpAddress(String(rawHost)) : null;
+  return parsed?.family === 4 ? parsed.normalized : null;
+}
+
+function isExactManagedPortForward(rule, wanSpec, params) {
+  if (rule.chain !== "dstnat" || !isActiveStaticRule(rule)) return false;
+  const { protocol, externalPort, internalIp, internalPort } = params;
+  if (
+    rule.comment !==
+    buildPortForwardTag({ wan: wanSpec.comparable, protocol, externalPort, internalIp, internalPort })
+  ) {
+    return false;
+  }
+  return (
+    String(rule.action ?? "").trim().toLowerCase() === "dst-nat" &&
+    parseProtocolSpec(rule.protocol).kind === protocol &&
+    ruleMatchesExactWanScope(rule, wanSpec) &&
+    String(rule["dst-port"] ?? "").trim() === String(externalPort) &&
+    parseIpAddress(rule["to-addresses"])?.normalized === internalIp &&
+    String(rule["to-ports"] ?? "").trim() === String(internalPort) &&
+    !hasAmbiguousTargetModifiers(rule)
+  );
+}
+
+function findManagedPortForward(natRules, wanSpec, params) {
+  const expectedTag = buildPortForwardTag({
+    wan: wanSpec.comparable,
+    protocol: params.protocol,
+    externalPort: params.externalPort,
+    internalIp: params.internalIp,
+    internalPort: params.internalPort,
+  });
+  const tagged = natRules.filter((r) => r.chain === "dstnat" && r.comment === expectedTag);
+  return {
+    tag: expectedTag,
+    tagged,
+    exact: tagged.filter((r) => isExactManagedPortForward(r, wanSpec, params)),
+  };
+}
+
+function isExactManagedDmz(rule, wanSpec, internalIp, mgmtHost) {
+  if (rule.chain !== "dstnat" || !isActiveStaticRule(rule)) return false;
+  if (rule.comment !== buildDmzTag({ wan: wanSpec.comparable, internalIp })) return false;
+  if (!isBlanketDmzCandidate(rule) || hasAmbiguousTargetModifiers(rule)) return false;
+  if (parseIpAddress(rule["to-addresses"])?.normalized !== internalIp) return false;
+  return (
+    ruleMatchesExactWanScope(rule, wanSpec) ||
+    Boolean(
+      mgmtHost &&
+        wanSpec.kind === "interface" &&
+        ruleMatchesExactWanScope(rule, wanSpec, { negatedHost: mgmtHost }),
+    )
+  );
+}
+
+function findManagedDmz(natRules, wanSpec, internalIp, mgmtHost) {
+  const expectedTag = buildDmzTag({ wan: wanSpec.comparable, internalIp });
+  const tagged = natRules.filter((r) => r.chain === "dstnat" && r.comment === expectedTag);
+  return {
+    tag: expectedTag,
+    tagged,
+    exact: tagged.filter((r) => isExactManagedDmz(r, wanSpec, internalIp, mgmtHost)),
+  };
+}
+
+function isExactManagedMgmtExclude(rule, wanSpec) {
+  if (rule.chain !== "dstnat" || !isActiveStaticRule(rule)) return false;
+  const tag = parseManagedTag(rule.comment);
+  if (tag?.kind !== "dmz-mgmt-exclude" || tag.wan !== wanSpec.comparable || tag.host !== "") {
+    return false;
+  }
+  if (rule.comment !== buildDmzMgmtExcludeTag({ wan: wanSpec.comparable, port: tag.port })) {
+    return false;
+  }
+  return (
+    String(rule.action ?? "").trim().toLowerCase() === "accept" &&
+    parseProtocolSpec(rule.protocol).kind === "tcp" &&
+    String(rule["dst-port"] ?? "").trim() === String(tag.port) &&
+    !hasNonEmptyField(rule, "to-addresses") &&
+    !hasNonEmptyField(rule, "to-ports") &&
+    ruleMatchesExactWanScope(rule, wanSpec) &&
+    !hasAmbiguousTargetModifiers(rule)
+  );
+}
+
+// Outra DMZ ativa que possa valer para a mesma WAN: a exceção da porta de gerência
+// só pode sair quando nenhuma DMZ restar, senão a gerência ficaria exposta.
+function findOtherActiveDmz(natRules, wanSpec, observedTopology, targetRule = null) {
+  return natRules.filter(
+    (rule) =>
+      rule !== targetRule &&
+      rule.chain === "dstnat" &&
+      !isDisabled(rule) &&
+      isBlanketDmzCandidate(rule) &&
+      ruleCouldMatchWan(rule, wanSpec, observedTopology).matches,
+  );
+}
+
+// Lista as regras criadas pelo painel nas WAN cadastradas. Regras com a marca do
+// painel que não conferem (campos alterados, desativadas, duplicadas, WAN não
+// cadastrada) não são listadas e entram apenas na contagem `divergent`.
+function collectManagedRules(natRules, { wanTargets, mgmtHost = null }) {
+  const portForwards = [];
+  const dmz = [];
+  let divergent = 0;
+  const commentCount = new Map();
+  for (const rule of natRules) {
+    if (rule.chain === "dstnat" && typeof rule.comment === "string" && rule.comment.startsWith(TAG_PREFIX)) {
+      commentCount.set(rule.comment, (commentCount.get(rule.comment) ?? 0) + 1);
+    }
+  }
+
+  for (const rule of natRules) {
+    if (rule.chain !== "dstnat") continue;
+    if (typeof rule.comment !== "string" || !rule.comment.startsWith(TAG_PREFIX)) continue;
+    const tag = parseManagedTag(rule.comment);
+    if (!tag) {
+      divergent += 1;
+      continue;
+    }
+    if (tag.kind === "dmz-mgmt-exclude") continue;
+
+    const wanSpec = managedWanSpec(tag.wan);
+    const listable =
+      wanSpec &&
+      wanTargets.includes(wanSpec.comparable) &&
+      commentCount.get(rule.comment) === 1 &&
+      (tag.kind === "pf"
+        ? isExactManagedPortForward(rule, wanSpec, tag)
+        : isExactManagedDmz(rule, wanSpec, tag.internalIp, mgmtHost));
+    if (!listable) {
+      divergent += 1;
+      continue;
+    }
+    if (tag.kind === "pf") {
+      portForwards.push({
+        protocol: tag.protocol,
+        externalPort: tag.externalPort,
+        internalIp: tag.internalIp,
+        internalPort: tag.internalPort,
+        wan: wanSpec.comparable,
+      });
+    } else {
+      dmz.push({ internalIp: tag.internalIp, wan: wanSpec.comparable });
+    }
+  }
+
+  portForwards.sort(
+    (a, b) =>
+      a.wan.localeCompare(b.wan) ||
+      a.protocol.localeCompare(b.protocol) ||
+      a.externalPort - b.externalPort,
+  );
+  dmz.sort((a, b) => a.wan.localeCompare(b.wan) || a.internalIp.localeCompare(b.internalIp));
+  return { portForwards, dmz, divergent };
+}
+
 function analyzeDstnat(natRules, { wanSpec, observedTopology }) {
   const portForwards = [];
   const blanketDmzs = [];
@@ -1737,6 +1916,116 @@ export function createMikrotikOperations({
     };
   }
 
+  async function fetchNatRules(signal) {
+    const natRaw = await safeRequest("GET", "/ip/firewall/nat", { signal });
+    return assertTableArray(natRaw, "nat", { preSend: !writeStarted });
+  }
+
+  function requireSingleExactRule({ tagged, exact }, what) {
+    if (tagged.length === 0 || exact.length === 0) {
+      throw makeOpError(
+        "RULE_NOT_FOUND",
+        `Regra do painel não encontrada ou alterada fora do painel (${what}).`,
+        { preSend: !writeStarted },
+      );
+    }
+    if (tagged.length > 1 || exact.length > 1) {
+      throw makeOpError(
+        "PRECONDITION_FAILED",
+        `Há mais de uma regra idêntica do painel (${what}); resolva no equipamento.`,
+        { preSend: !writeStarted },
+      );
+    }
+    return exact[0];
+  }
+
+  // Leitura para desfazer: confirma que a regra exata do painel ainda existe e guarda
+  // um retrato do que será removido. Não consulta o filtro: remover não abre acesso.
+  async function inspectRemoval(req, signal) {
+    const topo = await probeTopologyAndValidate(req, signal);
+    const natRules = await fetchNatRules(signal);
+    const mgmtHost = resolveManagementHost(
+      optionsMgmt.managementHost ?? topo.observed?.managementHost,
+    );
+
+    if (req.type === "port_forward_remove") {
+      const params = { ...req.parameters, internalIp: topo.internalIp };
+      const found = findManagedPortForward(natRules, topo.wanSpec, params);
+      const rule = requireSingleExactRule(found, "O redirecionamento");
+      lastNatPlan = {
+        type: "port_forward_remove",
+        reqSignature: `${topo.wanSpec.comparable}|${params.protocol}|${params.externalPort}|${topo.internalIp}|${params.internalPort}`,
+        topo,
+      };
+      return {
+        lanNetworks: topo.observedLans,
+        wanTargets: topo.observedWans,
+        removal: {
+          snapshot: {
+            wan: topo.wanSpec.comparable,
+            protocol: params.protocol,
+            externalPort: params.externalPort,
+            internalIp: topo.internalIp,
+            internalPort: params.internalPort,
+            comment: found.tag,
+            ruleId: rule[".id"] ?? null,
+          },
+        },
+      };
+    }
+
+    // type === "dmz_remove"
+    const found = findManagedDmz(natRules, topo.wanSpec, topo.internalIp, mgmtHost);
+    const rule = requireSingleExactRule(found, "A DMZ");
+    if (findOtherActiveDmz(natRules, topo.wanSpec, topo.observed, rule).length > 0) {
+      throw makeOpError(
+        "DMZ_CONFLICT",
+        "Existe outra DMZ ativa nesta WAN; o painel não remove a exceção da porta de gerência enquanto houver DMZ.",
+        { preSend: !writeStarted },
+      );
+    }
+    const exceptions = natRules
+      .filter((r) => isExactManagedMgmtExclude(r, topo.wanSpec))
+      .map((r) => {
+        const exTag = parseManagedTag(r.comment);
+        return { port: exTag.port, comment: r.comment, ruleId: r[".id"] ?? null };
+      });
+    lastNatPlan = {
+      type: "dmz_remove",
+      reqSignature: `${topo.wanSpec.comparable}|${topo.internalIp}`,
+      topo,
+    };
+    return {
+      lanNetworks: topo.observedLans,
+      wanTargets: topo.observedWans,
+      removal: {
+        snapshot: {
+          wan: topo.wanSpec.comparable,
+          internalIp: topo.internalIp,
+          comment: found.tag,
+          ruleId: rule[".id"] ?? null,
+          managementExceptions: exceptions,
+        },
+      },
+    };
+  }
+
+  async function listManagedRules(req, options = {}) {
+    const registeredWans = normalizeWanTargetList(req?.wanTargets);
+    if (!registeredWans || registeredWans.length === 0) {
+      throw makeOpError("TOPOLOGY_MISMATCH", "Alvos WAN cadastrados ausentes.", {
+        preSend: true,
+      });
+    }
+    return withSignal(options.signal, async (signal) => {
+      const natRules = await fetchNatRules(signal);
+      return collectManagedRules(natRules, {
+        wanTargets: registeredWans,
+        mgmtHost: resolveManagementHost(optionsMgmt.managementHost),
+      });
+    });
+  }
+
   async function readState(req, options = {}) {
     if (!req || typeof req !== "object") {
       throw makeOpError("PRECONDITION_FAILED", "Requisição readState inválida.", {
@@ -1776,10 +2065,141 @@ export function createMikrotikOperations({
         return inspected.state;
       }
 
+      if (req.type === "port_forward_remove" || req.type === "dmz_remove") {
+        return inspectRemoval(req, signal);
+      }
+
       throw makeOpError("PRECONDITION_FAILED", "Tipo de operação não suportado.", {
         preSend: !writeStarted,
       });
     });
+  }
+
+  // DELETE de uma regra NAT pelo `.id` recém-lido. 404 significa que ela já saiu
+  // (o verify decide se o estado final é o esperado); qualquer outro erro, depois
+  // de iniciada a escrita, deixa o resultado inconclusivo.
+  async function deleteNatRule(id, signal) {
+    writeStarted = true;
+    try {
+      await request("DELETE", `/ip/firewall/nat/${encodeURIComponent(id)}`, { signal });
+      return true;
+    } catch (error) {
+      const status = Number(error?.status ?? error?.statusCode ?? error?.httpStatus);
+      if (status === 404) return false;
+      throw sanitizeRemoteError(error, { allowPreSend: false });
+    }
+  }
+
+  function requireRemovalPlan(type, signature) {
+    if (!lastNatPlan || lastNatPlan.type !== type || lastNatPlan.reqSignature !== signature) {
+      throw makeOpError("PRECONDITION_FAILED", "Estado NAT não lido previamente para estes parâmetros.", {
+        preSend: !writeStarted,
+      });
+    }
+    return lastNatPlan;
+  }
+
+  function ruleIdOrThrow(rule) {
+    const id = typeof rule?.[".id"] === "string" ? rule[".id"].trim() : "";
+    if (!id) {
+      throw makeOpError("PRECONDITION_FAILED", "Regra do painel sem identificador no equipamento.", {
+        preSend: !writeStarted,
+      });
+    }
+    return id;
+  }
+
+  async function executePortForwardRemove(req, signal) {
+    const reqWan = normalizeWanComparable(req?.wan ?? req?.parameters?.wan ?? "");
+    const { protocol, externalPort, internalIp, internalPort } = req.parameters ?? {};
+    const plan = requireRemovalPlan(
+      "port_forward_remove",
+      `${reqWan}|${protocol}|${externalPort}|${internalIp}|${internalPort}`,
+    );
+
+    // O `.id` do RouterOS pode mudar (reinício, renumeração): a regra é localizada de
+    // novo, pelo comentário e pelos campos, imediatamente antes do DELETE.
+    const natRules = await fetchNatRules(signal);
+    const found = findManagedPortForward(natRules, plan.topo.wanSpec, {
+      protocol,
+      externalPort,
+      internalIp,
+      internalPort,
+    });
+    const rule = requireSingleExactRule(found, "O redirecionamento");
+    const ruleId = ruleIdOrThrow(rule);
+    if (signal.aborted) {
+      throw makeOpError("TIMEOUT", "Tempo limite esgotado antes de remover a regra.", {
+        preSend: !writeStarted,
+      });
+    }
+    const deleted = await deleteNatRule(ruleId, signal);
+    return { applied: true, removed: deleted, ruleId, tag: found.tag };
+  }
+
+  async function executeDmzRemove(req, signal) {
+    const reqWan = normalizeWanComparable(req?.wan ?? req?.parameters?.wan ?? "");
+    const { internalIp } = req.parameters ?? {};
+    const plan = requireRemovalPlan("dmz_remove", `${reqWan}|${internalIp}`);
+    const { wanSpec, observed } = plan.topo;
+    const mgmtHost = resolveManagementHost(optionsMgmt.managementHost ?? observed?.managementHost);
+
+    // 1) A DMZ sai primeiro. Se o processo parar aqui, sobram só exceções de gerência
+    //    (inofensivas). A ordem inversa deixaria a DMZ ativa sem a exceção.
+    const natRules = await fetchNatRules(signal);
+    const found = findManagedDmz(natRules, wanSpec, internalIp, mgmtHost);
+    const dmzRule = requireSingleExactRule(found, "A DMZ");
+    if (findOtherActiveDmz(natRules, wanSpec, observed, dmzRule).length > 0) {
+      throw makeOpError(
+        "DMZ_CONFLICT",
+        "Existe outra DMZ ativa nesta WAN; o painel não remove a DMZ e a exceção da porta de gerência.",
+        { preSend: !writeStarted },
+      );
+    }
+    const dmzId = ruleIdOrThrow(dmzRule);
+    if (signal.aborted) {
+      throw makeOpError("TIMEOUT", "Tempo limite esgotado antes de remover a DMZ.", {
+        preSend: !writeStarted,
+      });
+    }
+    await deleteNatRule(dmzId, signal);
+
+    // 2) Só depois saem as exceções da porta de gerência criadas pelo painel nesta WAN.
+    //    Cada exceção é relocalizada por leitura nova imediatamente antes do seu DELETE.
+    const removedExceptionIds = [];
+    let exceptionsKept = false;
+    for (let attempt = 0; ; attempt += 1) {
+      if (attempt >= 16) {
+        throw makeOpError(
+          "PRECONDITION_FAILED",
+          "Exceções de gerência da DMZ não estabilizaram após as remoções.",
+          { preSend: false },
+        );
+      }
+      if (signal.aborted) {
+        throw makeOpError("TIMEOUT", "Tempo limite esgotado ao remover as exceções da DMZ.", {
+          preSend: false,
+        });
+      }
+      const current = await fetchNatRules(signal);
+      if (findOtherActiveDmz(current, wanSpec, observed, null).length > 0) {
+        // Apareceu outra DMZ na WAN: a exceção continua protegendo a gerência.
+        exceptionsKept = true;
+        break;
+      }
+      const exception = current.find((r) => isExactManagedMgmtExclude(r, wanSpec));
+      if (!exception) break;
+      const exceptionId = ruleIdOrThrow(exception);
+      await deleteNatRule(exceptionId, signal);
+      removedExceptionIds.push(exceptionId);
+    }
+    return {
+      applied: true,
+      ruleId: dmzId,
+      removedExceptionIds,
+      exceptionsKept,
+      tag: found.tag,
+    };
   }
 
   async function executeConntrackClear(signal) {
@@ -2001,6 +2421,12 @@ export function createMikrotikOperations({
       if (req.type === "dmz") {
         return executeDmz(req, signal);
       }
+      if (req.type === "port_forward_remove") {
+        return executePortForwardRemove(req, signal);
+      }
+      if (req.type === "dmz_remove") {
+        return executeDmzRemove(req, signal);
+      }
       throw makeOpError("PRECONDITION_FAILED", "Tipo de operação não suportado.", {
         preSend: !writeStarted,
       });
@@ -2205,6 +2631,22 @@ export function createMikrotikOperations({
     return { verified: filterCheck.safe, transientInvalid: false };
   }
 
+  function verifyRemovalSnapshot({ natRules, wanSpec, req }) {
+    if (req.type === "port_forward_remove") {
+      const { tagged } = findManagedPortForward(natRules, wanSpec, req.parameters);
+      return tagged.length === 0;
+    }
+    const expectedTag = buildDmzTag({
+      wan: wanSpec.comparable,
+      internalIp: req.parameters.internalIp,
+    });
+    const dmzStillThere = natRules.some(
+      (r) => r.chain === "dstnat" && r.comment === expectedTag,
+    );
+    const exceptionStillThere = natRules.some((r) => isExactManagedMgmtExclude(r, wanSpec));
+    return !dmzStillThere && !exceptionStillThere;
+  }
+
   async function verify(req, options = {}) {
     if (!req || typeof req !== "object") {
       return { verified: false };
@@ -2235,7 +2677,12 @@ export function createMikrotikOperations({
           : { verified: true, clearedCount: lastConntrackClearedCount };
       }
 
-      if (req.type !== "port_forward" && req.type !== "dmz") {
+      if (
+        req.type !== "port_forward" &&
+        req.type !== "dmz" &&
+        req.type !== "port_forward_remove" &&
+        req.type !== "dmz_remove"
+      ) {
         return { verified: false };
       }
 
@@ -2245,6 +2692,16 @@ export function createMikrotikOperations({
       } catch (err) {
         if (err?.code === "TIMEOUT") throw err;
         return { verified: false };
+      }
+
+      if (req.type === "port_forward_remove" || req.type === "dmz_remove") {
+        // Leitura positiva: a regra do painel (e, na DMZ, as exceções de gerência
+        // criadas por ela) não pode mais aparecer na tabela NAT.
+        const natRaw = await safeRequest("GET", "/ip/firewall/nat", { signal });
+        if (!Array.isArray(natRaw) || natRaw.some((x) => !isPlainObject(x))) {
+          return { verified: false };
+        }
+        return { verified: verifyRemovalSnapshot({ natRules: natRaw, wanSpec: topo.wanSpec, req }) };
       }
 
       const startAt = Date.now();
@@ -2307,5 +2764,6 @@ export function createMikrotikOperations({
     readState,
     execute,
     verify,
+    listManagedRules,
   };
 }

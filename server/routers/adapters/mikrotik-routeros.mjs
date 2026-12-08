@@ -20,7 +20,18 @@ const CANDIDATE_ACTIONS = Object.freeze([
   "conntrack_clear",
   "port_forward",
   "dmz",
+  "port_forward_remove",
+  "dmz_remove",
 ]);
+
+// Desfazer só é publicado quando a criação correspondente também é: a publicação
+// persistida da criação vale para a remoção (inclusive em linhas anteriores a ela).
+const REMOVAL_COUNTERPART = Object.freeze({
+  port_forward_remove: "port_forward",
+  dmz_remove: "dmz",
+});
+
+const NAT_REMOVAL_ACTIONS = Object.freeze(Object.keys(REMOVAL_COUNTERPART));
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 5000;
 
@@ -433,7 +444,9 @@ export function createMikrotikRouterOsAdapter({
     if (Array.isArray(context.availableActions)) {
       const persisted = new Set(context.availableActions);
       const eligible = conntrackOnly ? ["conntrack_clear"] : CANDIDATE_ACTIONS;
-      return eligible.filter((action) => persisted.has(action));
+      return eligible.filter((action) =>
+        persisted.has(REMOVAL_COUNTERPART[action] ?? action),
+      );
     }
     return ["conntrack_clear"];
   }
@@ -721,7 +734,12 @@ export function createMikrotikRouterOsAdapter({
           }
         }
         const state = await ops.readState(context, options);
-        if (context?.type === "port_forward" || context?.type === "dmz") {
+        if (
+          context?.type === "port_forward" ||
+          context?.type === "dmz" ||
+          context?.type === "port_forward_remove" ||
+          context?.type === "dmz_remove"
+        ) {
           const freshAllowed = supportedActions({
             managementHost: target?.host,
             model: target?.model,
@@ -760,6 +778,21 @@ export function createMikrotikRouterOsAdapter({
       async verify(context, options) {
         assertOpen();
         return ops.verify(context, options);
+      },
+      // Leitura sem escrita das regras criadas pelo painel nas WAN cadastradas.
+      async listManagedRules(context, options) {
+        assertOpen();
+        if (
+          typeof ops.listManagedRules !== "function" ||
+          !NAT_REMOVAL_ACTIONS.some((action) => allowedActions.includes(action))
+        ) {
+          throw makePreSendError(
+            409,
+            "Leitura de regras não autorizada ou incompatível com o perfil qualificado.",
+            "PRECONDITION_FAILED",
+          );
+        }
+        return ops.listManagedRules(context, options);
       },
       close,
     };

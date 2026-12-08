@@ -1226,7 +1226,10 @@ test("incremental migration 005 adds optional observed_model/observed_identity p
     await client.query("COMMIT");
 
     const applied = await migrateSchema({ client });
-    assert.deepEqual(applied.applied, ["005-router-diagnostics.sql"]);
+    assert.deepEqual(applied.applied, [
+      "005-router-diagnostics.sql",
+      "006-router-operation-removals.sql",
+    ]);
 
     const {
       rows: [after],
@@ -1980,7 +1983,13 @@ test("integration A+B+C: fresh capability loss fails in readState before dispatc
   });
   assert.equal(tested.connectionStatus, "valid");
   assert.equal(tested.observedModel, "RB750Gr3");
-  assert.deepEqual(tested.availableActions, ["conntrack_clear", "port_forward", "dmz"]);
+  assert.deepEqual(tested.availableActions, [
+    "conntrack_clear",
+    "port_forward",
+    "dmz",
+    "port_forward_remove",
+    "dmz_remove",
+  ]);
 
   // 1. Fresh probe during open() loses LAN/WAN capability -> rejected in readState BEFORE dispatched_at
   dropAddresses = true;
@@ -2043,6 +2052,8 @@ test("integration A+B+C: fresh capability loss fails in readState before dispatc
     "conntrack_clear",
     "port_forward",
     "dmz",
+    "port_forward_remove",
+    "dmz_remove",
   ]);
 
   // 3. Healthy bench device -> real A + B + C executes port_forward and confirms via readback

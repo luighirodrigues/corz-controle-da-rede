@@ -126,11 +126,96 @@ function createFakeRouterService(initialStateByRouter = {}) {
         return customOpenTarget(routerRow, context, stateFor(routerRow.id));
       }
       const st = stateFor(routerRow.id);
+      const findPortForward = (req) =>
+        st.portForwards.find(
+          (rule) =>
+            rule.protocol === req.parameters.protocol &&
+            rule.externalPort === req.parameters.externalPort &&
+            rule.internalIp === req.parameters.internalIp &&
+            rule.internalPort === req.parameters.internalPort &&
+            rule.wan === req.wan,
+        );
+      const dmzMatches = (req) =>
+        st.dmz?.enabled === true &&
+        st.dmz?.internalIp === req.parameters.internalIp &&
+        st.dmz?.wan === req.wan;
+      const ruleNotFound = () =>
+        Object.assign(new Error("Regra inexistente."), {
+          code: "RULE_NOT_FOUND",
+          preSend: true,
+        });
       return {
         async readState(req, { signal } = {}) {
           if (signal?.aborted) throw new Error("aborted");
           calls.push({ step: "readState", routerId: routerRow.id, type: req.type });
+          if (req.type === "port_forward_remove") {
+            const rule = findPortForward(req);
+            if (!rule) throw ruleNotFound();
+            return {
+              ...structuredClone(st),
+              removal: {
+                snapshot: {
+                  kind: "port_forward",
+                  wan: req.wan,
+                  protocol: rule.protocol,
+                  externalPort: rule.externalPort,
+                  internalIp: rule.internalIp,
+                  internalPort: rule.internalPort,
+                  comment: "corz-panel:pf:v1;fake",
+                  ruleId: "*A1",
+                },
+              },
+            };
+          }
+          if (req.type === "dmz_remove") {
+            if (!dmzMatches(req)) throw ruleNotFound();
+            return {
+              ...structuredClone(st),
+              removal: {
+                snapshot: {
+                  kind: "dmz",
+                  wan: req.wan,
+                  internalIp: req.parameters.internalIp,
+                  comment: "corz-panel:dmz:v1;fake",
+                  ruleId: "*B1",
+                  managementExceptions: [
+                    { port: 443, comment: "corz-panel:dmz-mgmt-exclude:v1;fake", ruleId: "*C1" },
+                  ],
+                },
+              },
+            };
+          }
           return structuredClone(st);
+        },
+        async listManagedRules(request, { signal } = {}) {
+          if (signal?.aborted) throw new Error("aborted");
+          calls.push({
+            step: "listManagedRules",
+            routerId: routerRow.id,
+            wanTargets: request?.wanTargets,
+          });
+          if (st.listError) throw st.listError;
+          if (st.listDelayMs) {
+            await new Promise((resolve, reject) => {
+              const timer = setTimeout(resolve, st.listDelayMs);
+              signal?.addEventListener(
+                "abort",
+                () => {
+                  clearTimeout(timer);
+                  reject(Object.assign(new Error("abortado"), { name: "AbortError" }));
+                },
+                { once: true },
+              );
+            });
+          }
+          return {
+            portForwards: st.portForwards.map((rule) => ({ ...rule })),
+            dmz:
+              st.dmz?.enabled === true
+                ? [{ internalIp: st.dmz.internalIp, wan: st.dmz.wan }]
+                : [],
+            divergent: st.divergent ?? 0,
+          };
         },
         async execute(req, { signal } = {}) {
           if (signal?.aborted) throw new Error("aborted");
@@ -164,6 +249,21 @@ function createFakeRouterService(initialStateByRouter = {}) {
             };
             return { applied: true };
           }
+          if (req.type === "port_forward_remove") {
+            const rule = findPortForward(req);
+            if (!rule) throw ruleNotFound();
+            if (!st.ackWithoutEffect) {
+              st.portForwards.splice(st.portForwards.indexOf(rule), 1);
+            }
+            return { applied: true, ruleId: "*A1" };
+          }
+          if (req.type === "dmz_remove") {
+            if (!dmzMatches(req)) throw ruleNotFound();
+            if (!st.ackWithoutEffect) {
+              st.dmz = { enabled: false, internalIp: null, wan: null };
+            }
+            return { applied: true, ruleId: "*B1", removedExceptionIds: ["*C1"] };
+          }
           throw new Error(`Unsupported type: ${req.type}`);
         },
         async verify(req, { signal } = {}) {
@@ -192,6 +292,12 @@ function createFakeRouterService(initialStateByRouter = {}) {
               st.dmz?.internalIp === req.parameters.internalIp &&
               st.dmz?.wan === req.wan;
             return { verified: match };
+          }
+          if (req.type === "port_forward_remove") {
+            return { verified: findPortForward(req) === undefined };
+          }
+          if (req.type === "dmz_remove") {
+            return { verified: !dmzMatches(req) };
           }
           return { verified: false };
         },
@@ -383,6 +489,7 @@ test("incremental migration 004 enforces composite FK, idempotency, active/incon
     assert.deepEqual(applied.applied, [
       "004-router-operations.sql",
       "005-router-diagnostics.sql",
+      "006-router-operation-removals.sql",
     ]);
 
     const rerun = await migrateSchema({ client });
@@ -1368,4 +1475,762 @@ test("concurrency, beforeRouterUpdate 409 lock, and reconcileInterrupted skips l
       routerId: routerA.id,
     });
   });
+});
+
+// ---------------------------------------------------------------------------
+// Desfazer: remoção de redirecionamento de porta e desativação de DMZ
+// ---------------------------------------------------------------------------
+
+const ALL_ACTIONS = [
+  "conntrack_clear",
+  "port_forward",
+  "dmz",
+  "port_forward_remove",
+  "dmz_remove",
+];
+const PF_PARAMS = Object.freeze({
+  protocol: "tcp",
+  externalPort: 8443,
+  internalIp: "192.168.112.20",
+  internalPort: 443,
+  wan: "wan1",
+});
+const DMZ_PARAMS = Object.freeze({ internalIp: "192.168.112.50", wan: "wan1" });
+const opsPath = (companyId, routerId) =>
+  `/companies/${companyId}/routers/${routerId}/operations`;
+const rulesPath = (companyId, routerId) =>
+  `/companies/${companyId}/routers/${routerId}/managed-rules`;
+
+async function setupRemovalFixture(t, options = {}) {
+  const fixture = await setupHttpFixture(t, options);
+  const { adminReq, inviteAndActivate, insertRouter } = fixture;
+  const company = (await adminReq("/companies", { name: "Empresa Desfazer" })).data;
+  const router = await insertRouter({
+    companyId: company.id,
+    name: "hEX bancada",
+    availableActions: ALL_ACTIONS,
+  });
+  const operator = await inviteAndActivate({
+    name: "Operador",
+    username: "op.desfazer",
+    role: "company_member",
+    companyId: company.id,
+    companyRole: "operator",
+  });
+  const viewer = await inviteAndActivate({
+    name: "Leitor",
+    username: "viewer.desfazer",
+    role: "company_member",
+    companyId: company.id,
+    companyRole: "viewer",
+  });
+  const state = fixture.routerService.stateFor(router.id);
+  return { ...fixture, company, router, operator, viewer, state };
+}
+
+const countStep = (service, step) => service.calls.filter((c) => c.step === step).length;
+
+test("incremental migration 006 widens the type CHECK without losing operations", async (t) => {
+  const db = await createTestDatabase(t, { applyMigrations: false });
+  const client = await db.pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(
+      "CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())",
+    );
+    for (const name of [
+      "001-initial.sql",
+      "002-auth-credentials-at.sql",
+      "003-companies-and-routers.sql",
+      "004-router-operations.sql",
+      "005-router-diagnostics.sql",
+    ]) {
+      await client.query(readFileSync(join(MIGRATIONS_DIR, name), "utf8"));
+      await client.query("INSERT INTO schema_migrations(name) VALUES($1)", [name]);
+    }
+    const {
+      rows: [user],
+    } = await client.query(
+      "INSERT INTO users(name,username,password_hash,role,created_at,status) VALUES('Op','op','hash','company_member',now()::text,'active') RETURNING id",
+    );
+    const {
+      rows: [company],
+    } = await client.query("INSERT INTO companies(name) VALUES('Empresa') RETURNING id");
+    const {
+      rows: [router],
+    } = await client.query(
+      "INSERT INTO routers(company_id,name,brand,model,management_host,management_port,transport,username) VALUES($1,'RB','mikrotik','RB750Gr3','10.0.0.2',443,'https','u') RETURNING id",
+      [company.id],
+    );
+    const insert = (type, key, parameters = "{}") =>
+      client.query(
+        `INSERT INTO router_operations(company_id,router_id,user_id,config_version,type,parameters,idempotency_key,status,finished_at,result)
+         VALUES($1,$2,$3,1,$4,$5::jsonb,$6,'confirmed',now(),'{"ok":true,"code":"confirmed","message":"ok"}'::jsonb)
+         RETURNING id`,
+        [company.id, router.id, user.id, type, parameters, key],
+      );
+    // Antes da 006 só existem três tipos.
+    await insert("conntrack_clear", "antiga-1");
+    await insert(
+      "port_forward",
+      "antiga-2",
+      '{"protocol":"tcp","externalPort":80,"internalIp":"10.0.0.9","internalPort":80}',
+    );
+    await insert("dmz", "antiga-3", '{"internalIp":"10.0.0.9"}');
+    await client.query("SAVEPOINT antes_da_006");
+    await assert.rejects(
+      insert("port_forward_remove", "antes-da-006"),
+      (error) => error.code === "23514",
+    );
+    await client.query("ROLLBACK TO SAVEPOINT antes_da_006");
+    await client.query("COMMIT");
+
+    const applied = await migrateSchema({ client });
+    assert.deepEqual(applied.applied, ["006-router-operation-removals.sql"]);
+    assert.deepEqual((await migrateSchema({ client })).applied, []);
+
+    const { rows: kept } = await client.query(
+      "SELECT type, idempotency_key FROM router_operations ORDER BY id",
+    );
+    assert.deepEqual(
+      kept.map((row) => [row.type, row.idempotency_key]),
+      [
+        ["conntrack_clear", "antiga-1"],
+        ["port_forward", "antiga-2"],
+        ["dmz", "antiga-3"],
+      ],
+      "nenhuma operação anterior se perde",
+    );
+
+    await insert("port_forward_remove", "nova-1");
+    await insert("dmz_remove", "nova-2");
+    await assert.rejects(
+      insert("firewall_flush", "invalido"),
+      (error) => error.code === "23514",
+    );
+    const {
+      rows: [{ total }],
+    } = await client.query("SELECT count(*)::int AS total FROM router_operations");
+    assert.equal(total, 5);
+  } finally {
+    client.release();
+  }
+});
+
+test("removal flows: remove port forward and deactivate DMZ confirm by positive read, replay idempotently and audit", async (t) => {
+  const { db, company, router, operator, viewer, state, routerService } =
+    await setupRemovalFixture(t);
+  const url = opsPath(company.id, router.id);
+
+  // Cria pelo fluxo normal e depois desfaz.
+  const created = await operator.request(url, {
+    type: "port_forward",
+    parameters: PF_PARAMS,
+    idempotencyKey: "pf-criar",
+  });
+  assert.equal(created.status, 201);
+  assert.equal(created.data.status, "confirmed");
+  const createdDmz = await operator.request(url, {
+    type: "dmz",
+    parameters: DMZ_PARAMS,
+    idempotencyKey: "dmz-criar",
+  });
+  assert.equal(createdDmz.status, 201);
+  assert.equal(state.portForwards.length, 1);
+  assert.equal(state.dmz.enabled, true);
+
+  const removed = await operator.request(url, {
+    type: "port_forward_remove",
+    parameters: { ...PF_PARAMS, protocol: "TCP", externalPort: "8443" },
+    idempotencyKey: "pf-remover",
+  });
+  assert.equal(removed.status, 201);
+  assert.equal(removed.data.status, "confirmed");
+  assert.equal(removed.data.type, "port_forward_remove");
+  assert.deepEqual(removed.data.parameters, PF_PARAMS);
+  assert.equal(removed.data.result.ok, true);
+  assert.equal(removed.data.result.message, "Redirecionamento de porta removido e verificado.");
+  assert.equal(removed.data.idempotencyKey, undefined);
+  assert.equal(state.portForwards.length, 0);
+
+  const {
+    rows: [pfRow],
+  } = await db.query(
+    "SELECT status, dispatched_at, previous_state FROM router_operations WHERE id=$1",
+    [removed.data.id],
+  );
+  assert.equal(pfRow.status, "confirmed");
+  assert.ok(pfRow.dispatched_at, "marco durável gravado antes do envio");
+  assert.equal(pfRow.previous_state.kind, "port_forward");
+  assert.equal(pfRow.previous_state.externalPort, 8443);
+  assert.equal(pfRow.previous_state.wan, "wan1");
+  assert.match(pfRow.previous_state.comment, /^corz-panel:pf:v1;/);
+
+  const dmzRemoved = await operator.request(url, {
+    type: "dmz_remove",
+    parameters: DMZ_PARAMS,
+    idempotencyKey: "dmz-remover",
+  });
+  assert.equal(dmzRemoved.status, 201);
+  assert.equal(dmzRemoved.data.status, "confirmed");
+  assert.equal(dmzRemoved.data.result.message, "DMZ desativada e verificada.");
+  assert.equal(state.dmz.enabled, false);
+  const {
+    rows: [dmzRow],
+  } = await db.query("SELECT previous_state, dispatched_at FROM router_operations WHERE id=$1", [
+    dmzRemoved.data.id,
+  ]);
+  assert.ok(dmzRow.dispatched_at);
+  assert.equal(dmzRow.previous_state.kind, "dmz");
+  assert.equal(dmzRow.previous_state.internalIp, "192.168.112.50");
+  assert.deepEqual(
+    dmzRow.previous_state.managementExceptions.map((item) => item.port),
+    [443],
+  );
+
+  // Repetir a mesma chave devolve a operação existente sem executar de novo.
+  const executesBefore = countStep(routerService, "execute");
+  const replay = await operator.request(url, {
+    type: "port_forward_remove",
+    parameters: PF_PARAMS,
+    idempotencyKey: "pf-remover",
+  });
+  assert.equal(replay.status, 200);
+  assert.equal(replay.data.id, removed.data.id);
+  assert.equal(countStep(routerService, "execute"), executesBefore);
+
+  // Mesma chave com outro payload (ou outro tipo) é conflito.
+  assert.equal(
+    (
+      await operator.request(url, {
+        type: "port_forward_remove",
+        parameters: { ...PF_PARAMS, externalPort: 8444 },
+        idempotencyKey: "pf-remover",
+      })
+    ).status,
+    409,
+  );
+  assert.equal(
+    (
+      await operator.request(url, {
+        type: "dmz_remove",
+        parameters: DMZ_PARAMS,
+        idempotencyKey: "pf-remover",
+      })
+    ).status,
+    409,
+  );
+
+  // O histórico mostra as duas remoções com os parâmetros que o painel exibe.
+  const history = await viewer.request(`${url}?limit=10`);
+  assert.equal(history.status, 200);
+  assert.deepEqual(
+    history.data.items.map((item) => item.type),
+    ["dmz_remove", "port_forward_remove", "dmz", "port_forward"],
+  );
+  assert.deepEqual(history.data.items[0].parameters, DMZ_PARAMS);
+
+  const { rows: audits } = await db.query(
+    "SELECT action, result, target FROM security_audit WHERE action LIKE 'router.operation.%' ORDER BY id",
+  );
+  assert.equal(audits.filter((row) => row.action === "router.operation.reserved").length, 4);
+  assert.equal(
+    audits.filter((row) => row.action === "router.operation.finished" && row.result === "confirmed")
+      .length,
+    4,
+  );
+  assert.equal(JSON.stringify(audits).includes("corz-panel"), false, "auditoria não carrega o retrato da regra");
+});
+
+test("removal: missing rule fails before sending, never sets dispatched_at and does not block the router", async (t) => {
+  const { db, company, router, operator, state, routerService } = await setupRemovalFixture(t);
+  const url = opsPath(company.id, router.id);
+
+  const executesBefore = countStep(routerService, "execute");
+  for (const [type, parameters, key] of [
+    ["port_forward_remove", PF_PARAMS, "pf-sumiu"],
+    ["dmz_remove", DMZ_PARAMS, "dmz-sumiu"],
+  ]) {
+    const missing = await operator.request(url, { type, parameters, idempotencyKey: key });
+    assert.equal(missing.status, 201);
+    assert.equal(missing.data.status, "failed");
+    assert.equal(missing.data.result.code, "rule_not_found");
+    assert.match(missing.data.result.message, /não existe mais/);
+    const {
+      rows: [row],
+    } = await db.query("SELECT dispatched_at, previous_state FROM router_operations WHERE id=$1", [
+      missing.data.id,
+    ]);
+    assert.equal(row.dispatched_at, null);
+    assert.equal(row.previous_state, null);
+  }
+  assert.equal(countStep(routerService, "execute"), executesBefore, "nada foi enviado ao equipamento");
+
+  // Leitura que não devolve o retrato da regra também falha antes do envio.
+  routerService.setOpenTarget(async () => ({
+    async readState() {
+      return { lanNetworks: ["192.168.112.0/24"], wanTargets: ["wan1"] };
+    },
+    async execute() {
+      throw new Error("execute não pode ser chamado");
+    },
+    async verify() {
+      throw new Error("verify não pode ser chamado");
+    },
+    async close() {},
+  }));
+  const noSnapshot = await operator.request(url, {
+    type: "port_forward_remove",
+    parameters: PF_PARAMS,
+    idempotencyKey: "pf-sem-retrato",
+  });
+  assert.equal(noSnapshot.data.status, "failed");
+  assert.equal(noSnapshot.data.result.code, "rule_not_found");
+
+  // Retrato de outra regra (porta diferente) também não passa.
+  routerService.setOpenTarget(async () => ({
+    async readState() {
+      return {
+        lanNetworks: ["192.168.112.0/24"],
+        wanTargets: ["wan1"],
+        removal: {
+          snapshot: {
+            kind: "port_forward",
+            wan: "wan1",
+            protocol: "tcp",
+            externalPort: 9999,
+            internalIp: PF_PARAMS.internalIp,
+            internalPort: PF_PARAMS.internalPort,
+            comment: "corz-panel:pf:v1;outra",
+            ruleId: "*A9",
+          },
+        },
+      };
+    },
+    async execute() {
+      throw new Error("execute não pode ser chamado");
+    },
+    async close() {},
+  }));
+  const wrongSnapshot = await operator.request(url, {
+    type: "port_forward_remove",
+    parameters: PF_PARAMS,
+    idempotencyKey: "pf-retrato-errado",
+  });
+  assert.equal(wrongSnapshot.data.status, "failed");
+  assert.equal(wrongSnapshot.data.result.code, "rule_not_found");
+
+  // Falhas antes do envio não bloqueiam: com a regra de volta, a remoção funciona.
+  routerService.setOpenTarget(null);
+  state.portForwards.push({ ...PF_PARAMS });
+  const retry = await operator.request(url, {
+    type: "port_forward_remove",
+    parameters: PF_PARAMS,
+    idempotencyKey: "pf-de-novo",
+  });
+  assert.equal(retry.status, 201);
+  assert.equal(retry.data.status, "confirmed");
+});
+
+test("removal: ACK without effect becomes inconclusive and blocks the router until it is resolved", async (t) => {
+  const { db, company, router, operator, state } = await setupRemovalFixture(t);
+  const url = opsPath(company.id, router.id);
+  state.portForwards.push({ ...PF_PARAMS });
+  state.ackWithoutEffect = true;
+
+  const sent = await operator.request(url, {
+    type: "port_forward_remove",
+    parameters: PF_PARAMS,
+    idempotencyKey: "pf-ack-sem-efeito",
+  });
+  assert.equal(sent.status, 201);
+  assert.equal(sent.data.status, "inconclusive");
+  assert.equal(sent.data.result.code, "verification_failed");
+  const {
+    rows: [row],
+  } = await db.query("SELECT dispatched_at, previous_state FROM router_operations WHERE id=$1", [
+    sent.data.id,
+  ]);
+  assert.ok(row.dispatched_at);
+  assert.equal(row.previous_state.kind, "port_forward");
+  assert.equal(state.portForwards.length, 1, "a regra continua no equipamento");
+
+  const blocked = await operator.request(url, {
+    type: "dmz_remove",
+    parameters: DMZ_PARAMS,
+    idempotencyKey: "dmz-bloqueada",
+  });
+  assert.equal(blocked.status, 409);
+  assert.match(blocked.data.error, /inconclusiva/);
+  const {
+    rows: [{ total }],
+  } = await db.query("SELECT count(*)::int AS total FROM router_operations");
+  assert.equal(total, 1, "o pedido bloqueado não cria operação");
+
+  // Depois da resolução (fluxo administrativo coberto em outro teste), a remoção volta a funcionar.
+  await db.query(
+    "UPDATE router_operations SET resolved_at=now(), resolved_by=$1, resolution_reason='Conferido no equipamento' WHERE id=$2",
+    [operator.user.id, sent.data.id],
+  );
+  state.ackWithoutEffect = false;
+  const again = await operator.request(url, {
+    type: "port_forward_remove",
+    parameters: PF_PARAMS,
+    idempotencyKey: "pf-depois-da-resolucao",
+  });
+  assert.equal(again.status, 201);
+  assert.equal(again.data.status, "confirmed");
+  assert.equal(state.portForwards.length, 0);
+});
+
+test("removal permissions: viewer cannot post but can list, swapped IDs return 404, unpublished action returns 409, strong auth required", async (t) => {
+  const {
+    db,
+    adminReq,
+    inviteAndActivate,
+    insertRouter,
+    company,
+    router,
+    operator,
+    viewer,
+    state,
+    routerService,
+  } = await setupRemovalFixture(t);
+  state.portForwards.push({ ...PF_PARAMS });
+  const url = opsPath(company.id, router.id);
+  const body = (key) => ({ type: "port_forward_remove", parameters: PF_PARAMS, idempotencyKey: key });
+
+  // Leitor da empresa: 403 até com corpo inválido; consulta liberada.
+  assert.equal((await viewer.request(url, body("leitor-1"))).status, 403);
+  assert.equal((await viewer.request(url, {})).status, 403);
+  assert.equal((await viewer.request(rulesPath(company.id, router.id))).status, 200);
+
+  // Leitor global: nunca.
+  const globalViewer = await inviteAndActivate({
+    name: "Leitor Global",
+    username: "viewer.global.d",
+    role: "viewer",
+  });
+  assert.equal((await globalViewer.request(url, body("global-1"))).status, 403);
+  assert.equal((await globalViewer.request(rulesPath(company.id, router.id))).status, 403);
+
+  // IDs trocados entre empresas: 404 antes de qualquer outra regra.
+  const otherCompany = (await adminReq("/companies", { name: "Outra empresa" })).data;
+  const otherRouter = await insertRouter({
+    companyId: otherCompany.id,
+    availableActions: ALL_ACTIONS,
+  });
+  for (const client of [operator.request, viewer.request]) {
+    assert.equal((await client(opsPath(company.id, otherRouter.id), body("troca-1"))).status, 404);
+    assert.equal((await client(opsPath(otherCompany.id, router.id), body("troca-2"))).status, 404);
+    assert.equal((await client(rulesPath(company.id, otherRouter.id))).status, 404);
+    assert.equal((await client(rulesPath(otherCompany.id, router.id))).status, 404);
+    assert.equal((await client(rulesPath(company.id, 999999))).status, 404);
+  }
+  assert.equal(
+    countStep(routerService, "listManagedRules"),
+    1,
+    "só a leitura legítima do leitor abre o equipamento",
+  );
+
+  // Validação: a WAN é obrigatória na remoção.
+  const { wan: _wan, ...withoutWan } = PF_PARAMS;
+  assert.equal(
+    (await operator.request(url, { type: "port_forward_remove", parameters: withoutWan, idempotencyKey: "sem-wan" })).status,
+    400,
+  );
+  assert.equal(
+    (await operator.request(url, { type: "dmz_remove", parameters: { internalIp: "192.168.112.50" }, idempotencyKey: "sem-wan-2" })).status,
+    400,
+  );
+  assert.equal(
+    (await operator.request(url, { type: "port_forward_remove", parameters: { ...PF_PARAMS, wan: "wan9" }, idempotencyKey: "wan-nao-autorizada" })).status,
+    400,
+  );
+  assert.equal(
+    (await operator.request(url, { type: "dmz_remove", parameters: { ...DMZ_PARAMS, extra: 1 }, idempotencyKey: "extra" })).status,
+    400,
+  );
+
+  // Ação despublicada: 409 sem abrir o equipamento.
+  const opens = countStep(routerService, "openTarget");
+  routerService.setActionsFor(() => ["conntrack_clear", "port_forward", "dmz"]);
+  const unpublished = await operator.request(url, body("despublicada"));
+  assert.equal(unpublished.status, 409);
+  assert.match(unpublished.data.error, /não disponível/);
+  assert.equal(countStep(routerService, "openTarget"), opens);
+  routerService.setActionsFor(null);
+
+  // Reautenticação forte vencida: 403 até reautenticar.
+  await db.query("UPDATE sessions SET strong_at=$1 WHERE user_id=$2", [
+    Date.now() - 6 * 60000,
+    operator.user.id,
+  ]);
+  assert.equal((await operator.request(url, body("sessao-velha"))).status, 403);
+  assert.equal(state.portForwards.length, 1);
+  assert.equal((await operator.request("/auth/reauth", { password })).status, 200);
+  const afterReauth = await operator.request(url, body("sessao-velha"));
+  assert.equal(afterReauth.status, 201);
+  assert.equal(afterReauth.data.status, "confirmed");
+  assert.equal(state.portForwards.length, 0);
+
+  // A listagem não exige reautenticação forte, mesmo com a sessão antiga.
+  await db.query("UPDATE sessions SET strong_at=$1 WHERE user_id=$2", [
+    Date.now() - 6 * 60000,
+    viewer.user.id,
+  ]);
+  assert.equal((await viewer.request(rulesPath(company.id, router.id))).status, 200);
+});
+
+test("removal: running or unresolved inconclusive operation blocks new removals but never the listing", async (t) => {
+  const { db, company, router, operator, viewer, state, routerService } =
+    await setupRemovalFixture(t);
+  const url = opsPath(company.id, router.id);
+  state.portForwards.push({ ...PF_PARAMS });
+  state.dmz = { enabled: true, internalIp: DMZ_PARAMS.internalIp, wan: "wan1" };
+
+  const {
+    rows: [pending],
+  } = await db.query(
+    `INSERT INTO router_operations(company_id,router_id,user_id,config_version,type,parameters,idempotency_key,status)
+     VALUES($1,$2,$3,1,'conntrack_clear','{}'::jsonb,'pendente','running') RETURNING id`,
+    [company.id, router.id, operator.user.id],
+  );
+  for (const [type, parameters, key] of [
+    ["port_forward_remove", PF_PARAMS, "bloq-pf"],
+    ["dmz_remove", DMZ_PARAMS, "bloq-dmz"],
+  ]) {
+    const running = await operator.request(url, { type, parameters, idempotencyKey: key });
+    assert.equal(running.status, 409);
+    assert.match(running.data.error, /em execução/);
+  }
+  const listedWhileRunning = await viewer.request(rulesPath(company.id, router.id));
+  assert.equal(listedWhileRunning.status, 200);
+  assert.equal(listedWhileRunning.data.available, true);
+  assert.equal(listedWhileRunning.data.portForwards.length, 1);
+
+  await db.query(
+    "UPDATE router_operations SET status='inconclusive', finished_at=now() WHERE id=$1",
+    [pending.id],
+  );
+  const inconclusive = await operator.request(url, {
+    type: "dmz_remove",
+    parameters: DMZ_PARAMS,
+    idempotencyKey: "bloq-dmz-2",
+  });
+  assert.equal(inconclusive.status, 409);
+  assert.match(inconclusive.data.error, /inconclusiva/);
+  assert.equal((await viewer.request(rulesPath(company.id, router.id))).status, 200);
+  assert.equal(countStep(routerService, "execute"), 0);
+  assert.equal(state.dmz.enabled, true, "nada foi desativado");
+  assert.equal(state.portForwards.length, 1);
+});
+
+test("managed-rules endpoint: read-only live listing, unavailable devices, sanitized errors and timeout", async (t) => {
+  const { db, adminReq, insertRouter, company, router, viewer, operator, state, routerService } =
+    await setupRemovalFixture(t, { operationTimeoutMs: 150 });
+  const url = rulesPath(company.id, router.id);
+  const operationRows = async () =>
+    (await db.query("SELECT count(*)::int AS total FROM router_operations")).rows[0].total;
+
+  state.portForwards.push({ ...PF_PARAMS });
+  state.dmz = { enabled: true, internalIp: DMZ_PARAMS.internalIp, wan: "wan1" };
+  state.divergent = 2;
+  const listed = await viewer.request(url);
+  assert.equal(listed.status, 200);
+  assert.equal(listed.data.available, true);
+  assert.deepEqual(listed.data.portForwards, [PF_PARAMS]);
+  assert.deepEqual(listed.data.dmz, [DMZ_PARAMS]);
+  assert.equal(listed.data.divergent, 2);
+  assert.match(listed.data.readAt, /^\d{4}-\d{2}-\d{2}T/);
+  assert.equal(await operationRows(), 0, "a leitura nunca cria operação");
+  assert.equal(countStep(routerService, "execute"), 0);
+  assert.equal(countStep(routerService, "close"), 1, "o alvo é sempre fechado");
+  const listCall = routerService.calls.find((c) => c.step === "listManagedRules");
+  assert.deepEqual(listCall.wanTargets, ["wan1"]);
+  const { rows: auditRows } = await db.query(
+    "SELECT action FROM security_audit WHERE action LIKE 'router.operation.%'",
+  );
+  assert.deepEqual(auditRows, [], "listagem não gera trilha de operação");
+
+  // O operador e o admin também leem.
+  assert.equal((await operator.request(url)).status, 200);
+  assert.equal((await adminReq(url)).status, 200);
+
+  // Sem NAT publicado (só conntrack): indisponível, sem abrir o equipamento.
+  const conntrackOnly = await insertRouter({
+    companyId: company.id,
+    name: "Só conntrack",
+    host: "10.20.0.9",
+    availableActions: ["conntrack_clear"],
+  });
+  const opensBefore = countStep(routerService, "openTarget");
+  const unavailable = await viewer.request(rulesPath(company.id, conntrackOnly.id));
+  assert.equal(unavailable.status, 200);
+  assert.deepEqual(unavailable.data, {
+    available: false,
+    portForwards: [],
+    dmz: [],
+    divergent: 0,
+    readAt: null,
+  });
+  assert.equal(countStep(routerService, "openTarget"), opensBefore);
+
+  // Equipamento inativo e topologia sem WAN: também indisponível, sem erro técnico.
+  const inactive = await insertRouter({
+    companyId: company.id,
+    name: "Inativo",
+    host: "10.20.0.10",
+    active: false,
+    availableActions: ALL_ACTIONS,
+  });
+  assert.equal((await adminReq(rulesPath(company.id, inactive.id))).data.available, false);
+  const noWan = await insertRouter({
+    companyId: company.id,
+    name: "Sem WAN",
+    host: "10.20.0.11",
+    wanTargets: [],
+    availableActions: ALL_ACTIONS,
+  });
+  assert.equal((await viewer.request(rulesPath(company.id, noWan.id))).data.available, false);
+  assert.equal(countStep(routerService, "openTarget"), opensBefore);
+
+  // Alvo sem suporte a listagem: erro sanitizado.
+  routerService.setOpenTarget(async () => ({
+    async close() {
+      routerService.calls.push({ step: "close" });
+    },
+  }));
+  const noSupport = await viewer.request(url);
+  assert.equal(noSupport.status, 502);
+
+  // Erro do equipamento com segredo no texto: resposta sanitizada.
+  routerService.setOpenTarget(null);
+  state.listError = Object.assign(new Error("auth failed password=segredo-bruto 10.20.0.1"), {
+    code: "AUTH_FAILED",
+  });
+  const failed = await viewer.request(url);
+  assert.equal(failed.status, 502);
+  assert.equal(JSON.stringify(failed.data).includes("segredo-bruto"), false);
+  assert.equal(JSON.stringify(failed.data).includes("10.20.0.1"), false);
+  assert.ok(failed.data.error.length > 0);
+  delete state.listError;
+
+  // Equipamento lento: respeita o tempo limite configurado.
+  state.listDelayMs = 5000;
+  const startedAt = Date.now();
+  const slow = await viewer.request(url);
+  assert.equal(slow.status, 504);
+  assert.ok(Date.now() - startedAt < 3000, "respeita o tempo limite configurado");
+  delete state.listDelayMs;
+
+  assert.equal(await operationRows(), 0);
+  assert.equal(countStep(routerService, "execute"), 0);
+  assert.equal(
+    countStep(routerService, "close"),
+    countStep(routerService, "openTarget"),
+    "todo alvo aberto é fechado",
+  );
+});
+
+test("reconcileInterrupted for removals: confirms only proven absence and keeps doubt as inconclusive", async (t) => {
+  const { db, company, router, operator, routerService } = await setupRemovalFixture(t);
+  const reconcile = () =>
+    createRouterOperations({
+      db,
+      routerService,
+      operationTimeoutMs: 2000,
+    }).reconcileInterrupted();
+  const seedRunning = async (type, parameters, key, { dispatched = true } = {}) => {
+    const {
+      rows: [row],
+    } = await db.query(
+      `INSERT INTO router_operations(company_id,router_id,user_id,config_version,type,parameters,idempotency_key,status,dispatched_at,previous_state)
+       VALUES($1,$2,$3,1,$4,$5::jsonb,$6,'running',${dispatched ? "now()" : "NULL"},$7::jsonb) RETURNING id`,
+      [
+        company.id,
+        router.id,
+        operator.user.id,
+        type,
+        JSON.stringify(parameters),
+        key,
+        JSON.stringify({ kind: type === "dmz_remove" ? "dmz" : "port_forward", wan: "wan1" }),
+      ],
+    );
+    return row.id;
+  };
+  const rowOf = async (id) =>
+    (await db.query("SELECT status, result FROM router_operations WHERE id=$1", [id])).rows[0];
+  const resolve = (id) =>
+    db.query(
+      "UPDATE router_operations SET resolved_at=now(), resolved_by=$1, resolution_reason='ok' WHERE id=$2 AND status='inconclusive'",
+      [operator.user.id, id],
+    );
+  const verifyCalls = [];
+  const useVerify = (fn) =>
+    routerService.setOpenTarget(async () => ({
+      async execute() {
+        throw new Error("reconcileInterrupted nunca reenvia execute");
+      },
+      async verify(req) {
+        verifyCalls.push(req);
+        return fn(req);
+      },
+      async close() {},
+    }));
+
+  // 1) Ausência comprovada por leitura positiva => confirmed.
+  useVerify(() => ({ verified: true }));
+  const absentPf = await seedRunning("port_forward_remove", PF_PARAMS, "rec-pf");
+  assert.deepEqual(await reconcile(), { checked: 1, confirmed: 1, inconclusive: 0 });
+  const confirmedRow = await rowOf(absentPf);
+  assert.equal(confirmedRow.status, "confirmed");
+  assert.equal(confirmedRow.result.reconciled, true);
+  assert.equal(verifyCalls.at(-1).reconcile, true);
+  assert.equal(verifyCalls.at(-1).type, "port_forward_remove");
+  assert.deepEqual(verifyCalls.at(-1).parameters, PF_PARAMS);
+
+  // 2) DMZ idem.
+  const absentDmz = await seedRunning("dmz_remove", DMZ_PARAMS, "rec-dmz");
+  assert.deepEqual(await reconcile(), { checked: 1, confirmed: 1, inconclusive: 0 });
+  assert.equal((await rowOf(absentDmz)).status, "confirmed");
+
+  // 3) Regra ainda presente (ou DMZ sem a exceção removida) => inconclusive.
+  useVerify(() => ({ verified: false }));
+  const stillThere = await seedRunning("port_forward_remove", PF_PARAMS, "rec-presente");
+  assert.deepEqual(await reconcile(), { checked: 1, confirmed: 0, inconclusive: 1 });
+  assert.equal((await rowOf(stillThere)).status, "inconclusive");
+  await resolve(stillThere);
+
+  // 4) Erro de leitura (inclusive com texto sensível) => inconclusive e nunca confirmado.
+  useVerify(() => {
+    throw new Error("password=segredo-bruto");
+  });
+  const unreadable = await seedRunning("dmz_remove", DMZ_PARAMS, "rec-erro");
+  assert.deepEqual(await reconcile(), { checked: 1, confirmed: 0, inconclusive: 1 });
+  const unreadableRow = await rowOf(unreadable);
+  assert.equal(unreadableRow.status, "inconclusive");
+  assert.equal(JSON.stringify(unreadableRow.result).includes("segredo-bruto"), false);
+  await resolve(unreadable);
+
+  // 5) Sem marco durável de envio, nem se tenta ler: inconclusive.
+  const verifiesBefore = verifyCalls.length;
+  useVerify(() => ({ verified: true }));
+  const neverSent = await seedRunning("port_forward_remove", PF_PARAMS, "rec-sem-envio", {
+    dispatched: false,
+  });
+  assert.deepEqual(await reconcile(), { checked: 1, confirmed: 0, inconclusive: 1 });
+  assert.equal((await rowOf(neverSent)).status, "inconclusive");
+  assert.equal(verifyCalls.length, verifiesBefore);
+  await resolve(neverSent);
+
+  // 6) Configuração do equipamento mudou depois da operação: não confirma por leitura.
+  await db.query(
+    "UPDATE routers SET config_version=2, connection_tested_version=2 WHERE id=$1",
+    [router.id],
+  );
+  const changedConfig = await seedRunning("dmz_remove", DMZ_PARAMS, "rec-config");
+  assert.deepEqual(await reconcile(), { checked: 1, confirmed: 0, inconclusive: 1 });
+  assert.equal((await rowOf(changedConfig)).status, "inconclusive");
+  assert.equal(verifyCalls.length, verifiesBefore);
 });

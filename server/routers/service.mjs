@@ -111,6 +111,18 @@ function assertBodyObject(body) {
   }
 }
 
+// Desfazer herda a publicação da criação correspondente.
+const NAT_ACTIONS = new Set([
+  "port_forward",
+  "dmz",
+  "port_forward_remove",
+  "dmz_remove",
+]);
+const REMOVAL_COUNTERPART = Object.freeze({
+  port_forward_remove: "port_forward",
+  dmz_remove: "dmz",
+});
+
 function arraysEqual(a, b) {
   return a.length === b.length && a.every((v, i) => v === b[i]);
 }
@@ -182,7 +194,7 @@ export function createRouterService({ db, config, adapters = null, repository = 
     const natReady = nat.ready && !freshMikrotikIncomplete;
 
     const filtered = rawSupported.filter((action) => {
-      if (action === "port_forward" || action === "dmz") return natReady;
+      if (NAT_ACTIONS.has(action)) return natReady;
       return action === "conntrack_clear";
     });
 
@@ -195,7 +207,9 @@ export function createRouterService({ db, config, adapters = null, repository = 
         Object.hasOwn(routerRow, "availableActions"));
     if (hasPersistedActions) {
       const persisted = new Set(r.availableActions);
-      return filtered.filter((action) => persisted.has(action));
+      return filtered.filter((action) =>
+        persisted.has(REMOVAL_COUNTERPART[action] ?? action),
+      );
     }
     return filtered;
   }
@@ -677,6 +691,18 @@ export function createRouterService({ db, config, adapters = null, repository = 
         },
         async verify(context, options) {
           return handle.verify(context, options);
+        },
+        async listManagedRules(context, options) {
+          const canList = allowedAtOpen.some(
+            (action) => REMOVAL_COUNTERPART[action] !== undefined,
+          );
+          if (!canList || typeof handle.listManagedRules !== "function") {
+            const err = new HttpError(409, "Leitura de regras indisponível para este roteador.");
+            err.code = "PRECONDITION_FAILED";
+            err.preSend = true;
+            throw err;
+          }
+          return handle.listManagedRules(context, options);
         },
         async close() {
           await handle.close();

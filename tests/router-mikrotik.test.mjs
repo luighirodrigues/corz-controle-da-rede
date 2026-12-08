@@ -754,11 +754,13 @@ test("supportedActions stays closed by default and unlocks only exact bench cand
 
   const benchAdapter = createMikrotikRouterOsAdapter({ benchHost: "192.168.112.2" });
 
-  // Exact match + complete topology -> all 3 actions
+  // Exact match + complete topology -> all 3 actions plus the undo of NAT rules
   assert.deepEqual(benchAdapter.supportedActions(baseCtx), [
     "conntrack_clear",
     "port_forward",
     "dmz",
+    "port_forward_remove",
+    "dmz_remove",
   ]);
 
   // Different managementHost -> empty
@@ -824,7 +826,7 @@ test("supportedActions stays closed by default and unlocks only exact bench cand
   const v6Adapter = createMikrotikRouterOsAdapter({ benchHost: "fd00:20:0:0::1" });
   assert.deepEqual(
     v6Adapter.supportedActions({ ...baseCtx, managementHost: "fd00:20::1" }),
-    ["conntrack_clear", "port_forward", "dmz"],
+    ["conntrack_clear", "port_forward", "dmz", "port_forward_remove", "dmz_remove"],
   );
 });
 
@@ -931,7 +933,13 @@ test("the production NAT bench opt-in allows port forward, DMZ and conntrack on 
     routerMikrotikNatBenchHost: host,
     routerMikrotikConntrackBenchHost: host,
   }).resolve({ brand: "mikrotik", model, transport: "https" });
-  assert.deepEqual(adapter.supportedActions(diagnosis), ["conntrack_clear", "port_forward", "dmz"]);
+  assert.deepEqual(adapter.supportedActions(diagnosis), [
+    "conntrack_clear",
+    "port_forward",
+    "dmz",
+    "port_forward_remove",
+    "dmz_remove",
+  ]);
   assert.deepEqual(adapter.supportedActions({ ...diagnosis, managementHost: "192.168.112.3" }), []);
   assert.deepEqual(adapter.supportedActions({ ...diagnosis, observedModel: "RB760iGS" }), []);
   assert.deepEqual(adapter.supportedActions({ ...diagnosis, firmware: "7.24.8 (long-term)" }), []);
@@ -1381,14 +1389,22 @@ test("supportedActions without fresh observedState intersects persisted availabl
       ...basePersisted,
       availableActions: ["conntrack_clear", "port_forward", "unknown_extra"],
     }),
-    ["conntrack_clear", "port_forward"],
+    ["conntrack_clear", "port_forward", "port_forward_remove"],
   );
   assert.deepEqual(
     benchAdapter.supportedActions({
       ...basePersisted,
       availableActions: ["conntrack_clear", "port_forward", "dmz"],
     }),
-    ["conntrack_clear", "port_forward", "dmz"],
+    ["conntrack_clear", "port_forward", "dmz", "port_forward_remove", "dmz_remove"],
+  );
+  // O desfazer nunca aparece sozinho: sem a criação correspondente persistida, fica fechado.
+  assert.deepEqual(
+    benchAdapter.supportedActions({
+      ...basePersisted,
+      availableActions: ["conntrack_clear", "port_forward_remove", "dmz_remove"],
+    }),
+    ["conntrack_clear"],
   );
   assert.deepEqual(
     benchAdapter.supportedActions({
