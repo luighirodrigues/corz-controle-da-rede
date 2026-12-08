@@ -877,23 +877,25 @@ function RouterWorkspace({
             </p>
           ) : (
             <>
-              <div className="action-tabs" role="tablist" aria-label="Ações disponíveis">
-                {availableActions.map((actionKey) => (
-                  <button
-                    key={actionKey}
-                    type="button"
-                    role="tab"
-                    aria-selected={selectedAction === actionKey}
-                    className={`button ${
-                      selectedAction === actionKey ? 'button-primary' : 'button-secondary'
-                    }`}
-                    disabled={Boolean(frozenAttempt) || opBusy}
-                    onClick={() => setSelectedAction(actionKey)}
-                  >
-                    {operationTypeLabel(actionKey)}
-                  </button>
-                ))}
-              </div>
+              {availableActions.length > 1 ? (
+                <div className="action-tabs" role="tablist" aria-label="Ações disponíveis">
+                  {availableActions.map((actionKey) => (
+                    <button
+                      key={actionKey}
+                      type="button"
+                      role="tab"
+                      aria-selected={selectedAction === actionKey}
+                      className={`button ${
+                        selectedAction === actionKey ? 'button-primary' : 'button-secondary'
+                      }`}
+                      disabled={Boolean(frozenAttempt) || opBusy}
+                      onClick={() => setSelectedAction(actionKey)}
+                    >
+                      {operationTypeLabel(actionKey)}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
 
               <form onSubmit={prepareAttempt} className="form-stack action-form">
                 {selectedAction === 'conntrack_clear' ? (

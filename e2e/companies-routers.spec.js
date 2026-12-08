@@ -624,6 +624,25 @@ test('troca de empresa descarta seleção/parâmetros/respostas antigas e viewer
   await expect(page.getByText('Tabela conntrack limpa')).toBeVisible();
 });
 
+test('uma única ação aparece como botão direto e exige confirmação', async ({ page }) => {
+  const mock = createMockServer();
+  await mock.install(page);
+  await page.goto('/#routers');
+  await page.getByLabel('Empresa', { exact: true }).selectOption('2');
+  await page.locator('.router-card', { hasText: 'AR280 Filial' }).click();
+
+  const clearButton = page.getByRole('button', { name: 'Limpar conntrack', exact: true });
+  await expect(clearButton).toBeVisible();
+  await expect(page.getByRole('tablist', { name: 'Ações disponíveis' })).toHaveCount(0);
+  await clearButton.click();
+  const dialog = page.getByRole('dialog', { name: 'Confirmar operação' });
+  await expect(dialog).toContainText('AR280 Filial');
+  expect(mock.state.operationPayloads).toHaveLength(0);
+  await dialog.getByRole('button', { name: 'Confirmar execução', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(mock.state.operationPayloads).toMatchObject([{ type: 'conntrack_clear' }]);
+});
+
 test('confirmação com alvo/efeito, retry preserva payload congelado e mesma chave, histórico paginado e resolução admin', async ({ page }) => {
   const ops = Array.from({ length: 12 }, (_, idx) => ({
     id: 100 + idx,
