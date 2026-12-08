@@ -195,7 +195,7 @@ export default function Auth({ setup, onAuthenticated }) {
                             required
                             minLength={3}
                             maxLength={40}
-                            pattern="[a-zA-Z0-9._-]+"
+                            pattern="[a-zA-Z0-9._\-]+"
                             autoCapitalize="none"
                             spellCheck="false"
                             placeholder="Seu nome de usuário"
