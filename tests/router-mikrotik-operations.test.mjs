@@ -1086,6 +1086,7 @@ function realConnection({
   replyDst = src,
   replyDstPort = srcPort,
   counters = { "orig-packets": "6", "repl-packets": "5", "orig-bytes": "343", "repl-bytes": "417" },
+  extra = {},
 }) {
   const withPort = (key, value) => (value === undefined ? {} : { [key]: String(value) });
   return {
@@ -1102,6 +1103,7 @@ function realConnection({
     confirmed: "true",
     dying: "false",
     ...counters,
+    ...extra,
   };
 }
 
@@ -1309,6 +1311,135 @@ test("conntrack_clear: .id reaproveitado pelo RouterOS para a mesma tupla só co
     const h = conntrackOps(sim);
     await h.readState(CLEAR);
     sim.state.connections = [udp({ "orig-packets": "1", "repl-packets": "0", "orig-bytes": "242", "repl-bytes": "0" })];
+    const exec = await h.execute(CLEAR);
+    assert.equal(exec.clearedCount, 0);
+    assert.deepEqual(deletes(sim), []);
+  }
+});
+
+test("conntrack_clear: contadores iguais com tempo restante maior provam recriação; fasttrack, hw-offload e timeout ilegível não contam", async () => {
+  // Medido no hEX real pelo painel: o keepalive SIP 10.10.10.254:5060 -> 187.86.158.85:5060
+  // (1/0 pacotes) foi apagado e voltou em seguida com o mesmo .id, a mesma tupla e os MESMOS
+  // contadores; só o tempo restante subiu. Sem esse sinal a limpeza terminava inconclusiva.
+  const sipCounters = { "orig-packets": "1", "repl-packets": "0", "orig-bytes": "512", "repl-bytes": "0" };
+  const sip = (timeout, extra = {}) =>
+    realConnection({
+      id: "*228",
+      protocol: "udp",
+      src: "10.10.10.254",
+      srcPort: 5060,
+      dst: "187.86.158.85",
+      dstPort: 5060,
+      counters: sipCounters,
+      extra: { timeout, fasttrack: "false", "hw-offload": "false", ...extra },
+    });
+
+  const run = async ({ snapshot, after, ackNoEffect = false }) => {
+    const sim = createSimulatedRouterOs({ ackNoEffectOnDelete: ackNoEffect, connections: [snapshot] });
+    const h = conntrackOps(sim);
+    await h.readState(CLEAR);
+    const exec = await h.execute(CLEAR);
+    sim.state.connections = [after];
+    return { exec, ver: await h.verify({ ...CLEAR, executeResult: exec }), sim };
+  };
+
+  // a) recriada: mesmos contadores e tempo restante maior (vários formatos de duração) -> confirma
+  for (const [beforeTimeout, afterTimeout] of [
+    ["59m52s", "59m59s"],
+    ["59m52s", "1h"],
+    ["4s500ms", "5s"],
+    ["00:59:52", "00:59:59"],
+    ["23h59m46s", "1d"],
+    ["6d23h", "1w"],
+  ]) {
+    const { exec, ver } = await run({ snapshot: sip(beforeTimeout), after: sip(afterTimeout) });
+    assert.equal(exec.clearedCount, 1);
+    assert.equal(ver.verified, true, `${beforeTimeout} -> ${afterTimeout}`);
+  }
+
+  // b) mesma entrada (ACK sem efeito): mesmos contadores e tempo restante igual ou menor -> NÃO confirma
+  for (const afterTimeout of ["59m52s", "59m50s"]) {
+    const { ver } = await run({ snapshot: sip("59m52s"), after: sip(afterTimeout), ackNoEffect: true });
+    assert.equal(ver.verified, false, afterTimeout);
+  }
+
+  // c) mesma entrada que recebeu pacote: contadores maiores e tempo maior -> NÃO confirma
+  {
+    const more = realConnection({
+      id: "*228",
+      protocol: "udp",
+      src: "10.10.10.254",
+      srcPort: 5060,
+      dst: "187.86.158.85",
+      dstPort: 5060,
+      counters: { ...sipCounters, "orig-packets": "2", "orig-bytes": "1024" },
+      extra: { timeout: "1h", fasttrack: "false", "hw-offload": "false" },
+    });
+    const { ver } = await run({ snapshot: sip("59m52s"), after: more, ackNoEffect: true });
+    assert.equal(ver.verified, false);
+  }
+
+  // d) fasttrack/hw-offload: tráfego pode não passar pelos contadores -> o tempo não prova nada
+  for (const flags of [{ fasttrack: "true" }, { "hw-offload": "true" }]) {
+    const { ver } = await run({ snapshot: sip("59m52s", flags), after: sip("1h", flags), ackNoEffect: true });
+    assert.equal(ver.verified, false, JSON.stringify(flags));
+    const { ver: verAfterOnly } = await run({ snapshot: sip("59m52s"), after: sip("1h", flags), ackNoEffect: true });
+    assert.equal(verAfterOnly.verified, false, `só depois: ${JSON.stringify(flags)}`);
+  }
+
+  // e) tempo restante ausente ou ilegível em qualquer leitura -> sem prova, mesma entrada
+  for (const [beforeTimeout, afterTimeout] of [
+    [undefined, "1h"],
+    ["59m52s", undefined],
+    ["59m52s", "never"],
+    ["59m52s", "1h 2m"],
+    ["59m52s", ""],
+  ]) {
+    const { ver } = await run({ snapshot: sip(beforeTimeout), after: sip(afterTimeout), ackNoEffect: true });
+    assert.equal(ver.verified, false, `${beforeTimeout} -> ${afterTimeout}`);
+  }
+
+  // f) sem nenhum contador legível no snapshot -> o tempo sozinho não prova recriação
+  {
+    const bare = (timeout) =>
+      realConnection({
+        id: "*228",
+        protocol: "udp",
+        src: "10.10.10.254",
+        srcPort: 5060,
+        dst: "187.86.158.85",
+        dstPort: 5060,
+        counters: {},
+        extra: { timeout },
+      });
+    const { ver } = await run({ snapshot: bare("59m52s"), after: bare("1h"), ackNoEffect: true });
+    assert.equal(ver.verified, false);
+  }
+
+  // g) contadores do fasttrack também entram na regressão: fasttrack zerado prova recriação
+  {
+    const ft = (packets) =>
+      realConnection({
+        id: "*230",
+        src: "10.10.10.253",
+        srcPort: 64066,
+        dst: "152.236.18.37",
+        dstPort: 443,
+        counters: { ...sipCounters, "orig-fasttrack-packets": packets, "repl-fasttrack-packets": packets },
+        extra: { timeout: "23h59m50s", fasttrack: "true" },
+      });
+    const recreated = await run({ snapshot: ft("900"), after: ft("0") });
+    assert.equal(recreated.ver.verified, true);
+    const same = await run({ snapshot: ft("900"), after: ft("950"), ackNoEffect: true });
+    assert.equal(same.ver.verified, false);
+  }
+
+  // h) recriada entre readState e execute (mesmos contadores, tempo maior): não se apaga a entrada nova
+  {
+    const sim = createSimulatedRouterOs({ connections: [sip("59m40s")] });
+    const h = conntrackOps(sim);
+    await h.readState(CLEAR);
+    sim.state.connections = [sip("59m59s")];
     const exec = await h.execute(CLEAR);
     assert.equal(exec.clearedCount, 0);
     assert.deepEqual(deletes(sim), []);

@@ -1531,12 +1531,43 @@ function parseConnectionEntry(entry) {
     dstPort,
     tupleKey: [protocol, src, srcPort, dst, dstPort, rSrc, rSrcPort, rDst, rDstPort].join("|"),
     counters: readConntrackCounters(entry),
+    timeoutMs: parseRouterOsDurationMs(entry.timeout),
+    offloaded: asBool(entry.fasttrack) || asBool(entry["hw-offload"]),
   };
 }
 
-// Contadores de tráfego da entrada (pacotes e bytes nos dois sentidos). Só crescem enquanto
-// a entrada existe; campo ausente ou ilegível simplesmente não entra na comparação.
-const CONNTRACK_COUNTER_FIELDS = ["orig-packets", "repl-packets", "orig-bytes", "repl-bytes"];
+// Duração do RouterOS ("23h59m46s", "5s", "1w2d", "4s500ms" ou "hh:mm:ss") em milissegundos.
+// Formato desconhecido devolve `undefined` e a duração não entra na comparação.
+function parseRouterOsDurationMs(value) {
+  if (typeof value !== "string") return undefined;
+  const text = value.trim();
+  if (!text) return undefined;
+  const clock = /^(\d+):([0-5]\d):([0-5]\d)$/.exec(text);
+  if (clock) {
+    return ((Number(clock[1]) * 60 + Number(clock[2])) * 60 + Number(clock[3])) * 1000;
+  }
+  if (!/^(\d+(ms|w|d|h|m|s))+$/.test(text)) return undefined;
+  const unitMs = { w: 604800000, d: 86400000, h: 3600000, m: 60000, s: 1000, ms: 1 };
+  let total = 0;
+  for (const [, amount, unit] of text.matchAll(/(\d+)(ms|w|d|h|m|s)/g)) {
+    total += Number(amount) * unitMs[unit];
+  }
+  return Number.isSafeInteger(total) ? total : undefined;
+}
+
+// Contadores de tráfego da entrada (pacotes e bytes nos dois sentidos, inclusive os do
+// fasttrack). Só crescem enquanto a entrada existe; campo ausente ou ilegível simplesmente
+// não entra na comparação.
+const CONNTRACK_COUNTER_FIELDS = [
+  "orig-packets",
+  "repl-packets",
+  "orig-bytes",
+  "repl-bytes",
+  "orig-fasttrack-packets",
+  "repl-fasttrack-packets",
+  "orig-fasttrack-bytes",
+  "repl-fasttrack-bytes",
+];
 
 function readConntrackCounters(entry) {
   const counters = {};
@@ -1553,20 +1584,38 @@ function readConntrackCounters(entry) {
   return counters;
 }
 
-// "Mesma entrada" do snapshot: mesmo `.id`, mesma tupla completa E nenhum contador menor que o
-// do snapshot. No RouterOS 7.24.7 uma conexão apagada que volta logo em seguida (broadcast UDP,
-// sessão TCP de LAN que continua trafegando) pode ser recriada reaproveitando o mesmo `.id`;
-// como contadores nunca diminuem numa entrada viva, contador menor prova que a entrada original
-// foi destruída e que esta é uma conexão nova. Sem prova (contadores iguais ou maiores, ausentes
-// ou ilegíveis) a entrada continua sendo tratada como a mesma: o erro possível é um falso
-// "ainda presente" (operação inconclusiva), nunca uma confirmação de limpeza que não aconteceu.
+// "Mesma entrada" do snapshot: mesmo `.id`, mesma tupla completa e nenhuma prova de que a
+// entrada foi recriada. No RouterOS 7.24.7 uma conexão apagada que volta logo em seguida
+// (broadcast UDP, keepalive SIP, sessão TCP de LAN que continua trafegando) pode ser recriada
+// reaproveitando o mesmo `.id`. Duas provas de recriação:
+//   1. algum contador menor que o do snapshot (contadores nunca diminuem numa entrada viva);
+//   2. todos os contadores iguais e o tempo restante (`timeout`) MAIOR que o do snapshot. O
+//      timeout de uma entrada viva só é renovado quando passa pacote por ela, e pacote
+//      aumenta os contadores; sem pacote ele só diminui. Fluxos de 1 pacote (o keepalive SIP
+//      visto na bancada: 1/0 pacotes) voltam com contadores idênticos e só este sinal os separa.
+//      Não vale para entradas com fasttrack/hw-offload, cujo tráfego pode não passar pelos
+//      contadores lidos aqui.
+// Sem prova (contadores maiores, ausentes ou ilegíveis; timeout ilegível) a entrada continua
+// sendo tratada como a mesma: o erro possível é um falso "ainda presente" (operação
+// inconclusiva), nunca uma confirmação de limpeza que não aconteceu.
 function isSameConnectionEntry(snap, current) {
   if (!current || current.tupleKey !== snap.tupleKey) return false;
   for (const [field, before] of Object.entries(snap.counters ?? {})) {
     const after = current.counters?.[field];
     if (after !== undefined && after < before) return false;
   }
-  return true;
+  return !isRecreatedByTimeout(snap, current);
+}
+
+function isRecreatedByTimeout(snap, current) {
+  if (snap.offloaded || current.offloaded) return false;
+  if (!Number.isSafeInteger(snap.timeoutMs) || !Number.isSafeInteger(current.timeoutMs)) {
+    return false;
+  }
+  if (current.timeoutMs <= snap.timeoutMs) return false;
+  const fields = Object.keys(snap.counters ?? {});
+  if (fields.length === 0) return false;
+  return fields.every((field) => current.counters?.[field] === snap.counters[field]);
 }
 
 // Conexão do próprio painel (ou de outro cliente) com o serviço de gerência do roteador:
@@ -2133,7 +2182,13 @@ export function createMikrotikOperations({
             managementEntries += 1;
             continue;
           }
-          snapshot.push({ id: parsed.id, tupleKey: parsed.tupleKey, counters: parsed.counters });
+          snapshot.push({
+            id: parsed.id,
+            tupleKey: parsed.tupleKey,
+            counters: parsed.counters,
+            timeoutMs: parsed.timeoutMs,
+            offloaded: parsed.offloaded,
+          });
         }
         conntrackSnapshot = snapshot;
         conntrackExecuted = false;
