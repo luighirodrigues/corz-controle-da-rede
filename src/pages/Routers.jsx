@@ -6,6 +6,7 @@ import {
   ArrowRight,
   CheckCircle2,
   History,
+  ListChecks,
   LoaderCircle,
   Pencil,
   Plus,
@@ -43,15 +44,20 @@ function brandLabel(brand) {
   return brand || '—';
 }
 
+// Ações de desfazer: ficam no bloco "Regras ativas no equipamento", um botão por regra,
+// e nunca entre as ações operacionais de criação.
+const REMOVAL_ACTIONS = ['port_forward_remove', 'dmz_remove'];
+const NAT_ACTIONS = ['port_forward', 'dmz', ...REMOVAL_ACTIONS];
+
 function formatOperationParams(type, params) {
   if (!params || typeof params !== 'object') return '—';
   if (type === 'conntrack_clear') return 'Todas as conexões ativas';
-  if (type === 'port_forward') {
+  if (type === 'port_forward' || type === 'port_forward_remove') {
     const proto = String(params.protocol || '').toUpperCase();
     const wan = params.wan ? ` · WAN ${params.wan}` : '';
     return `${params.externalPort}/${proto} → ${params.internalIp}:${params.internalPort}${wan}`;
   }
-  if (type === 'dmz') {
+  if (type === 'dmz' || type === 'dmz_remove') {
     const wan = params.wan ? ` · WAN ${params.wan}` : '';
     return `IP ${params.internalIp}${wan}`;
   }
@@ -70,7 +76,30 @@ function operationEffectText(type, params) {
     const wan = params.wan ? ` pela WAN ${params.wan}` : '';
     return `Expor o endereço interno ${params.internalIp} em DMZ${wan}. Tráfego de entrada não tratado por regras anteriores será encaminhado a este host.`;
   }
+  if (type === 'port_forward_remove') {
+    const wan = params.wan ? ` pela WAN ${params.wan}` : '';
+    return `Remover o redirecionamento da porta externa ${params.externalPort}/${String(params.protocol).toUpperCase()} para ${params.internalIp}:${params.internalPort}${wan}. O acesso de fora a essa porta deixa de funcionar.`;
+  }
+  if (type === 'dmz_remove') {
+    const wan = params.wan ? ` pela WAN ${params.wan}` : '';
+    return `Desativar a DMZ do endereço interno ${params.internalIp}${wan}. Esse computador deixa de receber o acesso vindo da internet que não tenha regra específica.`;
+  }
   return '';
+}
+
+// Quantidade de ações operacionais mostrada no cartão do equipamento (o desfazer não conta).
+function creationActionCount(actions) {
+  return Array.isArray(actions)
+    ? actions.filter((action) => !REMOVAL_ACTIONS.includes(action)).length
+    : 0;
+}
+
+// Resumo de uma regra ativa na lista do equipamento.
+function activeRuleSummary(kind, rule) {
+  const wan = rule.wan ? ` · WAN ${rule.wan}` : '';
+  if (kind === 'dmz') return `DMZ → ${rule.internalIp}${wan}`;
+  const proto = String(rule.protocol || '').toUpperCase();
+  return `${rule.externalPort}/${proto} → ${rule.internalIp}:${rule.internalPort}${wan}`;
 }
 
 // Textos do modal de cada ação: o que ela faz, a pergunta de confirmação e o botão de confirmar.
@@ -81,21 +110,32 @@ const ACTION_EXPLANATIONS = {
     'Encaminha uma porta do endereço de internet (WAN) do roteador para um computador da rede interna.',
   dmz:
     'Encaminha para um computador da rede interna todo acesso vindo da internet que não tenha uma regra específica. Esse computador fica exposto, então use só quando for necessário.',
+  port_forward_remove:
+    'Remove do roteador um redirecionamento de porta criado por este painel. Só a regra criada pelo painel é apagada; regras criadas fora dele não são alteradas.',
+  dmz_remove:
+    'Desativa a DMZ criada por este painel e remove também as exceções da porta de gerência criadas junto com ela. Regras criadas fora do painel não são alteradas.',
 };
 
 const ACTION_QUESTIONS = {
   conntrack_clear: 'Tem certeza de que deseja limpar o conntrack agora?',
   dmz: 'Tem certeza de que deseja expor este computador?',
+  port_forward_remove: 'Tem certeza de que deseja remover este redirecionamento?',
+  dmz_remove: 'Tem certeza de que deseja desativar a DMZ?',
 };
 
 const ACTION_CONFIRM_LABELS = {
   conntrack_clear: 'Sim, limpar conntrack',
   port_forward: 'Aplicar redirecionamento',
   dmz: 'Sim, ativar DMZ',
+  port_forward_remove: 'Sim, remover redirecionamento',
+  dmz_remove: 'Sim, desativar DMZ',
 };
 
 // Resumo do efeito no modal, mostrado só quando os campos necessários já estão preenchidos.
 function modalEffectSummary(type, params) {
+  if (REMOVAL_ACTIONS.includes(type)) {
+    return operationEffectText(type, params);
+  }
   if (type === 'port_forward') {
     if (!params.externalPort || !params.internalIp || !params.internalPort) return '';
     return operationEffectText(type, params);
@@ -534,8 +574,13 @@ function RouterWorkspace({
   const [connError, setConnError] = useState(null);
 
   const availableActions = Array.isArray(router.availableActions) ? router.availableActions : [];
+  // Desfazer não é botão de "Ações operacionais": aparece em "Regras ativas no equipamento".
+  const creationActions = availableActions.filter((action) => !REMOVAL_ACTIONS.includes(action));
   // Ação cujo modal está aberto. Cada ação tem um único botão, que abre o modal dela.
   const [actionModal, setActionModal] = useState(null);
+  // Regra do equipamento escolhida para desfazer (parâmetros exatos mostrados na lista).
+  const [removalTarget, setRemovalTarget] = useState(null);
+  const [rulesRevision, setRulesRevision] = useState(0);
 
   // Dedicated action form fields
   const [protocol, setProtocol] = useState('tcp');
@@ -578,6 +623,7 @@ function RouterWorkspace({
   useEffect(() => {
     if (actionModal && !opBusy && !availableActions.includes(actionModal)) {
       setActionModal(null);
+      setRemovalTarget(null);
       setFrozenAttempt(null);
       setOpError(null);
     }
@@ -590,6 +636,17 @@ function RouterWorkspace({
   const opsData = opsResource.data;
   const opsItems = opsData?.items ?? [];
   const opsTotal = opsData?.total ?? 0;
+
+  // Leitura ao vivo das regras criadas pelo painel: ao abrir o equipamento e a cada
+  // "Atualizar" da página (revision). Nunca escreve no equipamento.
+  const rulesResource = useResource(
+    `/companies/${company.id}/routers/${router.id}/managed-rules`,
+    revision + rulesRevision,
+  );
+  const rulesData = rulesResource.data;
+  const activePortForwards = Array.isArray(rulesData?.portForwards) ? rulesData.portForwards : [];
+  const activeDmz = Array.isArray(rulesData?.dmz) ? rulesData.dmz : [];
+  const hasActiveRules = activePortForwards.length + activeDmz.length > 0;
 
   const hasBlockingPending = opsItems.some(
     (op) => op.status === 'running' || (op.status === 'inconclusive' && !op.resolution),
@@ -649,6 +706,10 @@ function RouterWorkspace({
         ...(wan ? { wan } : {}),
       };
     }
+    if (REMOVAL_ACTIONS.includes(type)) {
+      // Desfazer usa exatamente os parâmetros da regra lida no equipamento.
+      return removalTarget ? { ...removalTarget } : {};
+    }
     return {};
   }
 
@@ -656,12 +717,23 @@ function RouterWorkspace({
     if (opBusy) return;
     setOpError(null);
     setFrozenAttempt(null);
+    setRemovalTarget(null);
+    setActionModal(actionKey);
+  }
+
+  // Um único botão por regra: clicar abre direto o modal de confirmação.
+  function openRemovalModal(actionKey, parameters) {
+    if (opBusy) return;
+    setOpError(null);
+    setFrozenAttempt(null);
+    setRemovalTarget(parameters);
     setActionModal(actionKey);
   }
 
   function closeActionModal() {
     if (opBusy) return;
     setActionModal(null);
+    setRemovalTarget(null);
     setFrozenAttempt(null);
     setOpError(null);
   }
@@ -699,9 +771,12 @@ function RouterWorkspace({
       if (!mountedRef.current || controller.signal.aborted) return;
       setFrozenAttempt(null);
       setActionModal(null);
+      setRemovalTarget(null);
       setLastOperation(result);
       setOpsPage(0);
       setOpsRevision((value) => value + 1);
+      // Qualquer operação pode mudar as regras do equipamento: relê a lista.
+      setRulesRevision((value) => value + 1);
       onRouterChanged();
       notify(`${operationTypeLabel(result.type)}: ${operationStatusMeta(result.status).label}.`);
     } catch (failure) {
@@ -887,13 +962,13 @@ function RouterWorkspace({
             <p className="muted">
               Equipamento inativo. Reative o cadastro para habilitar novas ações operacionais.
             </p>
-          ) : availableActions.length === 0 ? (
+          ) : creationActions.length === 0 ? (
             <p className="muted">
               Nenhuma ação operacional aprovada para este equipamento no momento.
             </p>
           ) : (
             <div className="action-tabs" role="group" aria-label="Ações disponíveis">
-              {availableActions.map((actionKey) => (
+              {creationActions.map((actionKey) => (
                 <button
                   key={actionKey}
                   type="button"
@@ -906,6 +981,108 @@ function RouterWorkspace({
               ))}
             </div>
           )}
+        </div>
+      </section>
+
+      <section className="panel router-section" aria-busy={rulesResource.loading}>
+        <div className="panel-heading">
+          <div>
+            <h2>
+              <ListChecks size={18} />
+              Regras ativas no equipamento
+            </h2>
+            <p>
+              O painel lê o equipamento agora e mostra só as regras que ele mesmo criou. Regras
+              criadas fora do painel não aparecem aqui e não são alteradas.
+            </p>
+          </div>
+        </div>
+        <div className="router-action-body">
+          {rulesResource.error ? (
+            <ErrorBox error={rulesResource.error} onRetry={rulesResource.retry} />
+          ) : !rulesData ? (
+            <Loading label="Lendo as regras do equipamento…" />
+          ) : !rulesData.available ? (
+            <p className="muted">
+              A leitura das regras do painel não está disponível para este equipamento.
+            </p>
+          ) : !hasActiveRules ? (
+            <Empty title="Nenhuma regra criada pelo painel neste equipamento." icon={ListChecks}>
+              Redirecionamentos e DMZ criados pelo painel aparecerão aqui.
+            </Empty>
+          ) : (
+            <ul className="active-rules" aria-label="Regras criadas pelo painel">
+              {activePortForwards.map((rule) => {
+                const summary = activeRuleSummary('port_forward', rule);
+                return (
+                  <li className="active-rule" key={`pf-${rule.wan}-${rule.protocol}-${rule.externalPort}`}>
+                    <div className="active-rule-text">
+                      <span className="active-rule-kind">Redirecionamento de porta</span>
+                      <strong>{summary}</strong>
+                    </div>
+                    {canOperate && router.active && availableActions.includes('port_forward_remove') ? (
+                      <button
+                        type="button"
+                        className="button button-secondary"
+                        aria-label={`Remover redirecionamento ${summary}`}
+                        disabled={opBusy || hasBlockingPending}
+                        onClick={() =>
+                          openRemovalModal('port_forward_remove', {
+                            protocol: rule.protocol,
+                            externalPort: rule.externalPort,
+                            internalIp: rule.internalIp,
+                            internalPort: rule.internalPort,
+                            wan: rule.wan,
+                          })
+                        }
+                      >
+                        Remover
+                      </button>
+                    ) : null}
+                  </li>
+                );
+              })}
+              {activeDmz.map((rule) => {
+                const summary = activeRuleSummary('dmz', rule);
+                return (
+                  <li className="active-rule" key={`dmz-${rule.wan}-${rule.internalIp}`}>
+                    <div className="active-rule-text">
+                      <span className="active-rule-kind">DMZ</span>
+                      <strong>{summary}</strong>
+                    </div>
+                    {canOperate && router.active && availableActions.includes('dmz_remove') ? (
+                      <button
+                        type="button"
+                        className="button button-secondary"
+                        aria-label={`Desativar DMZ de ${rule.internalIp}${rule.wan ? ` na WAN ${rule.wan}` : ''}`}
+                        disabled={opBusy || hasBlockingPending}
+                        onClick={() =>
+                          openRemovalModal('dmz_remove', {
+                            internalIp: rule.internalIp,
+                            wan: rule.wan,
+                          })
+                        }
+                      >
+                        Desativar
+                      </button>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+
+          {!rulesResource.error && rulesData?.available && rulesData.divergent > 0 ? (
+            <p className="field-hint">
+              {rulesData.divergent === 1
+                ? '1 regra com a marca do painel foi alterada ou duplicada fora do painel'
+                : `${rulesData.divergent} regras com a marca do painel foram alteradas ou duplicadas fora do painel`}
+              {' '}e, por segurança, não aparece nesta lista nem pode ser removida por aqui.
+            </p>
+          ) : null}
+          {!rulesResource.error && rulesData?.available && rulesData.readAt ? (
+            <p className="field-hint">Lido do equipamento em {dateTime(rulesData.readAt)}.</p>
+          ) : null}
         </div>
       </section>
 
@@ -1026,7 +1203,7 @@ function RouterWorkspace({
           <form onSubmit={submitAction} className="form-stack">
             <p className="modal-description">{ACTION_EXPLANATIONS[actionModal]}</p>
 
-            {(actionModal === 'port_forward' || actionModal === 'dmz') && !natReady ? (
+            {NAT_ACTIONS.includes(actionModal) && !natReady ? (
               <div className="alert alert-warning" role="status">
                 <AlertTriangle size={18} />
                 <div>
@@ -1175,10 +1352,7 @@ function RouterWorkspace({
               <button
                 type="submit"
                 className={`button ${actionModal === 'port_forward' ? 'button-primary' : 'button-danger'}`}
-                disabled={
-                  opBusy ||
-                  ((actionModal === 'port_forward' || actionModal === 'dmz') && !natReady)
-                }
+                disabled={opBusy || (NAT_ACTIONS.includes(actionModal) && !natReady)}
               >
                 {opBusy ? (
                   <>
@@ -1304,9 +1478,9 @@ function CompanyRoutersWorkspace({
                       </span>
                       <span className="router-card-meta">
                         {router.active ? 'Ativo' : 'Inativo'} ·{' '}
-                        {router.availableActions?.length
-                          ? `${router.availableActions.length} ${
-                              router.availableActions.length === 1 ? 'ação' : 'ações'
+                        {creationActionCount(router.availableActions)
+                          ? `${creationActionCount(router.availableActions)} ${
+                              creationActionCount(router.availableActions) === 1 ? 'ação' : 'ações'
                             }`
                           : 'Sem ações aprovadas'}
                       </span>

@@ -147,6 +147,10 @@ function createMockServer(initialState = {}) {
     operationPayloads: [],
     failNextOperation: initialState.failNextOperation ?? null,
     delayByPath: initialState.delayByPath ?? {},
+    // Regras criadas pelo painel e lidas ao vivo do equipamento, por equipamento.
+    managedRulesByRouter: structuredClone(initialState.managedRulesByRouter ?? {}),
+    // Quantas leituras seguidas de um equipamento devem falhar (erro sanitizado do servidor).
+    managedRulesFailures: { ...(initialState.managedRulesFailures ?? {}) },
   };
 
   async function install(page) {
@@ -376,6 +380,30 @@ function createMockServer(initialState = {}) {
         return route.fulfill({ json: router });
       }
 
+      const rulesMatch = path.match(/^\/api\/companies\/(\d+)\/routers\/(\d+)\/managed-rules$/);
+      if (rulesMatch && method === 'GET') {
+        const rid = Number(rulesMatch[2]);
+        if (state.managedRulesFailures[rid] > 0) {
+          state.managedRulesFailures[rid] -= 1;
+          return route.fulfill({
+            status: 502,
+            json: {
+              error:
+                'Não foi possível ler as regras do equipamento. Verifique a conexão e tente de novo.',
+            },
+          });
+        }
+        return route.fulfill({
+          json: state.managedRulesByRouter[rid] ?? {
+            available: false,
+            portForwards: [],
+            dmz: [],
+            divergent: 0,
+            readAt: null,
+          },
+        });
+      }
+
       const opsMatch = path.match(/^\/api\/companies\/(\d+)\/routers\/(\d+)\/operations$/);
       if (opsMatch && method === 'GET') {
         const rid = Number(opsMatch[2]);
@@ -406,6 +434,29 @@ function createMockServer(initialState = {}) {
         const existing = list.find((op) => op.idempotencyKey === body.idempotencyKey);
         if (existing) return route.fulfill({ json: existing });
 
+        // Desfazer tira a regra do equipamento simulado; a lista só muda numa nova leitura.
+        const rules = state.managedRulesByRouter[rid];
+        let summary = 'Regra aplicada e verificada';
+        if (body.type === 'port_forward_remove' && rules) {
+          rules.portForwards = rules.portForwards.filter(
+            (rule) =>
+              !(
+                rule.protocol === body.parameters.protocol &&
+                rule.externalPort === body.parameters.externalPort &&
+                rule.internalIp === body.parameters.internalIp &&
+                rule.internalPort === body.parameters.internalPort &&
+                rule.wan === body.parameters.wan
+              ),
+          );
+          summary = 'Redirecionamento de porta removido e verificado.';
+        }
+        if (body.type === 'dmz_remove' && rules) {
+          rules.dmz = rules.dmz.filter(
+            (rule) =>
+              !(rule.internalIp === body.parameters.internalIp && rule.wan === body.parameters.wan),
+          );
+          summary = 'DMZ desativada e verificada.';
+        }
         const created = {
           id: state.nextOperationId++,
           companyId: cid,
@@ -418,7 +469,7 @@ function createMockServer(initialState = {}) {
           status: 'confirmed',
           createdAt: '2026-12-04T20:12:00.000Z',
           finishedAt: '2026-12-04T20:12:03.000Z',
-          result: { summary: 'Regra aplicada e verificada' },
+          result: { summary },
           resolution: null,
         };
         list.unshift(created);
@@ -742,4 +793,368 @@ test('confirmação com alvo/efeito, retry preserva payload congelado e mesma ch
   await expect(page.getByText(/Nenhuma ação operacional aprovada/)).toBeVisible();
   await expect(page.getByRole('button', { name: 'Limpar conntrack', exact: true })).toHaveCount(0);
   expect(await noOverflow(page)).toBe(true);
+});
+
+// ---------------------------------------------------------------------------
+// Regras ativas no equipamento e desfazer (um único botão por regra)
+// ---------------------------------------------------------------------------
+
+const PF_RULE = {
+  protocol: 'tcp',
+  externalPort: 18080,
+  internalIp: '10.10.10.253',
+  internalPort: 8080,
+  wan: 'ether2',
+};
+const DMZ_RULE = { internalIp: '10.10.10.253', wan: 'ether2' };
+const PF_TEXT = '18080/TCP → 10.10.10.253:8080 · WAN ether2';
+const DMZ_TEXT = 'DMZ → 10.10.10.253 · WAN ether2';
+const REMOVAL_ACTIONS = ['port_forward_remove', 'dmz_remove'];
+
+function benchRouter(overrides = {}) {
+  return {
+    id: 12,
+    companyId: 1,
+    name: 'MikroTik Bancada',
+    brand: 'mikrotik',
+    model: 'RB750Gr3',
+    managementHost: '192.168.99.38',
+    managementPort: 443,
+    transport: 'https',
+    username: 'corz-panel',
+    firmware: '7.24.7 (long-term)',
+    active: true,
+    configVersion: 1,
+    hasCredential: true,
+    lanNetworks: ['10.10.10.0/24'],
+    wanTargets: ['ether2'],
+    connectionStatus: 'valid',
+    connectionTestedAt: '2026-12-08T12:00:00.000Z',
+    connectionTestedVersion: 1,
+    availableActions: ['conntrack_clear', 'port_forward', 'dmz', ...REMOVAL_ACTIONS],
+    ...overrides,
+  };
+}
+
+function removalMock(initialState = {}) {
+  return createMockServer({
+    routersByCompany: { 1: [benchRouter(initialState.router)], 2: [] },
+    operationsByRouter: initialState.operationsByRouter ?? { 12: [] },
+    managedRulesByRouter: initialState.managedRulesByRouter ?? {
+      12: {
+        available: true,
+        portForwards: [PF_RULE],
+        dmz: [DMZ_RULE],
+        divergent: 0,
+        readAt: '2026-12-08T12:00:00.000Z',
+      },
+    },
+    ...Object.fromEntries(
+      Object.entries(initialState).filter(
+        ([key]) => !['router', 'operationsByRouter', 'managedRulesByRouter'].includes(key),
+      ),
+    ),
+  });
+}
+
+// Erros do console do navegador; "Failed to load resource" só é esperado quando o próprio
+// cenário provoca uma resposta HTTP de erro ou uma conexão derrubada.
+function watchConsole(page) {
+  const errors = [];
+  page.on('console', (message) => {
+    if (message.type() === 'error') errors.push(message.text());
+  });
+  page.on('pageerror', (error) => errors.push(`pageerror: ${error.message}`));
+  return {
+    unexpected: () => errors.filter((text) => !text.startsWith('Failed to load resource')),
+  };
+}
+
+async function openBenchRouter(page, { companyId = '1' } = {}) {
+  await page.goto('/#routers');
+  await page.getByLabel('Empresa', { exact: true }).selectOption(companyId);
+  await page.locator('.router-card', { hasText: 'MikroTik Bancada' }).click();
+  await expect(
+    page.getByRole('heading', { name: 'Regras ativas no equipamento' }),
+  ).toBeVisible();
+}
+
+const rulesRequests = (mock) =>
+  mock.state.requests.filter((r) => r.method === 'GET' && r.path.endsWith('/managed-rules'));
+
+test('regras ativas listam o que o painel criou, com um único botão por regra, e desfazer atualiza a lista e o histórico', async ({ page }) => {
+  const consoleWatch = watchConsole(page);
+  const mock = removalMock();
+  await mock.install(page);
+  await openBenchRouter(page);
+
+  // A lista vem da leitura ao vivo e diz que o que foi criado fora do painel não aparece.
+  const rules = page.getByRole('list', { name: 'Regras criadas pelo painel' });
+  await expect(rules.getByRole('listitem')).toHaveCount(2);
+  await expect(rules).toContainText(PF_TEXT);
+  await expect(rules).toContainText(DMZ_TEXT);
+  await expect(page.getByText(/Regras criadas fora do painel não aparecem aqui e não são alteradas/)).toBeVisible();
+  expect(rulesRequests(mock)).toHaveLength(1);
+
+  // Desfazer não é botão de "Ações operacionais": ali ficam só as ações de criação.
+  const actions = page.getByRole('group', { name: 'Ações disponíveis' });
+  await expect(actions.getByRole('button')).toHaveCount(3);
+  await expect(actions).not.toContainText('Remover');
+  await expect(actions).not.toContainText('Desativar DMZ');
+  await expect(page.locator('.router-card', { hasText: 'MikroTik Bancada' })).toContainText('3 ações');
+
+  // Um botão por regra: "Remover" no redirecionamento e "Desativar" na DMZ.
+  const pfItem = rules.getByRole('listitem').filter({ hasText: PF_TEXT });
+  const dmzItem = rules.getByRole('listitem').filter({ hasText: DMZ_TEXT });
+  await expect(pfItem.getByRole('button')).toHaveCount(1);
+  await expect(pfItem.getByRole('button')).toHaveText('Remover');
+  await expect(dmzItem.getByRole('button')).toHaveCount(1);
+  await expect(dmzItem.getByRole('button')).toHaveText('Desativar');
+  await expect(page.getByRole('button', { name: /^Remover redirecionamento/ })).toHaveCount(1);
+  await expect(page.getByRole('button', { name: /^Desativar DMZ/ })).toHaveCount(1);
+
+  // Clicar abre direto o modal de confirmação, sem etapa extra nem outro botão.
+  await pfItem.getByRole('button').click();
+  const pfDialog = page.getByRole('dialog', { name: 'Remover redirecionamento' });
+  await expect(pfDialog).toContainText('Empresa Alfa');
+  await expect(pfDialog).toContainText('MikroTik Bancada');
+  await expect(pfDialog).toContainText('18080/TCP');
+  await expect(pfDialog).toContainText('10.10.10.253:8080');
+  await expect(pfDialog).toContainText('Efeito:');
+  await expect(pfDialog).toContainText('regras criadas fora dele não são alteradas');
+  await expect(pfDialog).toContainText('Tem certeza de que deseja remover este redirecionamento?');
+  expect(mock.state.operationPayloads).toHaveLength(0);
+
+  // Cancelar não envia nada.
+  await pfDialog.getByRole('button', { name: 'Cancelar', exact: true }).click();
+  await expect(pfDialog).toHaveCount(0);
+  expect(mock.state.operationPayloads).toHaveLength(0);
+
+  await pfItem.getByRole('button').click();
+  await pfDialog.getByRole('button', { name: 'Sim, remover redirecionamento', exact: true }).click();
+  await expect(pfDialog).toHaveCount(0);
+  expect(mock.state.operationPayloads).toHaveLength(1);
+  expect(mock.state.operationPayloads[0]).toMatchObject({
+    type: 'port_forward_remove',
+    parameters: PF_RULE,
+  });
+  expect(typeof mock.state.operationPayloads[0].idempotencyKey).toBe('string');
+
+  // A lista é relida e o histórico mostra a remoção, sem botão de desfazer no histórico.
+  await expect(rules.getByRole('listitem')).toHaveCount(1);
+  await expect(rules).not.toContainText(PF_TEXT);
+  await expect(rules).toContainText(DMZ_TEXT);
+  expect(rulesRequests(mock)).toHaveLength(2);
+  await expect(page.getByRole('cell', { name: 'Remover redirecionamento', exact: true })).toBeVisible();
+  await expect(page.getByRole('cell', { name: PF_TEXT, exact: true })).toBeVisible();
+  await expect(page.getByText('Remover redirecionamento — Alteração confirmada')).toBeVisible();
+  await expect(page.getByRole('table').getByRole('button')).toHaveCount(0);
+
+  // DMZ: mesmo padrão, com texto próprio.
+  await dmzItem.getByRole('button').click();
+  const dmzDialog = page.getByRole('dialog', { name: 'Desativar DMZ' });
+  await expect(dmzDialog).toContainText('exceções da porta de gerência');
+  await expect(dmzDialog).toContainText('Tem certeza de que deseja desativar a DMZ?');
+  await dmzDialog.getByRole('button', { name: 'Sim, desativar DMZ', exact: true }).click();
+  await expect(dmzDialog).toHaveCount(0);
+  expect(mock.state.operationPayloads[1]).toMatchObject({ type: 'dmz_remove', parameters: DMZ_RULE });
+
+  await expect(page.getByText('Nenhuma regra criada pelo painel neste equipamento.')).toBeVisible();
+  await expect(rules).toHaveCount(0);
+  await expect(page.getByRole('cell', { name: 'Desativar DMZ', exact: true })).toBeVisible();
+  expect(rulesRequests(mock)).toHaveLength(3);
+  expect(await noOverflow(page)).toBe(true);
+  expect(consoleWatch.unexpected()).toEqual([]);
+});
+
+test('Atualizar da página relê as regras no equipamento', async ({ page }) => {
+  const consoleWatch = watchConsole(page);
+  const mock = removalMock();
+  await mock.install(page);
+  await openBenchRouter(page);
+  await expect(page.getByText(PF_TEXT)).toBeVisible();
+  expect(rulesRequests(mock)).toHaveLength(1);
+
+  // Alguém removeu tudo direto no equipamento: a nova leitura mostra o estado vazio.
+  mock.state.managedRulesByRouter[12].portForwards = [];
+  mock.state.managedRulesByRouter[12].dmz = [];
+  await page.getByRole('button', { name: 'Atualizar', exact: true }).click();
+  await expect(page.getByText('Nenhuma regra criada pelo painel neste equipamento.')).toBeVisible();
+  expect(rulesRequests(mock)).toHaveLength(2);
+
+  mock.state.managedRulesByRouter[12].portForwards = [{ ...PF_RULE, externalPort: 2222, internalPort: 22 }];
+  await page.getByRole('button', { name: 'Atualizar', exact: true }).click();
+  await expect(page.getByText('2222/TCP → 10.10.10.253:22 · WAN ether2')).toBeVisible();
+  expect(rulesRequests(mock)).toHaveLength(3);
+  expect(consoleWatch.unexpected()).toEqual([]);
+});
+
+test('leitor vê as regras ativas sem nenhum botão de desfazer', async ({ page }) => {
+  const consoleWatch = watchConsole(page);
+  const mock = removalMock({
+    user: { id: 2, name: 'Leitora Souza', username: 'souza', role: 'company_member', mfaEnabled: false },
+    companies: [{ id: 1, name: 'Empresa Alfa', active: true, role: 'viewer' }],
+  });
+  await mock.install(page);
+  await openBenchRouter(page);
+
+  const rules = page.getByRole('list', { name: 'Regras criadas pelo painel' });
+  await expect(rules).toContainText(PF_TEXT);
+  await expect(rules).toContainText(DMZ_TEXT);
+  await expect(page.getByText('Seu perfil nesta empresa é de leitor')).toBeVisible();
+  await expect(rules.getByRole('button')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /^Remover/ })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /^Desativar/ })).toHaveCount(0);
+  expect(await noOverflow(page)).toBe(true);
+  expect(consoleWatch.unexpected()).toEqual([]);
+});
+
+test('sem a ação de desfazer publicada a lista aparece sem botões', async ({ page }) => {
+  const consoleWatch = watchConsole(page);
+  const mock = removalMock({
+    router: { availableActions: ['conntrack_clear', 'port_forward', 'dmz'] },
+  });
+  await mock.install(page);
+  await openBenchRouter(page);
+  const rules = page.getByRole('list', { name: 'Regras criadas pelo painel' });
+  await expect(rules).toContainText(PF_TEXT);
+  await expect(rules.getByRole('button')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /^Remover/ })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /^Desativar/ })).toHaveCount(0);
+  expect(consoleWatch.unexpected()).toEqual([]);
+});
+
+test('equipamento sem suporte à leitura avisa sem erro técnico e sem botões de desfazer', async ({ page }) => {
+  const consoleWatch = watchConsole(page);
+  const mock = createMockServer();
+  await mock.install(page);
+  await page.goto('/#routers');
+  await page.getByLabel('Empresa', { exact: true }).selectOption('1');
+  await page.locator('.router-card', { hasText: 'AR280 Matriz' }).click();
+
+  await expect(
+    page.getByText('A leitura das regras do painel não está disponível para este equipamento.'),
+  ).toBeVisible();
+  await expect(page.getByRole('list', { name: 'Regras criadas pelo painel' })).toHaveCount(0);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /^Remover/ })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /^Desativar/ })).toHaveCount(0);
+  // Huawei continua só com as três ações de criação.
+  await expect(
+    page.getByRole('group', { name: 'Ações disponíveis' }).getByRole('button'),
+  ).toHaveCount(3);
+  expect(rulesRequests(mock)).toHaveLength(1);
+  expect(consoleWatch.unexpected()).toEqual([]);
+});
+
+test('erro de leitura mostra mensagem sanitizada com nova tentativa e não derruba o restante da tela', async ({ page }) => {
+  const consoleWatch = watchConsole(page);
+  const mock = removalMock({ managedRulesFailures: { 12: 1 } });
+  await mock.install(page);
+  await page.goto('/#routers');
+  await page.getByLabel('Empresa', { exact: true }).selectOption('1');
+  await page.locator('.router-card', { hasText: 'MikroTik Bancada' }).click();
+
+  const section = page.locator('section', {
+    has: page.getByRole('heading', { name: 'Regras ativas no equipamento' }),
+  });
+  await expect(section.getByRole('alert')).toContainText(
+    'Não foi possível ler as regras do equipamento. Verifique a conexão e tente de novo.',
+  );
+  await expect(section.getByRole('list', { name: 'Regras criadas pelo painel' })).toHaveCount(0);
+  // Nenhuma pista técnica no erro; histórico e ações continuam funcionando.
+  await expect(section).not.toContainText(/password|ECONN|stack|192\.168\.99\.38/i);
+  await expect(page.getByRole('heading', { name: 'Histórico de operações' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Limpar conntrack', exact: true })).toBeVisible();
+
+  await section.getByRole('button', { name: 'Tentar novamente', exact: true }).click();
+  await expect(section.getByRole('alert')).toHaveCount(0);
+  await expect(section.getByRole('list', { name: 'Regras criadas pelo painel' })).toContainText(PF_TEXT);
+  expect(rulesRequests(mock)).toHaveLength(2);
+  expect(consoleWatch.unexpected()).toEqual([]);
+});
+
+test('erro na remoção mantém o modal aberto com "Tentar de novo" e reenvia o mesmo pedido', async ({ page }) => {
+  const consoleWatch = watchConsole(page);
+  const mock = removalMock({ failNextOperation: 'network' });
+  await mock.install(page);
+  await openBenchRouter(page);
+
+  await page.getByRole('button', { name: /^Remover redirecionamento/ }).click();
+  const dialog = page.getByRole('dialog', { name: 'Remover redirecionamento' });
+  await dialog.getByRole('button', { name: 'Sim, remover redirecionamento', exact: true }).click();
+
+  // O modal continua aberto, a regra continua na lista e o botão vira "Tentar de novo".
+  await expect(dialog).toContainText(/reenviar com segurança/);
+  await expect(dialog.getByRole('alert')).toBeVisible();
+  await expect(page.getByRole('list', { name: 'Regras criadas pelo painel' })).toContainText(PF_TEXT);
+  await dialog.getByRole('button', { name: 'Tentar de novo', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+
+  expect(mock.state.operationPayloads).toHaveLength(2);
+  expect(mock.state.operationPayloads[0]).toEqual(mock.state.operationPayloads[1]);
+  expect(mock.state.operationPayloads[0]).toMatchObject({
+    type: 'port_forward_remove',
+    parameters: PF_RULE,
+  });
+  await expect(page.getByRole('list', { name: 'Regras criadas pelo painel' })).not.toContainText(PF_TEXT);
+  await expect(page.getByText('Remover redirecionamento — Alteração confirmada')).toBeVisible();
+  expect(await noOverflow(page)).toBe(true);
+  expect(consoleWatch.unexpected()).toEqual([]);
+});
+
+test('desfazer exige reautenticação forte e retoma a confirmação depois dela', async ({ page }) => {
+  const consoleWatch = watchConsole(page);
+  const mock = removalMock({ reauthRequired: true });
+  await mock.install(page);
+  await openBenchRouter(page);
+
+  await page.getByRole('button', { name: /^Desativar DMZ/ }).click();
+  const dialog = page.getByRole('dialog', { name: 'Desativar DMZ' });
+  await dialog.getByRole('button', { name: 'Sim, desativar DMZ', exact: true }).click();
+
+  await expect(page.getByRole('heading', { name: 'Reautenticação necessária' })).toBeVisible();
+  await page.getByRole('dialog').getByLabel('Senha atual', { exact: true }).fill('senha-admin');
+  await page.getByRole('dialog').getByRole('button', { name: 'Confirmar identidade', exact: true }).click();
+
+  await expect(page.getByText('Desativar DMZ — Alteração confirmada')).toBeVisible();
+  expect(mock.state.operationPayloads).toHaveLength(2);
+  expect(mock.state.operationPayloads[0]).toEqual(mock.state.operationPayloads[1]);
+  expect(mock.state.operationPayloads[1]).toMatchObject({ type: 'dmz_remove', parameters: DMZ_RULE });
+  await expect(page.getByRole('list', { name: 'Regras criadas pelo painel' })).not.toContainText(DMZ_TEXT);
+  expect(consoleWatch.unexpected()).toEqual([]);
+});
+
+test('operação em execução ou inconclusiva pendente desabilita os botões de desfazer', async ({ page }) => {
+  const consoleWatch = watchConsole(page);
+  const mock = removalMock({
+    operationsByRouter: {
+      12: [
+        {
+          id: 300,
+          companyId: 1,
+          routerId: 12,
+          userId: 1,
+          configVersion: 1,
+          type: 'port_forward_remove',
+          parameters: PF_RULE,
+          status: 'inconclusive',
+          createdAt: '2026-12-08T11:00:00.000Z',
+          finishedAt: '2026-12-08T11:00:05.000Z',
+          result: { summary: 'Alteração enviada, mas a verificação positiva não confirmou o estado esperado.' },
+          resolution: null,
+        },
+      ],
+    },
+  });
+  await mock.install(page);
+  await openBenchRouter(page);
+
+  await expect(page.getByText(/Novas execuções ficam bloqueadas/)).toBeVisible();
+  await expect(page.getByRole('button', { name: /^Remover redirecionamento/ })).toBeDisabled();
+  await expect(page.getByRole('button', { name: /^Desativar DMZ/ })).toBeDisabled();
+  // A própria lista continua sendo lida e exibida.
+  await expect(page.getByRole('list', { name: 'Regras criadas pelo painel' })).toContainText(PF_TEXT);
+  expect(mock.state.operationPayloads).toHaveLength(0);
+  expect(consoleWatch.unexpected()).toEqual([]);
 });

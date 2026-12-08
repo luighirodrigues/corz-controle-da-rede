@@ -778,6 +778,11 @@ button.site-card .user-avatar { margin-bottom: 2px; }
 
 .router-action-body { padding: 0 23px 22px; display: flex; flex-direction: column; gap: 16px; }
 .action-tabs { display: flex; flex-wrap: wrap; gap: 8px; }
+.active-rules { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.active-rule { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 13px; border: 1px solid var(--line); border-radius: 7px; background: var(--canvas); flex-wrap: wrap; }
+.active-rule-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.active-rule-text strong { font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.active-rule-kind { font-size: 11px; color: var(--secondary); }
 .action-form { max-width: 620px; }
 .action-submit-row { display: flex; justify-content: flex-start; }
 .retry-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; }

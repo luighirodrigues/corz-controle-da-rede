@@ -111,6 +111,8 @@ const OPERATION_TYPES = {
   conntrack_clear: 'Limpar conntrack',
   port_forward: 'Redirecionar porta',
   dmz: 'Configurar DMZ',
+  port_forward_remove: 'Remover redirecionamento',
+  dmz_remove: 'Desativar DMZ',
 };
 
 export function operationTypeLabel(type) {
