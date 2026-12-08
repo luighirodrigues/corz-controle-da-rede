@@ -1490,21 +1490,97 @@ function hasPortForwardConflict(portForwards, { protocol, externalPort, wanCompa
   });
 }
 
-function connectionTupleKey(entry) {
+// No RouterOS 7.x a REST devolve endereço e porta em campos separados
+// (`src-address` + `src-port`, ..., `reply-dst-address` + `reply-dst-port`). Uma
+// chave só com endereços tratava como "a mesma conexão" qualquer conexão nova entre
+// os mesmos IPs (a própria leitura do painel, um Winbox reconectado, um broadcast
+// UDP recorrente) e impedia a confirmação. A porta ausente (ICMP e afins) vira "".
+function readConntrackPort(value) {
+  if (value === undefined || value === null) return "";
+  const text = typeof value === "number" ? String(value) : typeof value === "string" ? value.trim() : null;
+  if (text === null) return null;
+  if (text === "") return "";
+  if (!/^\d{1,5}$/.test(text) || Number(text) > 65535) return null;
+  return String(Number(text));
+}
+
+function readConntrackText(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+// Devolve `null` quando a entrada não tem `.id`, protocolo, origem ou destino, ou quando
+// algum campo de porta presente não é um número de porta válido.
+function parseConnectionEntry(entry) {
   if (!isPlainObject(entry)) return null;
-  const id = typeof entry[".id"] === "string" ? entry[".id"].trim() : "";
-  const protocol = typeof entry.protocol === "string" ? entry.protocol.trim().toLowerCase() : "";
-  const src = typeof entry["src-address"] === "string" ? entry["src-address"].trim() : "";
-  const dst = typeof entry["dst-address"] === "string" ? entry["dst-address"].trim() : "";
+  const id = readConntrackText(entry[".id"]);
+  const protocol = readConntrackText(entry.protocol).toLowerCase();
+  const src = readConntrackText(entry["src-address"]);
+  const dst = readConntrackText(entry["dst-address"]);
   if (!id || !protocol || !src || !dst) return null;
-  const rSrc =
-    typeof entry["reply-src-address"] === "string" ? entry["reply-src-address"].trim() : "";
-  const rDst =
-    typeof entry["reply-dst-address"] === "string" ? entry["reply-dst-address"].trim() : "";
+  const rSrc = readConntrackText(entry["reply-src-address"]);
+  const rDst = readConntrackText(entry["reply-dst-address"]);
+  const srcPort = readConntrackPort(entry["src-port"]);
+  const dstPort = readConntrackPort(entry["dst-port"]);
+  const rSrcPort = readConntrackPort(entry["reply-src-port"]);
+  const rDstPort = readConntrackPort(entry["reply-dst-port"]);
+  if ([srcPort, dstPort, rSrcPort, rDstPort].includes(null)) return null;
   return {
     id,
-    tupleKey: `${protocol}|${src}|${dst}|${rSrc}|${rDst}`,
+    protocol,
+    dstAddress: dst,
+    dstPort,
+    tupleKey: [protocol, src, srcPort, dst, dstPort, rSrc, rSrcPort, rDst, rDstPort].join("|"),
+    counters: readConntrackCounters(entry),
   };
+}
+
+// Contadores de tráfego da entrada (pacotes e bytes nos dois sentidos). Só crescem enquanto
+// a entrada existe; campo ausente ou ilegível simplesmente não entra na comparação.
+const CONNTRACK_COUNTER_FIELDS = ["orig-packets", "repl-packets", "orig-bytes", "repl-bytes"];
+
+function readConntrackCounters(entry) {
+  const counters = {};
+  for (const field of CONNTRACK_COUNTER_FIELDS) {
+    const raw = entry[field];
+    const text =
+      typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0
+        ? String(raw)
+        : typeof raw === "string"
+          ? raw.trim()
+          : "";
+    if (/^[0-9]{1,20}$/.test(text)) counters[field] = BigInt(text);
+  }
+  return counters;
+}
+
+// "Mesma entrada" do snapshot: mesmo `.id`, mesma tupla completa E nenhum contador menor que o
+// do snapshot. No RouterOS 7.24.7 uma conexão apagada que volta logo em seguida (broadcast UDP,
+// sessão TCP de LAN que continua trafegando) pode ser recriada reaproveitando o mesmo `.id`;
+// como contadores nunca diminuem numa entrada viva, contador menor prova que a entrada original
+// foi destruída e que esta é uma conexão nova. Sem prova (contadores iguais ou maiores, ausentes
+// ou ilegíveis) a entrada continua sendo tratada como a mesma: o erro possível é um falso
+// "ainda presente" (operação inconclusiva), nunca uma confirmação de limpeza que não aconteceu.
+function isSameConnectionEntry(snap, current) {
+  if (!current || current.tupleKey !== snap.tupleKey) return false;
+  for (const [field, before] of Object.entries(snap.counters ?? {})) {
+    const after = current.counters?.[field];
+    if (after !== undefined && after < before) return false;
+  }
+  return true;
+}
+
+// Conexão do próprio painel (ou de outro cliente) com o serviço de gerência do roteador:
+// TCP com destino `managementHost:managementPort`. Fica fora do snapshot.
+function isManagementConnection(parsed, management) {
+  if (!management.host || management.port === null) return false;
+  if (parsed.protocol !== "tcp") return false;
+  if (parsed.dstPort !== String(management.port)) return false;
+  return parseIpAddress(parsed.dstAddress)?.normalized === management.host;
+}
+
+function resolveManagementPort(rawPort) {
+  const port = Number(rawPort);
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
 }
 
 function sleepWithSignal(ms, signal) {
@@ -1547,6 +1623,10 @@ export function createMikrotikOperations({
       ? verifyPollIntervalMs
       : DEFAULT_VERIFY_POLL_MS;
   const optionsMgmt = { managementHost, managementPort };
+  const conntrackManagement = {
+    host: resolveManagementHost(managementHost),
+    port: resolveManagementPort(managementPort),
+  };
 
   let writeStarted = false;
   let conntrackSnapshot = null;
@@ -2037,8 +2117,9 @@ export function createMikrotikOperations({
         const rawConns = await safeRequest("GET", "/ip/firewall/connection", { signal });
         const entries = assertTableArray(rawConns, "connection", { preSend: !writeStarted });
         const snapshot = [];
+        let managementEntries = 0;
         for (const entry of entries) {
-          const parsed = connectionTupleKey(entry);
+          const parsed = parseConnectionEntry(entry);
           if (!parsed) {
             throw makeOpError(
               "PRECONDITION_FAILED",
@@ -2046,12 +2127,19 @@ export function createMikrotikOperations({
               { preSend: !writeStarted },
             );
           }
-          snapshot.push(parsed);
+          // Apagar a própria sessão do painel com a gerência não limpa nada útil e
+          // faria o verify() "ver" a conexão que o próprio painel reabre a cada leitura.
+          if (isManagementConnection(parsed, conntrackManagement)) {
+            managementEntries += 1;
+            continue;
+          }
+          snapshot.push({ id: parsed.id, tupleKey: parsed.tupleKey, counters: parsed.counters });
         }
         conntrackSnapshot = snapshot;
         conntrackExecuted = false;
         return {
           conntrackEntries: snapshot.length,
+          conntrackManagementEntries: managementEntries,
           lanNetworks: Array.isArray(req.lanNetworks) ? req.lanNetworks : [],
           wanTargets: Array.isArray(req.wanTargets) ? req.wanTargets : [],
           portForwards: [],
@@ -2220,8 +2308,8 @@ export function createMikrotikOperations({
     const currentEntries = assertTableArray(currentRaw, "connection", { preSend: !writeStarted });
     const currentById = new Map();
     for (const entry of currentEntries) {
-      const parsed = connectionTupleKey(entry);
-      if (parsed) currentById.set(parsed.id, parsed.tupleKey);
+      const parsed = parseConnectionEntry(entry);
+      if (parsed) currentById.set(parsed.id, parsed);
     }
 
     let clearedCount = 0;
@@ -2231,8 +2319,9 @@ export function createMikrotikOperations({
           preSend: !writeStarted,
         });
       }
-      if (currentById.get(snap.id) !== snap.tupleKey) {
-        // ID expired or recycled for a different tuple -> never delete!
+      if (!isSameConnectionEntry(snap, currentById.get(snap.id))) {
+        // ID expired, recycled for a different tuple or reused by a connection created
+        // after the snapshot (counters went backwards) -> never delete!
         continue;
       }
       writeStarted = true;
@@ -2662,15 +2751,26 @@ export function createMikrotikOperations({
         const currentRaw = await safeRequest("GET", "/ip/firewall/connection", { signal });
         if (!Array.isArray(currentRaw)) return { verified: false };
 
-        const currentTuples = new Set();
+        // "Ainda presente" = a MESMA entrada do snapshot (ver isSameConnectionEntry): mesmo
+        // `.id`, mesma tupla completa (protocolo, quatro endereços e quatro portas) e
+        // contadores que não regrediram. Conexão nova com o mesmo par de IPs, ou até com a
+        // mesma tupla mas `.id` diferente (ou contadores zerados), é uma conexão legítima que
+        // surgiu depois da limpeza e não invalida a confirmação.
+        const snapshotIds = new Set(conntrackSnapshot.map((snap) => snap.id));
+        const currentById = new Map();
         for (const entry of currentRaw) {
-          const parsed = connectionTupleKey(entry);
-          if (!parsed) return { verified: false };
-          currentTuples.add(parsed.tupleKey);
+          const parsed = parseConnectionEntry(entry);
+          if (parsed) {
+            currentById.set(parsed.id, parsed);
+            continue;
+          }
+          // Entrada ilegível: só é inofensiva se der para provar que não é do snapshot.
+          const rawId = isPlainObject(entry) ? readConntrackText(entry[".id"]) : "";
+          if (!rawId || snapshotIds.has(rawId)) return { verified: false };
         }
 
         const stillPresent = conntrackSnapshot.some((snap) =>
-          currentTuples.has(snap.tupleKey),
+          isSameConnectionEntry(snap, currentById.get(snap.id)),
         );
         return stillPresent
           ? { verified: false }

@@ -1071,215 +1071,341 @@ test("DMZ: ordem específica sobre DMZ, preservação de regra alheia, exclusão
   }
 });
 
+// Entrada de conntrack no formato do RouterOS 7.24.7 pela REST: endereço e porta em campos
+// separados (conferido no hEX real), números como strings e contadores nos dois sentidos.
+// Sem porta (ICMP e afins) os campos de porta simplesmente não existem.
+function realConnection({
+  id,
+  protocol = "tcp",
+  src,
+  srcPort,
+  dst,
+  dstPort,
+  replySrc = dst,
+  replySrcPort = dstPort,
+  replyDst = src,
+  replyDstPort = srcPort,
+  counters = { "orig-packets": "6", "repl-packets": "5", "orig-bytes": "343", "repl-bytes": "417" },
+}) {
+  const withPort = (key, value) => (value === undefined ? {} : { [key]: String(value) });
+  return {
+    ".id": id,
+    protocol,
+    "src-address": src,
+    ...withPort("src-port", srcPort),
+    "dst-address": dst,
+    ...withPort("dst-port", dstPort),
+    "reply-src-address": replySrc,
+    ...withPort("reply-src-port", replySrcPort),
+    "reply-dst-address": replyDst,
+    ...withPort("reply-dst-port", replyDstPort),
+    confirmed: "true",
+    dying: "false",
+    ...counters,
+  };
+}
+
+function conntrackOps(sim, extra = {}) {
+  return createMikrotikOperations({
+    request: sim.request,
+    observeTopology: sim.observeTopology,
+    ...extra,
+  });
+}
+
+const CLEAR = { type: "conntrack_clear", parameters: {} };
+const deletes = (sim) => sim.calls.filter((c) => c.method === "DELETE").map((c) => c.path);
+
 test("conntrack_clear: snapshot em readState, DELETE individual com id+tupla, IDs reciclados, ACK sem efeito e sem confirmação na reconciliação", async () => {
-  // 1. Happy path + immediate new connection appearing before verify
+  // 1. Happy path + conexão nova surgindo antes do verify (inclusive com .id reciclado para outra tupla)
   {
     const sim = createSimulatedRouterOs({
       connections: [
-        {
-          ".id": "*1",
-          protocol: "tcp",
-          "src-address": "192.168.112.10:50001",
-          "dst-address": "1.1.1.1:443",
-          "reply-src-address": "1.1.1.1:443",
-          "reply-dst-address": "203.0.113.2:50001",
-        },
-        {
-          ".id": "*2",
-          protocol: "udp",
-          "src-address": "192.168.112.11:50002",
-          "dst-address": "8.8.8.8:53",
-          "reply-src-address": "8.8.8.8:53",
-          "reply-dst-address": "203.0.113.2:50002",
-        },
+        realConnection({ id: "*1", src: "192.168.112.10", srcPort: 50001, dst: "1.1.1.1", dstPort: 443 }),
+        realConnection({ id: "*2", protocol: "udp", src: "192.168.112.11", srcPort: 50002, dst: "8.8.8.8", dstPort: 53 }),
       ],
     });
-    const h = createMikrotikOperations({
-      request: sim.request,
-      observeTopology: sim.observeTopology,
-    });
-    await h.readState({ type: "conntrack_clear", parameters: {} });
-    const exec = await h.execute({ type: "conntrack_clear", parameters: {} });
+    const h = conntrackOps(sim);
+    await h.readState(CLEAR);
+    const exec = await h.execute(CLEAR);
     assert.equal(exec.clearedCount, 2);
 
-    // No global remove POST; only individual DELETEs
+    // Sem POST global de remoção; só DELETEs individuais
     const writeCalls = sim.calls.filter((c) => c.method !== "GET");
     assert.deepEqual(
       writeCalls.map((c) => `${c.method} ${c.path}`),
       ["DELETE /ip/firewall/connection/*1", "DELETE /ip/firewall/connection/*2"],
     );
 
-    // New connection arrives immediately before verify
-    sim.state.connections.push({
-      ".id": "*1", // recycled ID, different tuple!
-      protocol: "tcp",
-      "src-address": "192.168.112.99:60000",
-      "dst-address": "9.9.9.9:443",
-      "reply-src-address": "9.9.9.9:443",
-      "reply-dst-address": "203.0.113.2:60000",
-    });
-    const ver = await h.verify({
-      type: "conntrack_clear",
-      parameters: {},
-      executeResult: exec,
-    });
+    sim.state.connections.push(
+      realConnection({ id: "*1", src: "192.168.112.99", srcPort: 60000, dst: "9.9.9.9", dstPort: 443 }),
+    );
+    const ver = await h.verify({ ...CLEAR, executeResult: exec });
     assert.equal(ver.verified, true);
     assert.equal(ver.clearedCount, 2);
   }
 
-  // 2. Recycled ID between readState and execute -> MUST NOT delete recycled entry!
+  // 2. .id reciclado entre readState e execute para OUTRA tupla -> nunca apagar a entrada reciclada
   {
     const sim = createSimulatedRouterOs({
-      connections: [
-        {
-          ".id": "*a",
-          protocol: "tcp",
-          "src-address": "192.168.112.10:1111",
-          "dst-address": "1.1.1.1:80",
-        },
-      ],
+      connections: [realConnection({ id: "*a", src: "192.168.112.10", srcPort: 1111, dst: "1.1.1.1", dstPort: 80 })],
     });
-    const h = createMikrotikOperations({
-      request: sim.request,
-      observeTopology: sim.observeTopology,
-    });
-    await h.readState({ type: "conntrack_clear", parameters: {} });
+    const h = conntrackOps(sim);
+    await h.readState(CLEAR);
 
-    // Before execute, *a expired and was recycled for a DIFFERENT tuple!
+    // Mesmos IPs e mesmo .id, só a porta de origem mudou: já é outra conexão
     sim.state.connections = [
-      {
-        ".id": "*a",
-        protocol: "tcp",
-        "src-address": "192.168.112.77:2222",
-        "dst-address": "8.8.4.4:443",
-      },
+      realConnection({ id: "*a", src: "192.168.112.10", srcPort: 2222, dst: "1.1.1.1", dstPort: 80 }),
     ];
-    const exec = await h.execute({ type: "conntrack_clear", parameters: {} });
+    const exec = await h.execute(CLEAR);
     assert.equal(exec.clearedCount, 0);
-    assert.equal(
-      sim.calls.some((c) => c.method === "DELETE"),
-      false,
-    );
+    assert.deepEqual(deletes(sim), []);
     assert.equal(sim.state.connections.length, 1);
-    const ver = await h.verify({
-      type: "conntrack_clear",
-      parameters: {},
-      executeResult: exec,
-    });
+    const ver = await h.verify({ ...CLEAR, executeResult: exec });
     assert.equal(ver.verified, true);
   }
 
-  // 3. Same tuple moved to a different ID -> execute skips delete, verify detects tuple still alive -> verified: false
+  // 3. Mesma tupla com .id diferente = conexão nova legítima: não é apagada e não impede a confirmação
   {
     const sim = createSimulatedRouterOs({
-      connections: [
-        {
-          ".id": "*a",
-          protocol: "tcp",
-          "src-address": "192.168.112.10:1111",
-          "dst-address": "1.1.1.1:80",
-        },
-      ],
+      connections: [realConnection({ id: "*a", src: "192.168.112.10", srcPort: 1111, dst: "1.1.1.1", dstPort: 80 })],
     });
-    const h = createMikrotikOperations({
-      request: sim.request,
-      observeTopology: sim.observeTopology,
-    });
-    await h.readState({ type: "conntrack_clear", parameters: {} });
+    const h = conntrackOps(sim);
+    await h.readState(CLEAR);
     sim.state.connections = [
-      {
-        ".id": "*b",
-        protocol: "tcp",
-        "src-address": "192.168.112.10:1111",
-        "dst-address": "1.1.1.1:80",
-      },
+      realConnection({ id: "*b", src: "192.168.112.10", srcPort: 1111, dst: "1.1.1.1", dstPort: 80 }),
     ];
-    const exec = await h.execute({ type: "conntrack_clear", parameters: {} });
+    const exec = await h.execute(CLEAR);
     assert.equal(exec.clearedCount, 0);
-    const ver = await h.verify({
-      type: "conntrack_clear",
-      parameters: {},
-      executeResult: exec,
-    });
-    assert.equal(ver.verified, false);
+    assert.deepEqual(deletes(sim), []);
+    const ver = await h.verify({ ...CLEAR, executeResult: exec });
+    assert.equal(ver.verified, true);
   }
 
-  // 4. ACK sem efeito on DELETE (204 returned, tuple still present) -> verified: false & NO re-send
+  // 4. ACK sem efeito no DELETE (204 e a MESMA entrada, .id e tupla, continua) -> verified: false e sem reenvio
   {
     const sim = createSimulatedRouterOs({
       ackNoEffectOnDelete: true,
       connections: [
-        {
-          ".id": "*c",
-          protocol: "udp",
-          "src-address": "192.168.112.15:3333",
-          "dst-address": "8.8.8.8:53",
-        },
+        realConnection({ id: "*c", protocol: "udp", src: "192.168.112.15", srcPort: 3333, dst: "8.8.8.8", dstPort: 53 }),
       ],
     });
-    const h = createMikrotikOperations({
-      request: sim.request,
-      observeTopology: sim.observeTopology,
-    });
-    await h.readState({ type: "conntrack_clear", parameters: {} });
-    const exec = await h.execute({ type: "conntrack_clear", parameters: {} });
-    const deleteCallsBeforeVerify = sim.calls.filter((c) => c.method === "DELETE").length;
+    const h = conntrackOps(sim);
+    await h.readState(CLEAR);
+    const exec = await h.execute(CLEAR);
+    const deleteCallsBeforeVerify = deletes(sim).length;
     assert.equal(deleteCallsBeforeVerify, 1);
-    const ver = await h.verify({
-      type: "conntrack_clear",
-      parameters: {},
-      executeResult: exec,
-    });
+    const ver = await h.verify({ ...CLEAR, executeResult: exec });
     assert.equal(ver.verified, false);
-    assert.equal(
-      sim.calls.filter((c) => c.method === "DELETE").length,
-      deleteCallsBeforeVerify,
-    );
+    assert.equal(deletes(sim).length, deleteCallsBeforeVerify);
   }
 
-  // 5. 404 on DELETE when entry expired just before DELETE, tuple gone on verify -> verified: true, clearedCount: 0
+  // 5. 404 no DELETE (a entrada expirou antes) e tupla ausente no verify -> verified: true, clearedCount: 0
   {
     const sim = createSimulatedRouterOs({
       delete404Ids: new Set(["*d"]),
-      connections: [
-        {
-          ".id": "*d",
-          protocol: "tcp",
-          "src-address": "192.168.112.15:4444",
-          "dst-address": "1.1.1.1:443",
-        },
-      ],
+      connections: [realConnection({ id: "*d", src: "192.168.112.15", srcPort: 4444, dst: "1.1.1.1", dstPort: 443 })],
     });
-    const h = createMikrotikOperations({
-      request: sim.request,
-      observeTopology: sim.observeTopology,
-    });
-    await h.readState({ type: "conntrack_clear", parameters: {} });
-    const exec = await h.execute({ type: "conntrack_clear", parameters: {} });
+    const h = conntrackOps(sim);
+    await h.readState(CLEAR);
+    const exec = await h.execute(CLEAR);
     assert.equal(exec.clearedCount, 0);
-    // Simulate entry actually gone when verify runs
     sim.state.connections = [];
-    const ver = await h.verify({
-      type: "conntrack_clear",
-      parameters: {},
-      executeResult: exec,
-    });
+    const ver = await h.verify({ ...CLEAR, executeResult: exec });
     assert.equal(ver.verified, true);
   }
 
-  // 6. Reconciliation MUST NEVER confirm conntrack_clear even when table is empty
+  // 6. Reconciliação NUNCA confirma conntrack_clear, nem com tabela vazia
   {
     const sim = createSimulatedRouterOs({ connections: [] });
-    const h = createMikrotikOperations({
-      request: sim.request,
-      observeTopology: sim.observeTopology,
-    });
-    const rec = await h.verify({
-      type: "conntrack_clear",
-      parameters: {},
-      reconcile: true,
-    });
+    const h = conntrackOps(sim);
+    const rec = await h.verify({ ...CLEAR, reconcile: true });
     assert.equal(rec.verified, false);
+  }
+});
+
+test("conntrack_clear: a chave inclui as quatro portas; conexão nova entre os mesmos IPs não impede a confirmação", async () => {
+  // Defeito do RouterOS 7.24.7: sem as portas na chave, qualquer conexão nova entre os mesmos IPs
+  // (a própria leitura do painel, um Winbox reconectado, um broadcast UDP recorrente) parecia
+  // "ainda presente" e a limpeza real terminava inconclusiva.
+  const sim = createSimulatedRouterOs({
+    connections: [
+      realConnection({ id: "*96", protocol: "udp", src: "192.168.99.49", srcPort: 50862, dst: "255.255.255.255", dstPort: 5001 }),
+      realConnection({ id: "*9D", src: "172.30.0.1", srcPort: 51726, dst: "192.168.99.38", dstPort: 8291 }),
+    ],
+  });
+  const h = conntrackOps(sim);
+  const state = await h.readState(CLEAR);
+  assert.equal(state.conntrackEntries, 2);
+  const exec = await h.execute(CLEAR);
+  assert.equal(exec.clearedCount, 2);
+
+  // Depois da limpeza o Winbox reconecta (outra porta de origem, mesmos IPs e porta de destino) e o
+  // broadcast UDP volta com a mesma tupla, mas com outro .id
+  sim.state.connections.push(
+    realConnection({ id: "*B2", src: "172.30.0.1", srcPort: 51999, dst: "192.168.99.38", dstPort: 8291 }),
+    realConnection({ id: "*B5", protocol: "udp", src: "192.168.99.49", srcPort: 50862, dst: "255.255.255.255", dstPort: 5001, counters: { "orig-packets": "1", "repl-packets": "0", "orig-bytes": "257", "repl-bytes": "0" } }),
+  );
+  const ver = await h.verify({ ...CLEAR, executeResult: exec });
+  assert.equal(ver.verified, true);
+  assert.equal(ver.clearedCount, 2);
+});
+
+test("conntrack_clear: .id reaproveitado pelo RouterOS para a mesma tupla só conta como recriado se algum contador regrediu", async () => {
+  // Medido no hEX real: o broadcast UDP *11A foi apagado e voltou com o MESMO .id e a mesma tupla,
+  // mas com pacotes 448 -> 2 e bytes 108416 -> 484 (conexão nova). Contador só cresce numa entrada viva.
+  const udp = (counters) =>
+    realConnection({
+      id: "*11A",
+      protocol: "udp",
+      src: "192.168.99.35",
+      srcPort: 6537,
+      dst: "192.168.99.255",
+      dstPort: 6537,
+      counters,
+    });
+  const before = { "orig-packets": "448", "repl-packets": "0", "orig-bytes": "108416", "repl-bytes": "0" };
+
+  // a) recriada: contadores regrediram -> a limpeza ocorreu e o verify confirma
+  {
+    const sim = createSimulatedRouterOs({ connections: [udp(before)] });
+    const h = conntrackOps(sim);
+    await h.readState(CLEAR);
+    const exec = await h.execute(CLEAR);
+    assert.equal(exec.clearedCount, 1);
+    sim.state.connections.push(udp({ "orig-packets": "2", "repl-packets": "0", "orig-bytes": "484", "repl-bytes": "0" }));
+    const ver = await h.verify({ ...CLEAR, executeResult: exec });
+    assert.equal(ver.verified, true);
+  }
+
+  // b) mesma entrada: contadores iguais ou maiores (ACK sem efeito no DELETE) -> NÃO confirma
+  for (const after of [
+    before,
+    { "orig-packets": "452", "repl-packets": "0", "orig-bytes": "109384", "repl-bytes": "0" },
+  ]) {
+    const sim = createSimulatedRouterOs({ ackNoEffectOnDelete: true, connections: [udp(before)] });
+    const h = conntrackOps(sim);
+    await h.readState(CLEAR);
+    const exec = await h.execute(CLEAR);
+    sim.state.connections = [udp(after)];
+    const ver = await h.verify({ ...CLEAR, executeResult: exec });
+    assert.equal(ver.verified, false);
+  }
+
+  // c) contadores ausentes na leitura nova: sem prova de recriação, é a mesma entrada
+  {
+    const sim = createSimulatedRouterOs({ ackNoEffectOnDelete: true, connections: [udp(before)] });
+    const h = conntrackOps(sim);
+    await h.readState(CLEAR);
+    const exec = await h.execute(CLEAR);
+    sim.state.connections = [udp({})];
+    const ver = await h.verify({ ...CLEAR, executeResult: exec });
+    assert.equal(ver.verified, false);
+  }
+
+  // d) entrada recriada com o mesmo .id entre readState e execute: não é a do snapshot, não se apaga
+  {
+    const sim = createSimulatedRouterOs({ connections: [udp(before)] });
+    const h = conntrackOps(sim);
+    await h.readState(CLEAR);
+    sim.state.connections = [udp({ "orig-packets": "1", "repl-packets": "0", "orig-bytes": "242", "repl-bytes": "0" })];
+    const exec = await h.execute(CLEAR);
+    assert.equal(exec.clearedCount, 0);
+    assert.deepEqual(deletes(sim), []);
+  }
+});
+
+test("conntrack_clear: a conexão do painel com a gerência do roteador fica fora do snapshot e nunca é apagada", async () => {
+  const panelHttps = realConnection({ id: "*A5", src: "172.32.1.15", srcPort: 56058, dst: "192.168.99.38", dstPort: 443 });
+  const sim = createSimulatedRouterOs({
+    connections: [
+      panelHttps,
+      realConnection({ id: "*A4", src: "10.10.10.253", srcPort: 64069, dst: "172.172.255.218", dstPort: 443 }),
+      // Winbox (8291) na mesma máquina: não é a gerência do painel, entra no snapshot
+      realConnection({ id: "*9D", src: "172.30.0.1", srcPort: 51726, dst: "192.168.99.38", dstPort: 8291 }),
+      // UDP para a mesma porta e TCP para outro IP da porta 443: também entram
+      realConnection({ id: "*B0", protocol: "udp", src: "172.32.1.15", srcPort: 5353, dst: "192.168.99.38", dstPort: 443 }),
+      realConnection({ id: "*B1", src: "10.10.10.253", srcPort: 64070, dst: "192.168.99.99", dstPort: 443 }),
+    ],
+  });
+  const h = conntrackOps(sim, { managementHost: "192.168.99.38", managementPort: 443 });
+  const state = await h.readState(CLEAR);
+  assert.equal(state.conntrackEntries, 4);
+  assert.equal(state.conntrackManagementEntries, 1);
+
+  // A sessão do painel é recriada entre readState e execute (outro .id): continua fora
+  sim.state.connections.push(
+    realConnection({ id: "*A6", src: "172.32.1.15", srcPort: 56070, dst: "192.168.99.38", dstPort: 443 }),
+  );
+  const exec = await h.execute(CLEAR);
+  assert.equal(exec.clearedCount, 4);
+  assert.equal(deletes(sim).includes("/ip/firewall/connection/*A5"), false);
+  assert.equal(deletes(sim).includes("/ip/firewall/connection/*A6"), false);
+  assert.equal(deletes(sim).length, 4);
+  assert.ok(sim.state.connections.some((c) => c[".id"] === "*A5"));
+
+  // Mesmo a sessão do painel continuando com o mesmo .id e a mesma tupla, o verify a ignora
+  const ver = await h.verify({ ...CLEAR, executeResult: exec });
+  assert.equal(ver.verified, true);
+  assert.equal(ver.clearedCount, 4);
+
+  // Sem host/porta de gerência conhecidos nada é excluído (o adaptador sempre repassa os do alvo)
+  const sim2 = createSimulatedRouterOs({ connections: [panelHttps] });
+  const h2 = conntrackOps(sim2);
+  assert.equal((await h2.readState(CLEAR)).conntrackEntries, 1);
+});
+
+test("conntrack_clear: entrada sem portas (ICMP) funciona; sem .id, sem tupla ou com porta inválida falha antes do envio", async () => {
+  // ICMP: a REST não devolve campos de porta
+  {
+    const ping = realConnection({ id: "*P1", protocol: "icmp", src: "10.10.10.253", dst: "8.8.8.8" });
+    assert.equal("src-port" in ping, false);
+    const sim = createSimulatedRouterOs({ connections: [ping] });
+    const h = conntrackOps(sim);
+    assert.equal((await h.readState(CLEAR)).conntrackEntries, 1);
+    const exec = await h.execute(CLEAR);
+    assert.equal(exec.clearedCount, 1);
+    assert.deepEqual(deletes(sim), ["/ip/firewall/connection/*P1"]);
+    const ver = await h.verify({ ...CLEAR, executeResult: exec });
+    assert.equal(ver.verified, true);
+  }
+
+  // Entrada inválida no readState: PRECONDITION_FAILED pré-envio e nenhum DELETE
+  const valid = realConnection({ id: "*1", src: "10.10.10.10", srcPort: 1, dst: "1.1.1.1", dstPort: 80 });
+  const broken = {
+    "sem .id": { ...valid, ".id": undefined },
+    "sem protocolo": { ...valid, protocol: "" },
+    "sem origem": { ...valid, "src-address": "" },
+    "sem destino": { ...valid, "dst-address": undefined },
+    "porta não numérica": { ...valid, "dst-port": "https" },
+    "porta fora da faixa": { ...valid, "src-port": "70000" },
+  };
+  for (const [label, entry] of Object.entries(broken)) {
+    const sim = createSimulatedRouterOs({ connections: [valid, entry] });
+    const h = conntrackOps(sim);
+    await assert.rejects(
+      () => h.readState(CLEAR),
+      (err) => err.code === "PRECONDITION_FAILED" && err.preSend === true,
+      label,
+    );
+    assert.deepEqual(deletes(sim), [], label);
+  }
+
+  // No verify, entrada ilegível sem como provar que não é do snapshot -> não confirma
+  {
+    const sim = createSimulatedRouterOs({
+      connections: [realConnection({ id: "*1", src: "10.10.10.10", srcPort: 1, dst: "1.1.1.1", dstPort: 80 })],
+    });
+    const h = conntrackOps(sim);
+    await h.readState(CLEAR);
+    const exec = await h.execute(CLEAR);
+    sim.state.connections = [{ protocol: "tcp" }];
+    assert.equal((await h.verify({ ...CLEAR, executeResult: exec })).verified, false);
+    sim.state.connections = [{ ".id": "*1", protocol: "tcp" }];
+    assert.equal((await h.verify({ ...CLEAR, executeResult: exec })).verified, false);
+    // ...mas uma entrada ilegível com .id que não é do snapshot é só uma conexão estranha e nova
+    sim.state.connections = [{ ".id": "*9", protocol: "tcp" }];
+    assert.equal((await h.verify({ ...CLEAR, executeResult: exec })).verified, true);
   }
 });
 
@@ -1288,12 +1414,7 @@ test("sem preSend após possível escrita, timeout e reconciliação somente com
   {
     const sim = createSimulatedRouterOs({
       connections: [
-        {
-          ".id": "*1",
-          protocol: "tcp",
-          "src-address": "192.168.112.10:5000",
-          "dst-address": "1.1.1.1:80",
-        },
+        realConnection({ id: "*1", src: "192.168.112.10", srcPort: 5000, dst: "1.1.1.1", dstPort: 80 }),
       ],
       onRequest: async ({ method }) => {
         if (method === "DELETE") {
@@ -1687,18 +1808,8 @@ test("cenários extras: DMZ com !managementHost via wanAddresses, dmz_first bloq
     let deleteCount = 0;
     const sim = createSimulatedRouterOs({
       connections: [
-        {
-          ".id": "*1",
-          protocol: "tcp",
-          "src-address": "192.168.112.10:5000",
-          "dst-address": "1.1.1.1:80",
-        },
-        {
-          ".id": "*2",
-          protocol: "tcp",
-          "src-address": "192.168.112.11:5001",
-          "dst-address": "1.1.1.1:443",
-        },
+        realConnection({ id: "*1", src: "192.168.112.10", srcPort: 5000, dst: "1.1.1.1", dstPort: 80 }),
+        realConnection({ id: "*2", src: "192.168.112.11", srcPort: 5001, dst: "1.1.1.1", dstPort: 443 }),
       ],
       onRequest: async ({ method }) => {
         if (method === "DELETE") {
