@@ -11,6 +11,11 @@ const DEFAULT_TIMEOUT_MS = 5000;
 const DEFAULT_VERIFY_POLL_MS = 25;
 const MAX_VERIFY_INVALID_WAIT_MS = 1200;
 const MAX_VERIFY_MISSING_WAIT_MS = 100;
+// RouterOS 7.24.7 (hEX da bancada) responde 204 ao DELETE de uma conexão, mas a entrada
+// continua aparecendo na tabela por mais 0,3–0,7 s. O verify relê a tabela por até alguns
+// segundos antes de concluir que alguma entrada do snapshot ficou.
+const DEFAULT_CONNTRACK_VERIFY_POLL_MS = 400;
+const MAX_CONNTRACK_VERIFY_WAIT_MS = 3000;
 
 const TAG_PREFIX = "corz-panel:";
 const SAFE_INTERFACE_RE = /^[A-Za-z0-9._:-]{1,64}$/;
@@ -1660,6 +1665,8 @@ export function createMikrotikOperations({
   managementPort = null,
   verifyPollIntervalMs = DEFAULT_VERIFY_POLL_MS,
   verifyMaxWaitMs = null,
+  conntrackVerifyPollMs = DEFAULT_CONNTRACK_VERIFY_POLL_MS,
+  conntrackVerifyMaxWaitMs = MAX_CONNTRACK_VERIFY_WAIT_MS,
 } = {}) {
   if (typeof request !== "function") {
     throw new Error("createMikrotikOperations requer uma função request(method, path, options).");
@@ -1671,6 +1678,17 @@ export function createMikrotikOperations({
     Number.isFinite(verifyPollIntervalMs) && verifyPollIntervalMs > 0
       ? verifyPollIntervalMs
       : DEFAULT_VERIFY_POLL_MS;
+  const conntrackPollMs =
+    Number.isFinite(conntrackVerifyPollMs) && conntrackVerifyPollMs > 0
+      ? conntrackVerifyPollMs
+      : DEFAULT_CONNTRACK_VERIFY_POLL_MS;
+  // O verify inteiro (leituras + esperas) roda dentro do mesmo limite de tempo de cada chamada.
+  const conntrackWaitMs = Math.min(
+    Number.isFinite(conntrackVerifyMaxWaitMs) && conntrackVerifyMaxWaitMs >= 0
+      ? conntrackVerifyMaxWaitMs
+      : MAX_CONNTRACK_VERIFY_WAIT_MS,
+    Math.floor(effectiveTimeoutMs * 0.6),
+  );
   const optionsMgmt = { managementHost, managementPort };
   const conntrackManagement = {
     host: resolveManagementHost(managementHost),
@@ -2791,6 +2809,37 @@ export function createMikrotikOperations({
     return !dmzStillThere && !exceptionStillThere;
   }
 
+  // Uma leitura da tabela conntrack para o verify: "cleared" (nenhuma entrada do snapshot
+  // presente), "still_present" ou "unreadable" (resposta inválida ou entrada ilegível que
+  // pode ser do snapshot; não melhora esperando).
+  async function readConntrackVerifyOutcome(signal) {
+    const currentRaw = await safeRequest("GET", "/ip/firewall/connection", { signal });
+    if (!Array.isArray(currentRaw)) return "unreadable";
+
+    // "Ainda presente" = a MESMA entrada do snapshot (ver isSameConnectionEntry): mesmo
+    // `.id`, mesma tupla completa (protocolo, quatro endereços e quatro portas) e nenhuma
+    // prova de recriação. Conexão nova com o mesmo par de IPs, ou até com a mesma tupla mas
+    // `.id` diferente (ou recriada com o mesmo `.id`), é uma conexão legítima que surgiu
+    // depois da limpeza e não invalida a confirmação.
+    const snapshotIds = new Set(conntrackSnapshot.map((snap) => snap.id));
+    const currentById = new Map();
+    for (const entry of currentRaw) {
+      const parsed = parseConnectionEntry(entry);
+      if (parsed) {
+        currentById.set(parsed.id, parsed);
+        continue;
+      }
+      // Entrada ilegível: só é inofensiva se der para provar que não é do snapshot.
+      const rawId = isPlainObject(entry) ? readConntrackText(entry[".id"]) : "";
+      if (!rawId || snapshotIds.has(rawId)) return "unreadable";
+    }
+
+    const stillPresent = conntrackSnapshot.some((snap) =>
+      isSameConnectionEntry(snap, currentById.get(snap.id)),
+    );
+    return stillPresent ? "still_present" : "cleared";
+  }
+
   async function verify(req, options = {}) {
     if (!req || typeof req !== "object") {
       return { verified: false };
@@ -2803,33 +2852,22 @@ export function createMikrotikOperations({
         if (isReconcile || !Array.isArray(conntrackSnapshot) || !conntrackExecuted) {
           return { verified: false };
         }
-        const currentRaw = await safeRequest("GET", "/ip/firewall/connection", { signal });
-        if (!Array.isArray(currentRaw)) return { verified: false };
-
-        // "Ainda presente" = a MESMA entrada do snapshot (ver isSameConnectionEntry): mesmo
-        // `.id`, mesma tupla completa (protocolo, quatro endereços e quatro portas) e
-        // contadores que não regrediram. Conexão nova com o mesmo par de IPs, ou até com a
-        // mesma tupla mas `.id` diferente (ou contadores zerados), é uma conexão legítima que
-        // surgiu depois da limpeza e não invalida a confirmação.
-        const snapshotIds = new Set(conntrackSnapshot.map((snap) => snap.id));
-        const currentById = new Map();
-        for (const entry of currentRaw) {
-          const parsed = parseConnectionEntry(entry);
-          if (parsed) {
-            currentById.set(parsed.id, parsed);
-            continue;
+        // O RouterOS remove a entrada de forma assíncrona depois do 204 do DELETE: enquanto
+        // alguma entrada do snapshot continuar presente, relê a tabela até o limite de espera.
+        // Uma entrada cujo DELETE não teve efeito continua presente e a operação fica
+        // inconclusiva; se ela expirar sozinha durante a espera, o estado pedido (conexões do
+        // snapshot fora da tabela) foi atingido do mesmo jeito.
+        const startAt = Date.now();
+        while (true) {
+          const outcome = await readConntrackVerifyOutcome(signal);
+          if (outcome === "cleared") {
+            return { verified: true, clearedCount: lastConntrackClearedCount };
           }
-          // Entrada ilegível: só é inofensiva se der para provar que não é do snapshot.
-          const rawId = isPlainObject(entry) ? readConntrackText(entry[".id"]) : "";
-          if (!rawId || snapshotIds.has(rawId)) return { verified: false };
+          if (outcome !== "still_present") return { verified: false };
+          const waitMs = Math.min(conntrackPollMs, conntrackWaitMs - (Date.now() - startAt));
+          if (waitMs <= 0) return { verified: false };
+          await sleepWithSignal(waitMs, signal);
         }
-
-        const stillPresent = conntrackSnapshot.some((snap) =>
-          isSameConnectionEntry(snap, currentById.get(snap.id)),
-        );
-        return stillPresent
-          ? { verified: false }
-          : { verified: true, clearedCount: lastConntrackClearedCount };
       }
 
       if (

@@ -13,6 +13,9 @@ function createSimulatedRouterOs({
   },
   ackNoEffectOnPut = false,
   ackNoEffectOnDelete = false,
+  // Como no hEX real: o DELETE da conexão responde OK, mas a entrada ainda aparece nas
+  // próximas N leituras da tabela antes de sumir.
+  deleteVisibleForReads = 0,
   delete404Ids = new Set(),
   invalidFlipsAfterReads = 0,
   ignorePlaceBefore = false,
@@ -20,6 +23,7 @@ function createSimulatedRouterOs({
 } = {}) {
   let nextId = 100;
   const calls = [];
+  const pendingConnectionDeletes = new Map();
   const state = {
     natRules: structuredClone(natRules),
     filterRules: structuredClone(filterRules),
@@ -111,7 +115,16 @@ function createSimulatedRouterOs({
     }
 
     if (method === "GET" && path === "/ip/firewall/connection") {
-      return structuredClone(state.connections);
+      const rows = structuredClone(state.connections);
+      for (const [id, reads] of pendingConnectionDeletes) {
+        if (reads <= 1) {
+          pendingConnectionDeletes.delete(id);
+          state.connections = state.connections.filter((c) => c[".id"] !== id);
+        } else {
+          pendingConnectionDeletes.set(id, reads - 1);
+        }
+      }
+      return rows;
     }
 
     if (method === "DELETE" && path.startsWith("/ip/firewall/connection/")) {
@@ -125,6 +138,10 @@ function createSimulatedRouterOs({
       const idx = state.connections.findIndex((c) => c[".id"] === id);
       if (idx === -1) {
         throw Object.assign(new Error("HTTP 404"), { status: 404 });
+      }
+      if (deleteVisibleForReads > 0) {
+        pendingConnectionDeletes.set(id, deleteVisibleForReads);
+        return null;
       }
       state.connections.splice(idx, 1);
       return null;
@@ -1111,6 +1128,8 @@ function conntrackOps(sim, extra = {}) {
   return createMikrotikOperations({
     request: sim.request,
     observeTopology: sim.observeTopology,
+    conntrackVerifyPollMs: 5,
+    conntrackVerifyMaxWaitMs: 30,
     ...extra,
   });
 }
@@ -1443,6 +1462,89 @@ test("conntrack_clear: contadores iguais com tempo restante maior provam recria�
     const exec = await h.execute(CLEAR);
     assert.equal(exec.clearedCount, 0);
     assert.deepEqual(deletes(sim), []);
+  }
+});
+
+test("conntrack_clear: DELETE aceito com remoção atrasada (hEX real) é confirmado relendo a tabela; ACK sem efeito continua inconclusivo", async () => {
+  // Medido no hEX real: DELETE -> 204 e a entrada ainda aparece por 0,3–0,7 s. O verify do
+  // painel rodava 0,4 s depois do último DELETE e via o SIP (2/0, 59m56s -> 59m54s) "presente".
+  const sip = () =>
+    realConnection({
+      id: "*273",
+      protocol: "udp",
+      src: "10.10.10.254",
+      srcPort: 5060,
+      dst: "187.86.158.85",
+      dstPort: 5060,
+      replyDst: "192.168.99.38",
+      counters: { "orig-packets": "2", "repl-packets": "0", "orig-bytes": "72", "repl-bytes": "0" },
+      extra: { timeout: "59m56s" },
+    });
+  const reads = (sim) =>
+    sim.calls.filter((c) => c.method === "GET" && c.path === "/ip/firewall/connection").length;
+
+  // a) entrada ainda visível nas duas leituras seguintes ao DELETE: confirma relendo
+  {
+    const sim = createSimulatedRouterOs({ deleteVisibleForReads: 2, connections: [sip()] });
+    const h = conntrackOps(sim, { conntrackVerifyPollMs: 1, conntrackVerifyMaxWaitMs: 200 });
+    await h.readState(CLEAR);
+    const exec = await h.execute(CLEAR);
+    assert.equal(exec.clearedCount, 1);
+    const before = reads(sim);
+    const ver = await h.verify({ ...CLEAR, executeResult: exec });
+    assert.deepEqual(ver, { verified: true, clearedCount: 1 });
+    assert.equal(reads(sim) - before, 3, "duas leituras ainda com a entrada, a terceira sem");
+  }
+
+  // b) ACK sem efeito: a entrada continua e o verify desiste no limite de espera
+  {
+    const sim = createSimulatedRouterOs({ ackNoEffectOnDelete: true, connections: [sip()] });
+    const h = conntrackOps(sim, { conntrackVerifyPollMs: 5, conntrackVerifyMaxWaitMs: 40 });
+    await h.readState(CLEAR);
+    const exec = await h.execute(CLEAR);
+    const before = reads(sim);
+    const startedAt = Date.now();
+    const ver = await h.verify({ ...CLEAR, executeResult: exec });
+    assert.equal(ver.verified, false);
+    assert.ok(reads(sim) - before >= 2, "releu a tabela antes de desistir");
+    assert.ok(Date.now() - startedAt < 1000, "respeita o limite de espera");
+  }
+
+  // c) sem espera configurada: uma leitura só, como antes
+  {
+    const sim = createSimulatedRouterOs({ deleteVisibleForReads: 3, connections: [sip()] });
+    const h = conntrackOps(sim, { conntrackVerifyMaxWaitMs: 0 });
+    await h.readState(CLEAR);
+    const exec = await h.execute(CLEAR);
+    const before = reads(sim);
+    const ver = await h.verify({ ...CLEAR, executeResult: exec });
+    assert.equal(ver.verified, false);
+    assert.equal(reads(sim) - before, 1);
+  }
+
+  // d) entrada ilegível com .id do snapshot: não melhora esperando, desiste na hora
+  {
+    const sim = createSimulatedRouterOs({ deleteVisibleForReads: 3, connections: [sip()] });
+    const h = conntrackOps(sim, { conntrackVerifyPollMs: 1, conntrackVerifyMaxWaitMs: 200 });
+    await h.readState(CLEAR);
+    const exec = await h.execute(CLEAR);
+    sim.state.connections = [{ ".id": "*273", protocol: "udp" }];
+    const before = reads(sim);
+    const ver = await h.verify({ ...CLEAR, executeResult: exec });
+    assert.equal(ver.verified, false);
+    assert.equal(reads(sim) - before, 1);
+  }
+
+  // e) a espera nunca passa do limite de tempo da chamada (60% do timeout)
+  {
+    const sim = createSimulatedRouterOs({ ackNoEffectOnDelete: true, connections: [sip()] });
+    const h = conntrackOps(sim, { timeoutMs: 100, conntrackVerifyPollMs: 5, conntrackVerifyMaxWaitMs: 5000 });
+    await h.readState(CLEAR);
+    const exec = await h.execute(CLEAR);
+    const startedAt = Date.now();
+    const ver = await h.verify({ ...CLEAR, executeResult: exec });
+    assert.equal(ver.verified, false);
+    assert.ok(Date.now() - startedAt < 100, `esperou ${Date.now() - startedAt} ms`);
   }
 });
 
