@@ -73,6 +73,41 @@ function operationEffectText(type, params) {
   return '';
 }
 
+// Textos do modal de cada ação: o que ela faz, a pergunta de confirmação e o botão de confirmar.
+const ACTION_EXPLANATIONS = {
+  conntrack_clear:
+    'Apaga a tabela de conexões ativas do roteador (conntrack). Conexões em andamento podem cair por alguns segundos e se restabelecem sozinhas. A configuração do roteador não muda.',
+  port_forward:
+    'Encaminha uma porta do endereço de internet (WAN) do roteador para um computador da rede interna.',
+  dmz:
+    'Encaminha para um computador da rede interna todo acesso vindo da internet que não tenha uma regra específica. Esse computador fica exposto, então use só quando for necessário.',
+};
+
+const ACTION_QUESTIONS = {
+  conntrack_clear: 'Tem certeza de que deseja limpar o conntrack agora?',
+  dmz: 'Tem certeza de que deseja expor este computador?',
+};
+
+const ACTION_CONFIRM_LABELS = {
+  conntrack_clear: 'Sim, limpar conntrack',
+  port_forward: 'Aplicar redirecionamento',
+  dmz: 'Sim, ativar DMZ',
+};
+
+// Resumo do efeito no modal, mostrado só quando os campos necessários já estão preenchidos.
+function modalEffectSummary(type, params) {
+  if (type === 'port_forward') {
+    if (!params.externalPort || !params.internalIp || !params.internalPort) return '';
+    return operationEffectText(type, params);
+  }
+  if (type === 'dmz') {
+    if (!params.internalIp) return '';
+    const wan = params.wan ? ` pela WAN ${params.wan}` : '';
+    return `Expor ${params.internalIp} em DMZ${wan}.`;
+  }
+  return '';
+}
+
 function safeResultSummary(result) {
   if (!result) return '';
   if (typeof result === 'string') return result;
@@ -499,7 +534,8 @@ function RouterWorkspace({
   const [connError, setConnError] = useState(null);
 
   const availableActions = Array.isArray(router.availableActions) ? router.availableActions : [];
-  const [selectedAction, setSelectedAction] = useState(availableActions[0] ?? '');
+  // Ação cujo modal está aberto. Cada ação tem um único botão, que abre o modal dela.
+  const [actionModal, setActionModal] = useState(null);
 
   // Dedicated action form fields
   const [protocol, setProtocol] = useState('tcp');
@@ -513,7 +549,6 @@ function RouterWorkspace({
 
   // Frozen operation attempt & confirmation state
   const [frozenAttempt, setFrozenAttempt] = useState(null);
-  const [confirmOpen, setConfirmOpen] = useState(false);
   const [opBusy, setOpBusy] = useState(false);
   const [opError, setOpError] = useState(null);
   const [lastOperation, setLastOperation] = useState(null);
@@ -541,8 +576,10 @@ function RouterWorkspace({
   }, [router.wanTargets]);
 
   useEffect(() => {
-    if (!availableActions.includes(selectedAction)) {
-      setSelectedAction(availableActions[0] ?? '');
+    if (actionModal && !opBusy && !availableActions.includes(actionModal)) {
+      setActionModal(null);
+      setFrozenAttempt(null);
+      setOpError(null);
     }
   }, [router.availableActions]);
 
@@ -596,31 +633,51 @@ function RouterWorkspace({
     }
   }
 
-  function prepareAttempt(event) {
-    event.preventDefault();
-    if (frozenAttempt) return;
-    let parameters = {};
-    if (selectedAction === 'port_forward') {
-      parameters = {
+  function buildParameters(type) {
+    if (type === 'port_forward') {
+      return {
         protocol,
         externalPort: Number(externalPort),
         internalIp: internalIp.trim(),
         internalPort: Number(internalPort),
         ...(wan ? { wan } : {}),
       };
-    } else if (selectedAction === 'dmz') {
-      parameters = {
+    }
+    if (type === 'dmz') {
+      return {
         internalIp: dmzIp.trim(),
         ...(wan ? { wan } : {}),
       };
     }
+    return {};
+  }
+
+  function openActionModal(actionKey) {
+    if (opBusy) return;
     setOpError(null);
-    setFrozenAttempt({
-      type: selectedAction,
-      parameters,
+    setFrozenAttempt(null);
+    setActionModal(actionKey);
+  }
+
+  function closeActionModal() {
+    if (opBusy) return;
+    setActionModal(null);
+    setFrozenAttempt(null);
+    setOpError(null);
+  }
+
+  // Confirmar no modal envia a tentativa. Depois de uma falha, a mesma tentativa
+  // (mesmos parâmetros e mesma chave) é reenviada em "Tentar de novo".
+  function submitAction(event) {
+    event.preventDefault();
+    if (opBusy || !actionModal) return;
+    const attempt = frozenAttempt ?? {
+      type: actionModal,
+      parameters: buildParameters(actionModal),
       idempotencyKey: newIdempotencyKey(),
-    });
-    setConfirmOpen(true);
+    };
+    setFrozenAttempt(attempt);
+    dispatchAttempt(attempt);
   }
 
   async function dispatchAttempt(attempt) {
@@ -641,7 +698,7 @@ function RouterWorkspace({
       );
       if (!mountedRef.current || controller.signal.aborted) return;
       setFrozenAttempt(null);
-      setConfirmOpen(false);
+      setActionModal(null);
       setLastOperation(result);
       setOpsPage(0);
       setOpsRevision((value) => value + 1);
@@ -650,25 +707,21 @@ function RouterWorkspace({
     } catch (failure) {
       if (failure.name === 'AbortError' || !mountedRef.current) return;
       if (isReauthError(failure)) {
-        setConfirmOpen(false);
+        // O modal da ação fica oculto enquanto a reautenticação está aberta.
         setOpBusy(false);
         setReauthCallback(() => () => dispatchAttempt(attempt));
         return;
       }
-      setConfirmOpen(false);
       setOpError(failure);
     } finally {
       if (mountedRef.current) setOpBusy(false);
     }
   }
 
-  function discardAttempt() {
-    setFrozenAttempt(null);
-    setConfirmOpen(false);
-    setOpError(null);
-  }
-
   const natReady = wanTargets.length > 0 && lanNetworks.length > 0;
+  const modalEffectText = actionModal
+    ? modalEffectSummary(actionModal, frozenAttempt?.parameters ?? buildParameters(actionModal))
+    : '';
 
   return (
     <div className="router-workspace">
@@ -825,43 +878,6 @@ function RouterWorkspace({
             </div>
           ) : null}
 
-          {frozenAttempt && opError && !confirmOpen ? (
-            <div className="alert alert-error" role="alert">
-              <AlertTriangle size={19} />
-              <div>
-                <strong>Falha no envio da operação: {opError.message}</strong>
-                <span>
-                  Os parâmetros e a chave desta tentativa foram preservados para reenvio seguro.
-                </span>
-                <div className="retry-actions">
-                  <button
-                    type="button"
-                    className="button button-primary"
-                    disabled={opBusy}
-                    onClick={() => dispatchAttempt(frozenAttempt)}
-                  >
-                    {opBusy ? (
-                      <>
-                        <LoaderCircle className="spin" size={16} />
-                        Reenviando…
-                      </>
-                    ) : (
-                      'Reenviar mesma tentativa'
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    className="button button-secondary"
-                    disabled={opBusy}
-                    onClick={discardAttempt}
-                  >
-                    Descartar tentativa
-                  </button>
-                </div>
-              </div>
-            </div>
-          ) : null}
-
           {!canOperate ? (
             <p className="muted">
               Seu perfil nesta empresa é de leitor. Apenas operadores e administradores podem
@@ -876,213 +892,19 @@ function RouterWorkspace({
               Nenhuma ação operacional aprovada para este equipamento no momento.
             </p>
           ) : (
-            <>
-              {availableActions.length > 1 ? (
-                <div className="action-tabs" role="tablist" aria-label="Ações disponíveis">
-                  {availableActions.map((actionKey) => (
-                    <button
-                      key={actionKey}
-                      type="button"
-                      role="tab"
-                      aria-selected={selectedAction === actionKey}
-                      className={`button ${
-                        selectedAction === actionKey ? 'button-primary' : 'button-secondary'
-                      }`}
-                      disabled={Boolean(frozenAttempt) || opBusy}
-                      onClick={() => setSelectedAction(actionKey)}
-                    >
-                      {operationTypeLabel(actionKey)}
-                    </button>
-                  ))}
-                </div>
-              ) : null}
-
-              <form onSubmit={prepareAttempt} className="form-stack action-form">
-                {selectedAction === 'conntrack_clear' ? (
-                  <>
-                    <p className="muted">
-                      Remove as entradas atuais de rastreamento de conexões (conntrack). Conexões
-                      ativas podem ser interrompidas e restabelecidas em seguida.
-                    </p>
-                    <div className="action-submit-row">
-                      <button
-                        className="button button-danger"
-                        disabled={Boolean(frozenAttempt) || opBusy}
-                      >
-                        Limpar conntrack
-                      </button>
-                    </div>
-                  </>
-                ) : null}
-
-                {selectedAction === 'port_forward' ? (
-                  <>
-                    {!natReady ? (
-                      <div className="alert alert-warning" role="status">
-                        <AlertTriangle size={18} />
-                        <div>
-                          Configure redes LAN e alvos WAN autorizados no equipamento para liberar
-                          redirecionamento de portas.
-                        </div>
-                      </div>
-                    ) : null}
-                    <div className="form-grid-two">
-                      <div className="field-block">
-                        <label htmlFor={`${formId}-protocol`}>Protocolo</label>
-                        <select
-                          id={`${formId}-protocol`}
-                          name="protocol"
-                          value={protocol}
-                          onChange={(event) => setProtocol(event.target.value)}
-                          disabled={Boolean(frozenAttempt) || opBusy}
-                        >
-                          <option value="tcp">TCP</option>
-                          <option value="udp">UDP</option>
-                        </select>
-                      </div>
-                      <label>
-                        Porta externa
-                        <input
-                          name="externalPort"
-                          type="number"
-                          min={1}
-                          max={65535}
-                          value={externalPort}
-                          onChange={(event) => setExternalPort(event.target.value)}
-                          required
-                          placeholder="8080"
-                          disabled={Boolean(frozenAttempt) || opBusy}
-                        />
-                      </label>
-                      <label>
-                        IP interno
-                        <input
-                          name="internalIp"
-                          value={internalIp}
-                          onChange={(event) => setInternalIp(event.target.value)}
-                          required
-                          autoComplete="off"
-                          placeholder="192.168.10.50"
-                          disabled={Boolean(frozenAttempt) || opBusy}
-                        />
-                      </label>
-                      <label>
-                        Porta interna
-                        <input
-                          name="internalPort"
-                          type="number"
-                          min={1}
-                          max={65535}
-                          value={internalPort}
-                          onChange={(event) => setInternalPort(event.target.value)}
-                          required
-                          placeholder="80"
-                          disabled={Boolean(frozenAttempt) || opBusy}
-                        />
-                      </label>
-                    </div>
-                    {wanTargets.length > 0 ? (
-                      <div className="field-block">
-                        <label htmlFor={`${formId}-pf-wan`}>WAN</label>
-                        <select
-                          id={`${formId}-pf-wan`}
-                          name="wan"
-                          value={wan}
-                          onChange={(event) => setWan(event.target.value)}
-                          required={wanTargets.length > 1}
-                          aria-describedby={wanTargets.length === 1 ? `${formId}-pf-wan-hint` : undefined}
-                          disabled={Boolean(frozenAttempt) || opBusy}
-                        >
-                          {wanTargets.length > 1 ? (
-                            <option value="">Selecione a WAN</option>
-                          ) : null}
-                          {wanTargets.map((target) => (
-                            <option key={target} value={target}>
-                              {target}
-                            </option>
-                          ))}
-                        </select>
-                        {wanTargets.length === 1 ? (
-                          <span className="field-hint" id={`${formId}-pf-wan-hint`}>
-                            WAN inferida automaticamente.
-                          </span>
-                        ) : null}
-                      </div>
-                    ) : null}
-                    <div className="action-submit-row">
-                      <button
-                        className="button button-primary"
-                        disabled={Boolean(frozenAttempt) || opBusy || !natReady}
-                      >
-                        Aplicar redirecionamento
-                      </button>
-                    </div>
-                  </>
-                ) : null}
-
-                {selectedAction === 'dmz' ? (
-                  <>
-                    {!natReady ? (
-                      <div className="alert alert-warning" role="status">
-                        <AlertTriangle size={18} />
-                        <div>
-                          Configure redes LAN e alvos WAN autorizados no equipamento para liberar
-                          configuração de DMZ.
-                        </div>
-                      </div>
-                    ) : null}
-                    <label>
-                      IP interno de destino
-                      <input
-                        name="dmzIp"
-                        value={dmzIp}
-                        onChange={(event) => setDmzIp(event.target.value)}
-                        required
-                        autoComplete="off"
-                        placeholder="192.168.10.100"
-                        disabled={Boolean(frozenAttempt) || opBusy}
-                      />
-                    </label>
-                    {wanTargets.length > 0 ? (
-                      <div className="field-block">
-                        <label htmlFor={`${formId}-dmz-wan`}>WAN</label>
-                        <select
-                          id={`${formId}-dmz-wan`}
-                          name="wan"
-                          value={wan}
-                          onChange={(event) => setWan(event.target.value)}
-                          required={wanTargets.length > 1}
-                          aria-describedby={wanTargets.length === 1 ? `${formId}-dmz-wan-hint` : undefined}
-                          disabled={Boolean(frozenAttempt) || opBusy}
-                        >
-                          {wanTargets.length > 1 ? (
-                            <option value="">Selecione a WAN</option>
-                          ) : null}
-                          {wanTargets.map((target) => (
-                            <option key={target} value={target}>
-                              {target}
-                            </option>
-                          ))}
-                        </select>
-                        {wanTargets.length === 1 ? (
-                          <span className="field-hint" id={`${formId}-dmz-wan-hint`}>
-                            WAN inferida automaticamente.
-                          </span>
-                        ) : null}
-                      </div>
-                    ) : null}
-                    <div className="action-submit-row">
-                      <button
-                        className="button button-danger"
-                        disabled={Boolean(frozenAttempt) || opBusy || !natReady}
-                      >
-                        Configurar DMZ
-                      </button>
-                    </div>
-                  </>
-                ) : null}
-              </form>
-            </>
+            <div className="action-tabs" role="group" aria-label="Ações disponíveis">
+              {availableActions.map((actionKey) => (
+                <button
+                  key={actionKey}
+                  type="button"
+                  className="button button-secondary"
+                  disabled={opBusy || hasBlockingPending}
+                  onClick={() => openActionModal(actionKey)}
+                >
+                  {operationTypeLabel(actionKey)}
+                </button>
+              ))}
+            </div>
           )}
         </div>
       </section>
@@ -1199,46 +1021,178 @@ function RouterWorkspace({
         ) : null}
       </section>
 
-      {confirmOpen && frozenAttempt ? (
-        <Modal title="Confirmar operação" onClose={discardAttempt} busy={opBusy}>
-          <div className="form-stack">
-            <p className="modal-description">
-              <strong>Empresa:</strong> {company.name}
-            </p>
-            <p className="modal-description">
-              <strong>Equipamento:</strong> {router.name} ({router.managementHost})
-            </p>
-            <p className="modal-description">
-              <strong>Efeito solicitado:</strong>{' '}
-              {operationEffectText(frozenAttempt.type, frozenAttempt.parameters)}
-            </p>
+      {actionModal && !reauthCallback ? (
+        <Modal title={operationTypeLabel(actionModal)} onClose={closeActionModal} busy={opBusy}>
+          <form onSubmit={submitAction} className="form-stack">
+            <p className="modal-description">{ACTION_EXPLANATIONS[actionModal]}</p>
+
+            {(actionModal === 'port_forward' || actionModal === 'dmz') && !natReady ? (
+              <div className="alert alert-warning" role="status">
+                <AlertTriangle size={18} />
+                <div>
+                  Configure redes LAN e alvos WAN autorizados no equipamento antes de usar esta
+                  ação.
+                </div>
+              </div>
+            ) : null}
+
+            {actionModal === 'port_forward' ? (
+              <div className="form-grid-two">
+                <div className="field-block">
+                  <label htmlFor={`${formId}-protocol`}>Protocolo</label>
+                  <select
+                    id={`${formId}-protocol`}
+                    name="protocol"
+                    value={protocol}
+                    onChange={(event) => setProtocol(event.target.value)}
+                    disabled={Boolean(frozenAttempt) || opBusy}
+                  >
+                    <option value="tcp">TCP</option>
+                    <option value="udp">UDP</option>
+                  </select>
+                </div>
+                <label>
+                  Porta externa
+                  <input
+                    name="externalPort"
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={externalPort}
+                    onChange={(event) => setExternalPort(event.target.value)}
+                    required
+                    placeholder="8080"
+                    disabled={Boolean(frozenAttempt) || opBusy}
+                  />
+                </label>
+                <label>
+                  IP interno
+                  <input
+                    name="internalIp"
+                    value={internalIp}
+                    onChange={(event) => setInternalIp(event.target.value)}
+                    required
+                    autoComplete="off"
+                    placeholder="192.168.10.50"
+                    disabled={Boolean(frozenAttempt) || opBusy}
+                  />
+                </label>
+                <label>
+                  Porta interna
+                  <input
+                    name="internalPort"
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={internalPort}
+                    onChange={(event) => setInternalPort(event.target.value)}
+                    required
+                    placeholder="80"
+                    disabled={Boolean(frozenAttempt) || opBusy}
+                  />
+                </label>
+              </div>
+            ) : null}
+
+            {actionModal === 'dmz' ? (
+              <label>
+                IP interno de destino
+                <input
+                  name="dmzIp"
+                  value={dmzIp}
+                  onChange={(event) => setDmzIp(event.target.value)}
+                  required
+                  autoComplete="off"
+                  placeholder="192.168.10.100"
+                  disabled={Boolean(frozenAttempt) || opBusy}
+                />
+              </label>
+            ) : null}
+
+            {(actionModal === 'port_forward' || actionModal === 'dmz') && wanTargets.length > 0 ? (
+              <div className="field-block">
+                <label htmlFor={`${formId}-wan`}>WAN</label>
+                <select
+                  id={`${formId}-wan`}
+                  name="wan"
+                  value={wan}
+                  onChange={(event) => setWan(event.target.value)}
+                  required={wanTargets.length > 1}
+                  aria-describedby={wanTargets.length === 1 ? `${formId}-wan-hint` : undefined}
+                  disabled={Boolean(frozenAttempt) || opBusy}
+                >
+                  {wanTargets.length > 1 ? <option value="">Selecione a WAN</option> : null}
+                  {wanTargets.map((target) => (
+                    <option key={target} value={target}>
+                      {target}
+                    </option>
+                  ))}
+                </select>
+                {wanTargets.length === 1 ? (
+                  <span className="field-hint" id={`${formId}-wan-hint`}>
+                    WAN inferida automaticamente.
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
+
+            <div>
+              <p className="modal-description">
+                <strong>Empresa:</strong> {company.name}
+              </p>
+              <p className="modal-description">
+                <strong>Equipamento:</strong> {router.name} ({router.managementHost})
+              </p>
+              {modalEffectText ? (
+                <p className="modal-description">
+                  <strong>Efeito:</strong> {modalEffectText}
+                </p>
+              ) : null}
+            </div>
+
+            {ACTION_QUESTIONS[actionModal] ? (
+              <p className="modal-description">
+                <strong>{ACTION_QUESTIONS[actionModal]}</strong>
+              </p>
+            ) : null}
+
+            {frozenAttempt && opError ? (
+              <p className="field-hint">
+                Os dados desta tentativa foram mantidos para reenviar com segurança.
+              </p>
+            ) : null}
             <ErrorBox error={opError} />
+
             <div className="modal-actions">
               <button
                 type="button"
                 className="button button-secondary"
-                onClick={discardAttempt}
+                onClick={closeActionModal}
                 disabled={opBusy}
               >
                 Cancelar
               </button>
               <button
-                type="button"
-                className="button button-danger"
-                onClick={() => dispatchAttempt(frozenAttempt)}
-                disabled={opBusy}
+                type="submit"
+                className={`button ${actionModal === 'port_forward' ? 'button-primary' : 'button-danger'}`}
+                disabled={
+                  opBusy ||
+                  ((actionModal === 'port_forward' || actionModal === 'dmz') && !natReady)
+                }
               >
                 {opBusy ? (
                   <>
                     <LoaderCircle className="spin" size={16} />
                     Executando…
                   </>
+                ) : frozenAttempt && opError ? (
+                  'Tentar de novo'
                 ) : (
-                  'Confirmar execução'
+                  ACTION_CONFIRM_LABELS[actionModal] ?? 'Confirmar'
                 )}
               </button>
             </div>
-          </div>
+          </form>
         </Modal>
       ) : null}
 

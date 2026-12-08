@@ -604,10 +604,13 @@ test('troca de empresa descarta seleção/parâmetros/respostas antigas e viewer
   await page.getByLabel('Empresa', { exact: true }).selectOption('1');
   await page.locator('.router-card', { hasText: 'AR280 Matriz' }).click();
 
-  await page.getByRole('tab', { name: 'Redirecionar porta', exact: true }).click();
-  await page.getByLabel('Porta externa', { exact: true }).fill('8080');
-  await page.getByLabel('IP interno', { exact: true }).fill('192.168.10.50');
-  await page.getByLabel('Porta interna', { exact: true }).fill('80');
+  await page.getByRole('button', { name: 'Redirecionar porta', exact: true }).click();
+  const draftDialog = page.getByRole('dialog', { name: 'Redirecionar porta' });
+  await draftDialog.getByLabel('Porta externa', { exact: true }).fill('8080');
+  await draftDialog.getByLabel('IP interno', { exact: true }).fill('192.168.10.50');
+  await draftDialog.getByLabel('Porta interna', { exact: true }).fill('80');
+  await draftDialog.getByRole('button', { name: 'Cancelar', exact: true }).click();
+  await expect(draftDialog).toHaveCount(0);
 
   // Fire delayed connection-test then switch company immediately
   await page.getByRole('button', { name: 'Testar conexão', exact: true }).click();
@@ -620,11 +623,11 @@ test('troca de empresa descarta seleção/parâmetros/respostas antigas e viewer
   await page.locator('.router-card', { hasText: 'AR280 Filial' }).click();
   await expect(page.getByText('Seu perfil nesta empresa é de leitor')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Testar conexão', exact: true })).toHaveCount(0);
-  await expect(page.getByRole('tab', { name: 'Limpar conntrack', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Limpar conntrack', exact: true })).toHaveCount(0);
   await expect(page.getByText('Tabela conntrack limpa')).toBeVisible();
 });
 
-test('uma única ação aparece como botão direto e exige confirmação', async ({ page }) => {
+test('cada ação tem um único botão, que abre direto o modal de confirmação', async ({ page }) => {
   const mock = createMockServer();
   await mock.install(page);
   await page.goto('/#routers');
@@ -632,15 +635,16 @@ test('uma única ação aparece como botão direto e exige confirmação', async
   await page.locator('.router-card', { hasText: 'AR280 Filial' }).click();
 
   const clearButton = page.getByRole('button', { name: 'Limpar conntrack', exact: true });
-  await expect(clearButton).toBeVisible();
-  await expect(page.getByRole('tablist', { name: 'Ações disponíveis' })).toHaveCount(0);
+  await expect(clearButton).toHaveCount(1);
   await clearButton.click();
-  const dialog = page.getByRole('dialog', { name: 'Confirmar operação' });
+  const dialog = page.getByRole('dialog', { name: 'Limpar conntrack' });
   await expect(dialog).toContainText('AR280 Filial');
+  await expect(dialog).toContainText('Tem certeza');
   expect(mock.state.operationPayloads).toHaveLength(0);
-  await dialog.getByRole('button', { name: 'Confirmar execução', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Sim, limpar conntrack', exact: true }).click();
   await expect(dialog).toHaveCount(0);
   expect(mock.state.operationPayloads).toMatchObject([{ type: 'conntrack_clear' }]);
+  await expect(page.getByRole('button', { name: 'Limpar conntrack', exact: true })).toHaveCount(1);
 });
 
 test('confirmação com alvo/efeito, retry preserva payload congelado e mesma chave, histórico paginado e resolução admin', async ({ page }) => {
@@ -688,25 +692,25 @@ test('confirmação com alvo/efeito, retry preserva payload congelado e mesma ch
   await expect(page.getByText('11–12 de 12 operações')).toBeVisible();
 
   // Execute port_forward: WAN inferred as GE0/0/1; network error -> retry keeps exact payload & key
-  await page.getByRole('tab', { name: 'Redirecionar porta', exact: true }).click();
-  await page.getByLabel('Protocolo', { exact: true }).selectOption('tcp');
-  await page.getByLabel('Porta externa', { exact: true }).fill('8443');
-  await page.getByLabel('IP interno', { exact: true }).fill('192.168.10.25');
-  await page.getByLabel('Porta interna', { exact: true }).fill('443');
-  await page.getByRole('button', { name: 'Aplicar redirecionamento', exact: true }).click();
+  await page.getByRole('button', { name: 'Redirecionar porta', exact: true }).click();
+  const pfDialog = page.getByRole('dialog', { name: 'Redirecionar porta' });
+  await pfDialog.getByLabel('Protocolo', { exact: true }).selectOption('tcp');
+  await pfDialog.getByLabel('Porta externa', { exact: true }).fill('8443');
+  await pfDialog.getByLabel('IP interno', { exact: true }).fill('192.168.10.25');
+  await pfDialog.getByLabel('Porta interna', { exact: true }).fill('443');
 
-  const confirmDialog = page.getByRole('dialog');
-  await expect(confirmDialog).toContainText('Empresa Alfa');
-  await expect(confirmDialog).toContainText('AR280 Matriz');
-  await expect(confirmDialog).toContainText('8443/TCP');
-  await expect(confirmDialog).toContainText('192.168.10.25:443');
+  await expect(pfDialog).toContainText('Empresa Alfa');
+  await expect(pfDialog).toContainText('AR280 Matriz');
+  await expect(pfDialog).toContainText('8443/TCP');
+  await expect(pfDialog).toContainText('192.168.10.25:443');
 
-  await confirmDialog.getByRole('button', { name: 'Confirmar execução', exact: true }).click();
-  await expect(page.getByText(/preservados para reenvio seguro/)).toBeVisible();
+  await pfDialog.getByRole('button', { name: 'Aplicar redirecionamento', exact: true }).click();
+  await expect(pfDialog).toContainText(/reenviar com segurança/);
 
-  // Retry preserves frozen payload & same idempotencyKey
-  await page.getByRole('button', { name: 'Reenviar mesma tentativa', exact: true }).click();
+  // Retry inside the same modal preserves frozen payload & same idempotencyKey
+  await pfDialog.getByRole('button', { name: 'Tentar de novo', exact: true }).click();
   await expect(page.getByText('Alteração confirmada').first()).toBeVisible();
+  await expect(pfDialog).toHaveCount(0);
 
   expect(mock.state.operationPayloads).toHaveLength(2);
   expect(mock.state.operationPayloads[0]).toEqual(mock.state.operationPayloads[1]);
@@ -721,11 +725,12 @@ test('confirmação com alvo/efeito, retry preserva payload congelado e mesma ch
   expect(mock.state.operationPayloads[0].idempotencyKey.length).toBeGreaterThan(8);
 
   // Execute DMZ with a new idempotency key
-  await page.getByRole('tab', { name: 'Configurar DMZ', exact: true }).click();
-  await page.getByLabel('IP interno de destino', { exact: true }).fill('192.168.10.77');
   await page.getByRole('button', { name: 'Configurar DMZ', exact: true }).click();
-  await expect(page.getByRole('dialog')).toContainText('192.168.10.77');
-  await page.getByRole('dialog').getByRole('button', { name: 'Confirmar execução', exact: true }).click();
+  const dmzDialog = page.getByRole('dialog', { name: 'Configurar DMZ' });
+  await dmzDialog.getByLabel('IP interno de destino', { exact: true }).fill('192.168.10.77');
+  await expect(dmzDialog).toContainText('192.168.10.77');
+  await expect(dmzDialog).toContainText('Tem certeza');
+  await dmzDialog.getByRole('button', { name: 'Sim, ativar DMZ', exact: true }).click();
   await expect(page.getByText('Configurar DMZ — Alteração confirmada')).toBeVisible();
   expect(mock.state.operationPayloads).toHaveLength(3);
   expect(mock.state.operationPayloads[2].idempotencyKey).not.toBe(
@@ -735,6 +740,6 @@ test('confirmação com alvo/efeito, retry preserva payload congelado e mesma ch
   // Router with no available actions offers none
   await page.locator('.router-card', { hasText: 'MikroTik Novo' }).click();
   await expect(page.getByText(/Nenhuma ação operacional aprovada/)).toBeVisible();
-  await expect(page.getByRole('tab', { name: 'Limpar conntrack', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Limpar conntrack', exact: true })).toHaveCount(0);
   expect(await noOverflow(page)).toBe(true);
 });
