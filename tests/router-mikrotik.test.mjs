@@ -10,10 +10,16 @@ import {
 } from "node:crypto";
 import {
   buildHttpsTrustOptions,
-  createMikrotikRouterOsAdapter,
+  createMikrotikRouterOsAdapter as createRealMikrotikRouterOsAdapter,
+  MIKROTIK_APPROVED_PROFILES,
 } from "../server/routers/adapters/mikrotik-routeros.mjs";
 import { createMikrotikRestClient } from "../server/routers/adapters/mikrotik-rest-client.mjs";
 import { createAdapterRegistry } from "../server/routers/adapters/index.mjs";
+
+// Os testes de bancada simulam um perfil ainda sem aprovação (approvedProfiles: []).
+// A liberação do perfil aprovado em produção tem testes próprios, com o adaptador real.
+const createMikrotikRouterOsAdapter = (options = {}) =>
+  createRealMikrotikRouterOsAdapter({ approvedProfiles: [], ...options });
 
 // --- Pure Node.js X.509 v3 DER/PEM test certificate generator (no openssl binary required) ---
 
@@ -964,6 +970,105 @@ test("the production NAT bench opt-in allows port forward, DMZ and conntrack on 
   const handle = await adapter.open({
     target: { host, model, port: 443 },
     expectedProfile: { model, firmware },
+    credentials: { username: "u", password: "p" },
+    trust: { httpsTrustProfile: { caPem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----" } },
+  });
+  for (const type of ["port_forward", "dmz", "conntrack_clear"]) {
+    await handle.readState({ type });
+    await handle.execute({ type });
+  }
+  assert.deepEqual(executed, ["port_forward", "dmz", "conntrack_clear"]);
+  await handle.close();
+});
+
+test("approved profile: RB750Gr3 on 7.24.7 (long-term) publishes the actions in production on any IP, without bench variables", async () => {
+  const ALL = ["conntrack_clear", "port_forward", "dmz", "port_forward_remove", "dmz_remove"];
+  assert.deepEqual(
+    MIKROTIK_APPROVED_PROFILES.map(({ model, version, channel, actions }) => ({
+      model,
+      version,
+      channel,
+      actions: [...actions],
+    })),
+    [{ model: "RB750Gr3", version: "7.24.7", channel: "long-term", actions: ALL }],
+  );
+  assert.ok(Object.isFrozen(MIKROTIK_APPROVED_PROFILES));
+  assert.ok(Object.isFrozen(MIKROTIK_APPROVED_PROFILES[0]));
+
+  const topology = { lanNetworks: ["192.168.88.0/24"], wanTargets: ["ether1"] };
+  const executed = [];
+  // Produção sem nenhuma variável de bancada: registro e adaptador reais.
+  const adapter = createAdapterRegistry({
+    config: { nodeEnv: "production" },
+    mikrotikAdapterFactory: (options) =>
+      createRealMikrotikRouterOsAdapter({
+        ...options,
+        requestFactory: makeMockRequestFactory(makeStandardFixtures()),
+        operationsFactory: () => ({
+          readState: async () => ({ ...topology }),
+          execute: async ({ type }) => executed.push(type),
+          verify: async () => ({ verified: true }),
+        }),
+      }),
+  }).resolve({ brand: "mikrotik", model: "RB750Gr3", transport: "https" });
+
+  const diagnosis = {
+    managementHost: "192.168.112.2",
+    model: "RB750Gr3",
+    observedModel: "RB750Gr3",
+    firmware: "7.24.7 (long-term)",
+    observedState: topology,
+  };
+  for (const managementHost of ["192.168.112.2", "10.20.30.40", "fd00:20::1"]) {
+    assert.deepEqual(adapter.supportedActions({ ...diagnosis, managementHost }), ALL, managementHost);
+  }
+
+  // Topologia incompleta mantém só a limpeza de conntrack.
+  assert.deepEqual(
+    adapter.supportedActions({ ...diagnosis, observedState: { lanNetworks: [], wanTargets: ["ether1"] } }),
+    ["conntrack_clear"],
+  );
+  assert.deepEqual(adapter.supportedActions({ ...diagnosis, observedState: null }), ["conntrack_clear"]);
+
+  // Leitura persistida: só o que o último diagnóstico publicou, e nada sem teste válido.
+  const persisted = { ...diagnosis, connectionStatus: "valid" };
+  delete persisted.observedState;
+  assert.deepEqual(
+    adapter.supportedActions({ ...persisted, availableActions: ["conntrack_clear", "port_forward", "dmz"] }),
+    ALL,
+  );
+  assert.deepEqual(adapter.supportedActions({ ...persisted, availableActions: ["conntrack_clear"] }), [
+    "conntrack_clear",
+  ]);
+  assert.deepEqual(
+    adapter.supportedActions({
+      ...persisted,
+      connectionStatus: "untested",
+      availableActions: ["conntrack_clear", "port_forward", "dmz"],
+    }),
+    [],
+  );
+
+  // Fora do perfil exato nada é publicado, em nenhum IP.
+  for (const change of [
+    { firmware: "7.24.6 (long-term)" },
+    { firmware: "7.24.8 (long-term)" },
+    { firmware: "7.24.7 (stable)" },
+    { firmware: "7.24.7rc1 (long-term)" },
+    { firmware: "7.25 (stable)" },
+    { firmware: null },
+    { model: "hEX" },
+    { observedModel: "hEX" },
+    { observedModel: "RB760iGS" },
+    { observedModel: null },
+    { managementHost: "mikrotik.local" },
+  ]) {
+    assert.deepEqual(adapter.supportedActions({ ...diagnosis, ...change }), [], JSON.stringify(change));
+  }
+
+  const handle = await adapter.open({
+    target: { host: "10.20.30.40", model: "RB750Gr3", port: 443 },
+    expectedProfile: { model: "RB750Gr3", firmware: "7.24.7 (long-term)" },
     credentials: { username: "u", password: "p" },
     trust: { httpsTrustProfile: { caPem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----" } },
   });

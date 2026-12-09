@@ -12,6 +12,8 @@ import {
   MikrotikRestError,
 } from "./mikrotik-rest-client.mjs";
 
+// Perfil candidato: liberado só no IP de bancada (variáveis ROUTER_MIKROTIK_*_BENCH_HOST)
+// enquanto é homologado.
 export const MIKROTIK_CANDIDATE_MODEL = "RB750Gr3";
 export const MIKROTIK_CANDIDATE_VERSION = "7.24.7";
 export const MIKROTIK_CANDIDATE_CHANNEL = "long-term";
@@ -23,6 +25,24 @@ const CANDIDATE_ACTIONS = Object.freeze([
   "port_forward_remove",
   "dmz_remove",
 ]);
+
+// Perfis aprovados em produção: publicam as ações em qualquer IP de gerência, sem
+// variável de bancada. Entrar aqui exige o aceite completo pelo painel no equipamento
+// real (docs/operacao-roteadores.md, 3.4). O casamento é exato: código do modelo
+// cadastrado e lido do equipamento, versão e canal. Outro patch, outro canal ou só o
+// nome comercial ("hEX") continuam sem ações.
+export const MIKROTIK_APPROVED_PROFILES = Object.freeze([
+  Object.freeze({
+    model: "RB750Gr3",
+    version: "7.24.7",
+    channel: "long-term",
+    // Aceite pelo painel na hEX em 08/12/2026.
+    actions: CANDIDATE_ACTIONS,
+  }),
+]);
+
+// Ações que dependem da topologia de NAT conferida no diagnóstico.
+const NAT_ACTIONS = new Set(["port_forward", "dmz", "port_forward_remove", "dmz_remove"]);
 
 // Desfazer só é publicado quando a criação correspondente também é: a publicação
 // persistida da criação vale para a remoção (inclusive em linhas anteriores a ela).
@@ -143,14 +163,23 @@ function isSupportedDiagnosticLine(parsedVersion) {
   );
 }
 
-function isApprovedCandidateFirmware(parsedVersion) {
+function matchesProfile(profile, { registeredModel, observedModel, parsedFirmware }) {
   return Boolean(
-    parsedVersion &&
-      parsedVersion.version === MIKROTIK_CANDIDATE_VERSION &&
-      parsedVersion.channel === MIKROTIK_CANDIDATE_CHANNEL &&
-      !parsedVersion.prerelease,
+    profile &&
+      registeredModel === profile.model &&
+      observedModel === profile.model &&
+      parsedFirmware &&
+      !parsedFirmware.prerelease &&
+      parsedFirmware.version === profile.version &&
+      parsedFirmware.channel === profile.channel,
   );
 }
+
+const MIKROTIK_CANDIDATE_PROFILE = Object.freeze({
+  model: MIKROTIK_CANDIDATE_MODEL,
+  version: MIKROTIK_CANDIDATE_VERSION,
+  channel: MIKROTIK_CANDIDATE_CHANNEL,
+});
 
 function isCompleteTopology(observedState) {
   if (!isPlainObject(observedState)) return false;
@@ -397,6 +426,7 @@ async function resolveOperationsFactory(injectedFactory) {
 export function createMikrotikRouterOsAdapter({
   benchHost = null,
   conntrackBenchHost = null,
+  approvedProfiles = MIKROTIK_APPROVED_PROFILES,
   requestFactory = null,
   operationsFactory = null,
   connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
@@ -413,27 +443,33 @@ export function createMikrotikRouterOsAdapter({
       return [];
     }
     const mgmtHost = canonicalIpOrNull(context.managementHost);
-    if (!mgmtHost || (mgmtHost !== canonicalBenchHost && mgmtHost !== canonicalConntrackBenchHost)) {
+    if (!mgmtHost) {
       return [];
     }
-    const registeredModel = sanitizeShortToken(context.model);
-    const observedModel = sanitizeShortToken(context.observedModel);
-    if (
-      registeredModel !== MIKROTIK_CANDIDATE_MODEL ||
-      observedModel !== MIKROTIK_CANDIDATE_MODEL
-    ) {
-      return [];
-    }
-    const parsedFirmware = parseMikrotikVersion(context.firmware);
-    if (!isApprovedCandidateFirmware(parsedFirmware)) {
-      return [];
-    }
+    const observed = {
+      registeredModel: sanitizeShortToken(context.model),
+      observedModel: sanitizeShortToken(context.observedModel),
+      parsedFirmware: parseMikrotikVersion(context.firmware),
+    };
 
-    const conntrackOnly = mgmtHost === canonicalConntrackBenchHost;
+    // Perfil aprovado vale em qualquer IP; o candidato, só no IP de bancada.
+    let eligible = approvedProfiles.find((profile) => matchesProfile(profile, observed))
+      ?.actions;
+    if (
+      !eligible &&
+      (mgmtHost === canonicalBenchHost || mgmtHost === canonicalConntrackBenchHost) &&
+      matchesProfile(MIKROTIK_CANDIDATE_PROFILE, observed)
+    ) {
+      eligible =
+        mgmtHost === canonicalConntrackBenchHost ? ["conntrack_clear"] : CANDIDATE_ACTIONS;
+    }
+    if (!eligible) {
+      return [];
+    }
+    const withoutNat = eligible.filter((action) => !NAT_ACTIONS.has(action));
+
     if (Object.hasOwn(context, "observedState")) {
-      return !conntrackOnly && isCompleteTopology(context.observedState)
-        ? [...CANDIDATE_ACTIONS]
-        : ["conntrack_clear"];
+      return isCompleteTopology(context.observedState) ? [...eligible] : withoutNat;
     }
     if (
       Object.hasOwn(context, "connectionStatus") &&
@@ -443,12 +479,11 @@ export function createMikrotikRouterOsAdapter({
     }
     if (Array.isArray(context.availableActions)) {
       const persisted = new Set(context.availableActions);
-      const eligible = conntrackOnly ? ["conntrack_clear"] : CANDIDATE_ACTIONS;
       return eligible.filter((action) =>
         persisted.has(REMOVAL_COUNTERPART[action] ?? action),
       );
     }
-    return ["conntrack_clear"];
+    return withoutNat;
   }
 
   async function testConnection({

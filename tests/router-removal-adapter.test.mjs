@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createMikrotikOperations } from "../server/routers/adapters/mikrotik-routeros-operations.mjs";
-import { createMikrotikRouterOsAdapter } from "../server/routers/adapters/mikrotik-routeros.mjs";
+import { createMikrotikRouterOsAdapter as createRealMikrotikRouterOsAdapter } from "../server/routers/adapters/mikrotik-routeros.mjs";
 import { createHuaweiAr280Adapter } from "../server/routers/adapters/huawei-ar280.mjs";
 import { createRouterService } from "../server/routers/service.mjs";
 import {
@@ -18,6 +18,11 @@ import {
   managedMgmtExcludeRule,
   managedPortForwardRule,
 } from "./mikrotik-nat-sim.mjs";
+
+// Os testes de bancada simulam um perfil ainda sem aprovação (approvedProfiles: []).
+// A liberação do perfil aprovado em produção tem testes próprios, com o adaptador real.
+const createMikrotikRouterOsAdapter = (options = {}) =>
+  createRealMikrotikRouterOsAdapter({ approvedProfiles: [], ...options });
 
 const LAN = ["10.10.10.0/24"];
 const PF = Object.freeze({
@@ -762,8 +767,13 @@ test("Huawei continua sem nenhuma ação e o serviço publica o desfazer junto d
   );
   assert.deepEqual(
     service.actionsFor(row({ management_host: "192.168.99.99" })),
+    ALL_ACTIONS,
+    "o perfil aprovado publica em qualquer IP de gerência",
+  );
+  assert.deepEqual(
+    service.actionsFor(row({ management_host: "192.168.99.99", firmware: "7.24.6 (long-term)" })),
     [],
-    "fora do host de bancada nada é publicado",
+    "fora do host de bancada, patch sem aprovação não publica nada",
   );
 });
 

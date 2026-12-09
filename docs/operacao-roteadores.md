@@ -1,6 +1,6 @@
 # Operação de roteadores, homologação e limites
 
-> As ações de escrita iniciam desabilitadas em produção. As liberações temporárias de conntrack e de NAT são reservadas a instâncias internas de testes com um IP de bancada configurado.
+> Em produção, só perfis aprovados publicam ações de escrita. Hoje o único é o MikroTik `RB750Gr3` com RouterOS `7.24.7 (long-term)`, liberado em 09/12/2026 com limpeza de conntrack, redirecionamento, DMZ e o desfazer (ver 3.2). Outros modelos, patches ou canais e o Huawei AR280 seguem sem ações. As liberações temporárias de bancada servem para homologar perfis novos em instâncias internas de testes.
 
 ## 1. Configuração, migrações e limites de confiança
 
@@ -38,7 +38,7 @@
 
 - **Validação em bancada direta**: confirma comportamento da API REST/HTTPS no dispositivo real (leitura de `/rest/system/resource`, `/rest/system/routerboard`, `/rest/system/identity`, remoção individual de entradas no conntrack e tráfego TCP/UDP de encaminhamento/DMZ), mas não comprova o fluxo ponta a ponta do painel (persistência em PostgreSQL, locks, idempotência, reconciliação e bloqueio pré-envio).
 - **Aceite pelo painel**: exige executar `connection-test` e as operações pelo painel/API do servidor em instância isolada não produtiva, validando guarda de perfil (`expectedProfile`), proteção pré-envio antes de `dispatched_at`, confirmação por leitura positiva posterior (`verify()`), persistência pós-reinício, reversão ao estado anterior e isolamento RBAC entre empresas.
-- A configuração padrão de produção mantém `availableActions: []` no MikroTik e no Huawei AR280 até o aceite completo pelo painel.
+- Em produção, só os perfis da lista de aprovados (`MIKROTIK_APPROVED_PROFILES`, ver 3.2) publicam ações. O Huawei AR280 e os demais perfis MikroTik mantêm `availableActions: []` até o aceite completo pelo painel.
 
 ### 3.2 Identificação pelo código observado, chave exata e matriz de qualificação
 
@@ -47,23 +47,24 @@ No **MikroTik RouterOS 7.24.x (`mikrotik:https`)**:
 - `/rest/system/routerboard` fornece o código real de hardware `model` (ex.: `"RB750Gr3"`), e `/rest/system/identity` fornece `name`.
 - O painel persiste `observed_model` e `observed_identity` de forma sanitizada e somente leitura na API HTTP (`POST`/`PATCH` rejeitam esses campos na entrada; alterações cadastrais relevantes os limpam junto do status de conexão), mantendo o `model` cadastrado e o `observedModel` em campos distintos.
 - **Diagnóstico (`connection-test`)**: aceita a linha `7.24.x` sem sufixo prerelease para leitura; versões fora da linha retornam `unsupported_version` preservando o `firmware` detectado; ausência de `platform: "MikroTik"` ou divergência/ausência de `routerboard.model` retorna `identity_mismatch`.
-- **Chave exata de escrita na bancada**: `supportedActions` libera ações apenas quando **todos** os critérios coincidem simultaneamente:
+- **Perfis aprovados (produção)**: `MIKROTIK_APPROVED_PROFILES`, em `server/routers/adapters/mikrotik-routeros.mjs`. Hoje há um só: `RB750Gr3` + `7.24.7` + `long-term`, com `conntrack_clear`, `port_forward`, `dmz`, `port_forward_remove` e `dmz_remove`, aprovado em 09/12/2026 depois do aceite pelo painel (3.4). Vale em qualquer IP de gerência, sem variável de bancada, desde que os critérios 2 a 4 abaixo também sejam atendidos: modelo exato cadastrado e observado, versão e canal exatos, e topologia completa para NAT. HTTPS com perfil de confiança, autenticação recente, CSRF, escopo por empresa, revalidação do perfil antes do envio e as demais travas continuam iguais. Um perfil só entra na lista depois do aceite completo pelo painel no equipamento real.
+- **Chave exata de escrita na bancada (perfil candidato, ainda sem aprovação)**: `supportedActions` libera ações apenas quando **todos** os critérios coincidem simultaneamente:
   1. `ROUTER_MIKROTIK_BENCH_HOST` igual ao `managementHost` canônico em `development` ou `test`. Em qualquer modo de execução, use `ROUTER_MIKROTIK_NAT_BENCH_HOST` para testar as três ações ou `ROUTER_MIKROTIK_CONNTRACK_BENCH_HOST` para testar somente `conntrack_clear`;
   2. `model` cadastrado **e** `observedModel` iguais ao código exato `"RB750Gr3"` (o apelido comercial `"hEX"` nunca autoriza escrita);
   3. Versão exata `"7.24.7"` e canal `"long-term"` sem prerelease;
   4. Para `port_forward` e `dmz`, diagnóstico fresh com `lanNetworks` IPv4 (excluindo `/32` e faixas proibidas) e `wanTargets` (excluindo o IP de gerenciamento e interfaces inativas/loopback) não vazios e compatíveis com o cadastro; sem `observedState` fresh, `supportedActions` intersecta apenas as ações persistidas em `availableActions` e nunca restaura NAT a partir de array vazio ou `conntrack_clear` isolado.
 
-### 3.3 Pendências para liberar ações em produção
+### 3.3 Liberação em produção, limites e pendências
 
 No **Huawei eKit AR280** (`V600R025C10SPC200B833`), o levantamento inicial registrou apenas viabilidade de consultas via SSH/MDCLI (ver [RESUMO.md](../RESUMO.md)). **Ainda não foram comprovados em bancada física**:
 - Se o canal SSH `exec` com `"display version"` responde diretamente no AR280 ou se o equipamento exige sessão `shell` interativa no MDCLI;
 - O esquema JSON exato retornado pelo AR280 `V600R025C10SPC200B833` e o comando real para descoberta automática de interfaces/sub-redes `lanNetworks` e `wanTargets`;
 - Comandos de escrita, persistência pós-reinício e reversão para `conntrack_clear`, `port_forward` e `dmz` no Huawei AR280.
 
-No **MikroTik RouterOS** (`RB750Gr3`, `7.24.7 (long-term)`), as três ações já foram homologadas pelo painel em bancada (ver 3.4). O isolamento RBAC entre empresas e a reconciliação após queda do servidor no meio de uma operação foram comprovados no hEX real em 08/12/2026, com uma instância local do painel (`NODE_ENV=production`, PostgreSQL próprio) apontando para a RB (ver 3.4). Ainda faltam ou ficam como pendência:
+No **MikroTik RouterOS** (`RB750Gr3`, `7.24.7 (long-term)`), as três ações e o desfazer foram homologados pelo painel em bancada (ver 3.4) e **liberados em produção em 09/12/2026** para esse perfil exato (ver 3.2). O isolamento RBAC entre empresas e a reconciliação após queda do servidor no meio de uma operação foram comprovados no hEX real em 08/12/2026, com uma instância local do painel (`NODE_ENV=production`, PostgreSQL próprio) apontando para a RB (ver 3.4). Limites conhecidos e pendências:
 - O desfazer (`port_forward_remove`, `dmz_remove` e a leitura das regras ativas) foi homologado pelo painel no hEX real (ver 3.4). A restauração do estado anterior a partir de `previous_state` (que hoje guarda o retrato do que foi removido) continua não existindo como ação.
 - `conntrack_clear` pelo painel: depois das correções `e194aab` e `ecdfd19`, 4 de 5 execuções terminaram `confirmed`. A outra terminou `inconclusive` por tempo esgotado após o envio (`post_send_timeout`, 6,4 s no total). A causa não foi identificada: o padrão é o de uma única requisição à RB que não respondeu dentro do limite por chamada (`ROUTER_CONNECT_TIMEOUT_MS`, 5 s). Nas quatro execuções seguintes, a RB respondeu em 50–350 ms e nenhuma conexão do painel ficou presa. O resultado é seguro (nada é confirmado sem leitura), mas exige resolução por admin global.
-- A limpeza apaga as conexões uma a uma (`DELETE` por `.id`, ~150–350 ms cada na bancada), dentro do limite por chamada. Num roteador de cliente com milhares de conexões, isso não cabe no tempo da operação. Antes de liberar em produção, é preciso remover em lote ou dividir a limpeza.
+- A limpeza apaga as conexões uma a uma (`DELETE` por `.id`, ~150–350 ms cada na bancada), dentro do limite por chamada. Num roteador de cliente com milhares de conexões, isso não cabe no tempo da operação: ela esgota o tempo, termina `inconclusive` (nunca `confirmed` sem leitura) e exige resolução por admin global, com parte das conexões já removida. A ação foi liberada mesmo assim; remover em lote ou dividir a limpeza continua pendente.
 
 Resolvido nesta etapa (antes listado como pendência):
 - **Tentativas negadas na auditoria**: toda negação de acesso de um usuário autenticado na API gera uma linha `access.denied` (`result = 'denied'`) em `security_audit`, com `actor`, IP, `request_id` e, em `detail`: método, rota (o padrão, sem valores; quando a negação acontece antes do roteamento, como no CSRF, o caminho com os números trocados por `:id`), status, motivo e os IDs de empresa, roteador, operação ou usuário envolvidos (`invalid` quando o valor enviado não é um ID válido). `target` recebe o roteador, senão a empresa, senão o usuário. Os motivos são:
@@ -75,8 +76,8 @@ Resolvido nesta etapa (antes listado como pendência):
 
 Por segurança operacional:
 - Nenhuma operação real de hardware é declarada como comprovada sem evidência de bancada e aceite pelo painel.
-- `supportedActions()` inicia com `[]` em produção. Para homologar pelo painel em uma instância interna de testes, use a liberação temporária de conntrack ou de NAT.
-- A publicação permanente de cada ação em `availableActions` exige homologação completa em equipamento de bancada e atualização explícita da matriz de versões aprovadas.
+- Em produção, `supportedActions()` só publica ações para os perfis de `MIKROTIK_APPROVED_PROFILES`. Para homologar um perfil novo pelo painel em uma instância interna de testes, use a liberação temporária de conntrack ou de NAT.
+- Incluir um perfil na lista exige homologação completa em equipamento de bancada e aceite pelo painel. Depois de publicar a versão, rode **Testar conexão** em cada equipamento para atualizar as ações.
 
 ### 3.4 Evidência de aceite pelo painel: MikroTik hEX RB750Gr3 (08/12/2026)
 
@@ -199,6 +200,6 @@ Host interno (internalIp dentro de lanNetworks)
    - Somente quando o equipamento confirma `platform: "MikroTik"` e reporta modelo ou firmware positivo diferente do diagnosticado, `open()` lança `ROUTER_PROFILE_CHANGED` (`preSend: true`); o serviço invalida os diagnósticos (`connection_status = 'untested'`, `available_actions = '[]'`, mantendo `config_version`) no mesmo executor sem deadlock e bloqueia a operação (`failed: precondition_failed` com `dispatched_at` nulo).
    - Erros de autenticação, TLS, timeout ou ausência de `routerboard.model` não fingem drift: retornam o código sanitizado correspondente (inclusive `identity_mismatch` sem vazar diagnóstico bruto) e preservam o diagnóstico existente. Se o diagnóstico fresh ou `readState` perder a capacidade para a ação solicitada (ex.: topologia esvaziada), a sessão falha com `preSend: true` em `readState` antes de gravar `dispatched_at`.
 5. **Rollback imediato**:
-   - **No painel/serviço**: remova `ROUTER_MIKROTIK_BENCH_HOST`, `ROUTER_MIKROTIK_CONNTRACK_BENCH_HOST` e `ROUTER_MIKROTIK_NAT_BENCH_HOST` e reaplique a configuração para fechar as ações MikroTik. Caso exista operação `inconclusive`, confirme manualmente o estado real no roteador antes de registrar a resolução administrativa.
+   - **No painel/serviço**: para fechar as ações em produção, retire o perfil de `MIKROTIK_APPROVED_PROFILES` e publique a versão. O fechamento vale assim que o servidor sobe, inclusive para equipamentos já testados: sem perfil aprovado, as ações gravadas no último teste não são publicadas. Na instância de testes, remova também `ROUTER_MIKROTIK_BENCH_HOST`, `ROUTER_MIKROTIK_CONNTRACK_BENCH_HOST` e `ROUTER_MIKROTIK_NAT_BENCH_HOST` e reaplique a configuração. Caso exista operação `inconclusive`, confirme manualmente o estado real no roteador antes de registrar a resolução administrativa.
    - **No equipamento**: use o desfazer do painel ("Regras ativas no equipamento") ou, se ele não estiver disponível, restaure o estado anterior registrado (`previous_state` em DMZ) ou remova manualmente apenas as regras criadas com prefixo `corz-panel:` (`pf:v1`, `dmz:v1`, `dmz-mgmt-exclude:v1`), sempre nesta ordem: DMZ, exceção de gerência, redirecionamento. Confirme que o acesso de gerenciamento e as regras preexistentes permanecem intactos.
    - **No banco de dados**: as migrações `005-router-diagnostics.sql` (colunas opcionais) , `006-router-operation-removals.sql` (`CHECK` mais amplo) e `007-security-audit-detail.sql` (coluna opcional) são aditivas; reverter o código da aplicação continua compatível com o schema. Só não apague linhas `port_forward_remove` ou `dmz_remove` do histórico antes de voltar a um código que não conheça esses tipos, pois o `CHECK` ampliado permanece no banco.
