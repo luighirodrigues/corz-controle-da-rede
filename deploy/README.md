@@ -15,7 +15,7 @@ Rollback exige versão endurecida e schema compatível, com serviço parado. Res
 
 ## EasyPanel App com PostgreSQL externo
 
-1. Crie um serviço **App** com origem Git. Use o repositório do projeto, a branch `feat/empresas-e-roteadores`, caminho `/` e o builder **Dockerfile** com o arquivo `Dockerfile`.
+1. Crie um serviço **App** com origem Git. Use o repositório do projeto, a branch `main`, caminho `/` e o builder **Dockerfile** com o arquivo `Dockerfile`.
 2. Use um PostgreSQL 17 separado, com banco e usuário dedicados. Configure a rede para que o App alcance o banco pela porta interna `5432`. Publique apenas o domínio do App.
 3. Em **Environment** do App, configure `APP_ORIGIN` com a URL HTTPS exata do painel, `COOKIE_SECURE=true` e `DATABASE_URL` com a conexão do PostgreSQL. O modo padrão usa `sslmode=verify-full`. Para um PostgreSQL restrito à rede privada, use `sslmode=disable` e informe em `DATABASE_PLAINTEXT_HOST` o mesmo hostname privado usado na URL. Remova parâmetros de certificados dessa URL ao usar o modo sem TLS. Por exemplo:
 
