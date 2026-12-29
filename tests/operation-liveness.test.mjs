@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import pg from "pg";
+import { createHuaweiSshFactory, HUAWEI_IDENTITY_CMD } from "./huawei-mdcli-sim.mjs";
 import { createTestDatabase, testDatabaseUrl } from "./postgres-fixture.mjs";
 import { openDatabase } from "../server/db.mjs";
 import { postgresFromPool } from "../server/postgres.mjs";
@@ -971,46 +972,11 @@ test("unknown reported state fails safely pre-send, wildcard/unknown rules confl
   assert.equal(executeCalls, 1);
 
   // Huawei adapter: completely unrecognized output returns 'error', not 'identity_mismatch'
-  const makeSsh = (output) => () => {
-    const handlers = new Map();
-    const client = {
-      on(ev, fn) {
-        handlers.set(ev, fn);
-        return client;
-      },
-      once(ev, fn) {
-        handlers.set(ev, fn);
-        return client;
-      },
-      connect(opts) {
-        queueMicrotask(() => {
-          opts.hostVerifier?.(HOST_KEY, () => {});
-          handlers.get("ready")?.();
-        });
-      },
-      exec(_cmd, cb) {
-        const sh = new Map();
-        const stream = {
-          on(ev, fn) {
-            sh.set(ev, fn);
-            return stream;
-          },
-          stderr: { on() {} },
-        };
-        cb(null, stream);
-        queueMicrotask(() => {
-          sh.get("data")?.(Buffer.from(output));
-          sh.get("close")?.(0);
-        });
-      },
-      end() {},
-      destroy() {},
-    };
-    return client;
-  };
-
   const garbageRes = await createHuaweiAr280Adapter({
-    sshClientFactory: makeSsh("<<<unrecognized cli prompt>>>"),
+    sshClientFactory: createHuaweiSshFactory({
+      hostKey: HOST_KEY,
+      responses: { [HUAWEI_IDENTITY_CMD]: "<<<unrecognized cli output>>>\r\n" },
+    }),
   }).testConnection({
     target: { host: "192.168.112.70", port: 22, model: "AR280" },
     credentials: { username: "corz_ro", password: "secret" },

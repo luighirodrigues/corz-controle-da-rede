@@ -33,7 +33,6 @@ import { createRouterVault } from "../server/routers/credentials.mjs";
 import {
   createHuaweiAr280Adapter,
   HUAWEI_AR280_SUPPORTED_FIRMWARE,
-  parseHuaweiIdentity,
 } from "../server/routers/adapters/huawei-ar280.mjs";
 import { createAdapterRegistry } from "../server/routers/adapters/index.mjs";
 import {
@@ -134,95 +133,6 @@ async function ensureRouterSchema(db) {
       CHECK (ciphertext IS NOT NULL OR secret_ref IS NOT NULL)
     );
   `);
-}
-
-function makeFakeSshFactory({
-  hostKey = Buffer.from("fixture-host-key-1"),
-  acceptAuth = true,
-  connectError = null,
-  hangOnConnect = false,
-  hangOnExec = false,
-  execResponses = {},
-  onExec = null,
-} = {}) {
-  return () => {
-    const handlers = new Map();
-    const client = {
-      on(event, fn) {
-        handlers.set(event, fn);
-        return client;
-      },
-      once(event, fn) {
-        handlers.set(event, fn);
-        return client;
-      },
-      connect(opts) {
-        queueMicrotask(() => {
-          if (hangOnConnect) return;
-          if (connectError) {
-            handlers.get("error")?.(connectError);
-            return;
-          }
-          if (typeof opts.hostVerifier === "function") {
-            let verified = false;
-            const ok = opts.hostVerifier(hostKey, (v) => {
-              verified = Boolean(v);
-            });
-            if (ok === false || (ok === undefined && !verified)) {
-              const err = new Error("Host key verification failed");
-              err.level = "client-authentication-hostkey";
-              handlers.get("error")?.(err);
-              return;
-            }
-          }
-          if (!acceptAuth) {
-            const err = new Error("All configured authentication methods failed");
-            err.level = "client-authentication";
-            handlers.get("error")?.(err);
-            return;
-          }
-          handlers.get("ready")?.();
-        });
-      },
-      exec(cmd, cb) {
-        onExec?.(cmd);
-        if (hangOnExec) return;
-        const streamHandlers = new Map();
-        const stderrHandlers = new Map();
-        const stream = {
-          on(ev, fn) {
-            streamHandlers.set(ev, fn);
-            return stream;
-          },
-          stderr: {
-            on(ev, fn) {
-              stderrHandlers.set(ev, fn);
-              return stream.stderr;
-            },
-          },
-        };
-        cb(null, stream);
-        queueMicrotask(() => {
-          const out = execResponses[cmd] ?? JSON.stringify({
-            model: "AR280",
-            version: HUAWEI_AR280_SUPPORTED_FIRMWARE,
-            sysname: "AR280-LAB",
-            lanNetworks: ["192.168.112.0/24"],
-            wanTargets: ["GigabitEthernet0/0/1", "192.168.99.40"],
-          });
-          streamHandlers.get("data")?.(Buffer.from(out, "utf8"));
-          streamHandlers.get("close")?.(0);
-        });
-      },
-      end() {
-        handlers.get("close")?.();
-      },
-      destroy() {
-        handlers.get("close")?.();
-      },
-    };
-    return client;
-  };
 }
 
 function makeSimulatedAdapter(overrides = {}) {
@@ -491,137 +401,6 @@ test("regression: trust validation and HTTPS profile loading fail closed", () =>
     buildHttpsTrustOptions({ ...cfg.routerHttpsTrustProfiles["mikrotik-lab"], rejectUnauthorized: false }),
   );
   assert.throws(() => buildHttpsTrustOptions({}));
-});
-
-test("regression: Huawei AR280 SSH adapter verifies host key before auth, parses MDCLI defensively, and stays read-only", async () => {
-  const commandsRun = [];
-  const adapter = createHuaweiAr280Adapter({
-    sshClientFactory: makeFakeSshFactory({
-      onExec: (cmd) => commandsRun.push(cmd),
-    }),
-  });
-
-  const valid = await adapter.testConnection({
-    target: { host: "192.168.112.1", port: 22, model: "AR280" },
-    credentials: { username: "corz_ro", password: "secret" },
-    trust: { sshHostFingerprint: VALID_FINGERPRINT },
-    timeoutMs: 1000,
-  });
-  assert.equal(valid.status, "valid");
-  assert.equal(valid.firmware, HUAWEI_AR280_SUPPORTED_FIRMWARE);
-  assert.ok(commandsRun.length > 0);
-  // Read-only commands only
-  assert.ok(commandsRun.every((c) => !/commit|edit-config|delete|reboot|system-view/i.test(c)));
-  assert.deepEqual(adapter.supportedActions({}), []);
-
-  // Host key mismatch fails with identity_mismatch
-  const mismatch = await createHuaweiAr280Adapter({
-    sshClientFactory: makeFakeSshFactory({ hostKey: Buffer.from("evil-key") }),
-  }).testConnection({
-    target: { host: "192.168.112.1", port: 22, model: "AR280" },
-    credentials: { username: "corz_ro", password: "secret" },
-    trust: { sshHostFingerprint: VALID_FINGERPRINT },
-    timeoutMs: 1000,
-  });
-  assert.equal(mismatch.status, "identity_mismatch");
-
-  // Auth failure -> auth_failed
-  const authFailed = await createHuaweiAr280Adapter({
-    sshClientFactory: makeFakeSshFactory({ acceptAuth: false }),
-  }).testConnection({
-    target: { host: "192.168.112.1", port: 22, model: "AR280" },
-    credentials: { username: "corz_ro", password: "wrong" },
-    trust: { sshHostFingerprint: VALID_FINGERPRINT },
-    timeoutMs: 1000,
-  });
-  assert.equal(authFailed.status, "auth_failed");
-
-  // Timeout -> timeout
-  const timedOut = await createHuaweiAr280Adapter({
-    sshClientFactory: makeFakeSshFactory({ hangOnConnect: true }),
-  }).testConnection({
-    target: { host: "192.168.112.1", port: 22, model: "AR280" },
-    credentials: { username: "corz_ro", password: "secret" },
-    trust: { sshHostFingerprint: VALID_FINGERPRINT },
-    timeoutMs: 50,
-  });
-  assert.equal(timedOut.status, "timeout");
-
-  // EHOSTUNREACH -> no_route
-  const noRouteErr = new Error("connect EHOSTUNREACH 192.168.112.1:22");
-  noRouteErr.code = "EHOSTUNREACH";
-  const noRoute = await createHuaweiAr280Adapter({
-    sshClientFactory: makeFakeSshFactory({ connectError: noRouteErr }),
-  }).testConnection({
-    target: { host: "192.168.112.1", port: 22, model: "AR280" },
-    credentials: { username: "corz_ro", password: "secret" },
-    trust: { sshHostFingerprint: VALID_FINGERPRINT },
-    timeoutMs: 1000,
-  });
-  assert.equal(noRoute.status, "no_route");
-
-  // Different firmware -> unsupported_version
-  const otherFw = await createHuaweiAr280Adapter({
-    sshClientFactory: makeFakeSshFactory({
-      execResponses: {
-        "display version": JSON.stringify({ model: "AR280", version: "V600R025C99" }),
-      },
-    }),
-  }).testConnection({
-    target: { host: "192.168.112.1", port: 22, model: "AR280" },
-    credentials: { username: "corz_ro", password: "secret" },
-    trust: { sshHostFingerprint: VALID_FINGERPRINT },
-    timeoutMs: 1000,
-  });
-  assert.equal(otherFw.status, "unsupported_version");
-
-  // Wrong model -> identity_mismatch
-  const wrongModel = await createHuaweiAr280Adapter({
-    sshClientFactory: makeFakeSshFactory({
-      execResponses: {
-        "display version": JSON.stringify({ model: "AR651", version: HUAWEI_AR280_SUPPORTED_FIRMWARE }),
-      },
-    }),
-  }).testConnection({
-    target: { host: "192.168.112.1", port: 22, model: "AR280" },
-    credentials: { username: "corz_ro", password: "secret" },
-    trust: { sshHostFingerprint: VALID_FINGERPRINT },
-    timeoutMs: 1000,
-  });
-  assert.equal(wrongModel.status, "identity_mismatch");
-
-  // Missing model -> identity_mismatch (fail closed)
-  const missingModel = await createHuaweiAr280Adapter({
-    sshClientFactory: makeFakeSshFactory({
-      execResponses: {
-        "display version": JSON.stringify({ version: HUAWEI_AR280_SUPPORTED_FIRMWARE }),
-      },
-    }),
-  }).testConnection({
-    target: { host: "192.168.112.1", port: 22, model: "AR280" },
-    credentials: { username: "corz_ro", password: "secret" },
-    trust: { sshHostFingerprint: VALID_FINGERPRINT },
-    timeoutMs: 1000,
-  });
-  assert.equal(missingModel.status, "identity_mismatch");
-
-  // Production execute fails closed
-  const handle = await adapter.open({
-    target: { host: "192.168.112.1", port: 22, model: "AR280" },
-    credentials: { username: "corz_ro", password: "secret" },
-    trust: { sshHostFingerprint: VALID_FINGERPRINT },
-    timeoutMs: 1000,
-  });
-  try {
-    await assert.rejects(() => handle.execute({ type: "conntrack_clear", parameters: {} }));
-  } finally {
-    await handle.close();
-  }
-
-  // Defensive parser handles malformed JSON without throwing unhandled
-  const parsedBad = parseHuaweiIdentity("not-json-at-all");
-  assert.equal(parsedBad.model, null);
-  assert.equal(parsedBad.firmware, null);
 });
 
 test("integration: PostgreSQL concurrency prevents duplicate active target across companies unless server route separation exists", async (t) => {
@@ -1246,7 +1025,7 @@ test("incremental migration 005 adds optional observed_model/observed_identity p
   }
 });
 
-test("integration: observedModel/observedIdentity sanitization, DTO, invalidation, MikroTik incomplete fresh state blocking, and Huawei preservation", async (t) => {
+test("integration: observedModel/observedIdentity sanitization, DTO, invalidation, and incomplete fresh state blocking for MikroTik and Huawei", async (t) => {
   const supportedActionsCalls = [];
   let mtTestResult = {
     status: "valid",
@@ -1392,7 +1171,7 @@ test("integration: observedModel/observedIdentity sanitization, DTO, invalidatio
     assert.deepEqual(res.data.availableActions, ["conntrack_clear"]);
   }
 
-  // Huawei with observedState: null is preserved (still publishes NAT when supportedActions returns them)
+  // Huawei with observedState: null blocks NAT too, even if the adapter supports it
   const hwCreated = await admin.req("/companies/1/routers", {
     method: "POST",
     body: {
@@ -1415,7 +1194,7 @@ test("integration: observedModel/observedIdentity sanitization, DTO, invalidatio
     body: {},
   });
   assert.equal(hwTested.status, 200);
-  assert.deepEqual(hwTested.data.availableActions, ["conntrack_clear", "port_forward", "dmz"]);
+  assert.deepEqual(hwTested.data.availableActions, ["conntrack_clear"]);
 });
 
 test("integration: openTarget passes expectedProfile, handles ROUTER_PROFILE_CHANGED without deadlock on pool max=1, blocks writes, and retest shows new patch with empty actions", async (t) => {

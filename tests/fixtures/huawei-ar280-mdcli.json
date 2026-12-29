@@ -1,0 +1,204 @@
+{
+  "display devm/physical-entitys": {
+    "physical-entity": [
+      {
+        "class": "mpuModule",
+        "position": "0",
+        "serial-number": "SERIAL-REMOVIDO",
+        "name": "AR280",
+        "entity-description": "Router,AR280 (1*2.5GE WAN, 4*GE LAN, 41W PoE+, with 1*AC power adapter, Fanless),Distribution",
+        "alias": "NA",
+        "vendor-type": "Huawei",
+        "hardware-version": "PCB0",
+        "software-version": "V600R026C00SPC100B529",
+        "module-name": "NA",
+        "esn": "SERIAL-REMOVIDO"
+      }
+    ]
+  },
+  "display ifm/interfaces/": {
+    "interface": [
+      {
+        "name": "Vlanif1",
+        "class": "main-interface",
+        "type": "Vlanif",
+        "link-protocol": "ethernet",
+        "huawei-dhcp:interface-ip-pool": {
+          "select-interface": {
+            "dns-list": {
+              "ip-address": [
+                "192.168.112.1"
+              ]
+            },
+            "static-binds": {
+              "static-bind": [
+                {
+                  "static-bind-ip": "192.168.112.177",
+                  "static-bind-mac": "0000-0000-0000"
+                }
+              ]
+            }
+          }
+        },
+        "huawei-ip:ipv4": {
+          "addresses": {
+            "address": [
+              {
+                "ip": "192.168.112.1",
+                "mask": "255.255.255.0",
+                "type": "main"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "name": "GE0/0/1",
+        "class": "main-interface",
+        "type": "GigabitEthernet",
+        "admin-status": "up",
+        "link-protocol": "ethernet",
+        "huawei-ethernet:ethernet": {
+          "main-interface": {
+            "l2-attribute": {
+              "link-type": "hybrid",
+              "pvid": 1,
+              "untag-vlans": "1"
+            }
+          }
+        }
+      },
+      {
+        "name": "GE0/0/2",
+        "class": "main-interface",
+        "type": "GigabitEthernet",
+        "admin-status": "up",
+        "link-protocol": "ethernet",
+        "huawei-ethernet:ethernet": {
+          "main-interface": {
+            "l2-attribute": {
+              "link-type": "hybrid",
+              "pvid": 1,
+              "untag-vlans": "1"
+            }
+          }
+        }
+      },
+      {
+        "name": "GE0/0/3",
+        "class": "main-interface",
+        "type": "GigabitEthernet",
+        "admin-status": "up",
+        "link-protocol": "ethernet",
+        "huawei-ethernet:ethernet": {
+          "main-interface": {
+            "l2-attribute": {
+              "link-type": "hybrid",
+              "pvid": 1,
+              "untag-vlans": "1"
+            }
+          }
+        }
+      },
+      {
+        "name": "GE0/0/4",
+        "class": "main-interface",
+        "type": "GigabitEthernet",
+        "admin-status": "up",
+        "link-protocol": "ethernet",
+        "huawei-fim-ifm:fim-tcp-mss": {
+          "tcp-mss": 1200
+        },
+        "huawei-ip:ipv4": {
+          "addresses": {
+            "address": [
+              {
+                "ip": "192.168.99.177",
+                "mask": "255.255.255.0",
+                "type": "main"
+              }
+            ]
+          }
+        },
+        "huawei-nat:nat": {
+          "nat-enable": true
+        }
+      },
+      {
+        "name": "MultiGE0/0/1",
+        "class": "main-interface",
+        "type": "MultiGE",
+        "admin-status": "up",
+        "link-protocol": "ethernet",
+        "huawei-ip:ipv4": {
+          "addresses": {
+            "address": [
+              {
+                "ip": "192.168.150.2",
+                "mask": "255.255.255.0",
+                "type": "main"
+              }
+            ]
+          }
+        },
+        "huawei-nat:nat": {
+          "nat-enable": true
+        }
+      },
+      {
+        "name": "NULL",
+        "class": "main-interface",
+        "type": "NULL",
+        "link-protocol": "ethernet"
+      },
+      {
+        "name": "lo",
+        "class": "main-interface",
+        "type": "LoopBack",
+        "link-protocol": "ethernet"
+      }
+    ]
+  },
+  "display ifm/interfaces/interface[name=\"GE0/0/4\"]/dynamic": {
+    "oper-status": "up",
+    "physical-status": "up",
+    "link-status": "up",
+    "mtu": 1500,
+    "bandwidth": "1000000000",
+    "ipv4-status": "up",
+    "ipv6-status": "down",
+    "is-control-flap-damp": false,
+    "mac-address": "0000-0000-0000",
+    "is-offline": false,
+    "link-quality-grade": "good",
+    "sub-if-counts": 0
+  },
+  "display ifm/interfaces/interface[name=\"MultiGE0/0/1\"]/dynamic": {
+    "oper-status": "down",
+    "physical-status": "down",
+    "link-status": "down",
+    "mtu": 1500,
+    "bandwidth": "2500000000",
+    "ipv4-status": "down",
+    "ipv6-status": "down",
+    "is-control-flap-damp": false,
+    "mac-address": "0000-0000-0000",
+    "is-offline": false,
+    "link-quality-grade": "good",
+    "sub-if-counts": 0
+  },
+  "display ifm/interfaces/interface[name=\"Vlanif1\"]/dynamic": {
+    "oper-status": "up",
+    "physical-status": "up",
+    "link-status": "up",
+    "mtu": 1500,
+    "bandwidth": "0",
+    "ipv4-status": "up",
+    "ipv6-status": "down",
+    "is-control-flap-damp": false,
+    "mac-address": "0000-0000-0000",
+    "is-offline": false,
+    "link-quality-grade": "good",
+    "sub-if-counts": 0
+  }
+}

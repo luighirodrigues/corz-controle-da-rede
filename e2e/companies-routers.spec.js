@@ -58,7 +58,7 @@ function createMockServer(initialState = {}) {
             managementPort: 22,
             transport: 'ssh',
             username: 'corz-ops',
-            firmware: 'V600R025C10SPC200B833',
+            firmware: 'V600R026C00SPC100B529',
             active: true,
             configVersion: 1,
             hasCredential: true,
@@ -102,7 +102,7 @@ function createMockServer(initialState = {}) {
             managementPort: 22,
             transport: 'ssh',
             username: 'corz-ops',
-            firmware: 'V600R025C10SPC200B833',
+            firmware: 'V600R026C00SPC100B529',
             active: true,
             configVersion: 1,
             hasCredential: true,
@@ -376,7 +376,7 @@ function createMockServer(initialState = {}) {
         router.connectionStatus = 'valid';
         router.connectionTestedAt = '2026-12-04T20:10:00.000Z';
         router.connectionTestedVersion = router.configVersion;
-        router.firmware = router.brand === 'huawei' ? 'V600R025C10SPC200B833' : '7.16.1';
+        router.firmware = router.brand === 'huawei' ? 'V600R026C00SPC100B529' : '7.16.1';
         return route.fulfill({ json: router });
       }
 

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createHash, randomBytes } from "node:crypto";
 import { generate } from "otplib";
+import { createHuaweiSshFactory, huaweiIdentity, HUAWEI_IDENTITY_CMD } from "./huawei-mdcli-sim.mjs";
 import { createTestDatabase, testDatabaseUrl } from "./postgres-fixture.mjs";
 import { createApp } from "../server/app.mjs";
 import { openDatabase } from "../server/db.mjs";
@@ -656,70 +657,25 @@ test("reactivation revalidates managementHost CIDR, SSH read error is typed Erro
     (err) => err.status === 400 && /permitidas/i.test(err.message),
   );
 
-  // Typed SSH error from Huawei readState() when exec fails
-  let execCount = 0;
+  // Typed SSH error from Huawei readState() when a later read is refused
   const sshAdapter = createHuaweiAr280Adapter({
-    sshClientFactory: () => {
-      const handlers = new Map();
-      const client = {
-        on(ev, fn) {
-          handlers.set(ev, fn);
-          return client;
-        },
-        once(ev, fn) {
-          handlers.set(ev, fn);
-          return client;
-        },
-        connect(opts) {
-          queueMicrotask(() => {
-            opts.hostVerifier?.(HOST_KEY, () => {});
-            handlers.get("ready")?.();
-          });
-        },
-        exec(_cmd, cb) {
-          execCount++;
-          if (execCount === 1) {
-            const sHandlers = new Map();
-            const stream = {
-              on(ev, fn) {
-                sHandlers.set(ev, fn);
-                return stream;
-              },
-              stderr: { on() {} },
-            };
-            cb(null, stream);
-            queueMicrotask(() => {
-              sHandlers.get("data")?.(
-                Buffer.from(
-                  JSON.stringify({
-                    model: "AR280",
-                    version: HUAWEI_AR280_SUPPORTED_FIRMWARE,
-                    sysname: "AR280-SSH",
-                  }),
-                ),
-              );
-              sHandlers.get("close")?.(0);
-            });
-            return;
-          }
-          cb(new Error("channel open failed"));
-        },
-        end() {},
-        destroy() {},
-      };
-      return client;
-    },
+    sshClientFactory: createHuaweiSshFactory({
+      hostKey: HOST_KEY,
+      responses: {
+        [HUAWEI_IDENTITY_CMD]: (count) => (count === 1 ? huaweiIdentity() : "Error: channel lost\r\n"),
+      },
+    }),
   });
-
   const handle = await sshAdapter.open({
     target: { host: "192.168.112.20", port: 22, model: "AR280" },
+    expectedProfile: { model: "AR280", firmware: HUAWEI_AR280_SUPPORTED_FIRMWARE },
     credentials: { username: "ops", password: "secret" },
     trust: { sshHostFingerprint: FINGERPRINT },
     timeoutMs: 500,
   });
   await assert.rejects(
     () => handle.readState(),
-    (err) => err instanceof Error && typeof err.message === "string" && err.message.length > 0,
+    (err) => err.name === "SshCommandError" && err.code === "CONNECTION_ERROR" && err.message.length > 0,
   );
   await handle.close();
 

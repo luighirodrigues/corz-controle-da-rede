@@ -183,15 +183,15 @@ export function createRouterService({ db, config, adapters = null, repository = 
       wanTargets: r.wanTargets,
       observedState,
     });
-    const freshMikrotikIncomplete =
-      r.brand === "mikrotik" &&
+    // Leitura nova sem topologia completa nunca publica NAT, em nenhuma marca.
+    const freshTopologyIncomplete =
       observedState !== undefined &&
       (!observedState ||
         typeof observedState !== "object" ||
         observedState.incomplete === true ||
         !Array.isArray(observedState.lanNetworks) ||
         !Array.isArray(observedState.wanTargets));
-    const natReady = nat.ready && !freshMikrotikIncomplete;
+    const natReady = nat.ready && !freshTopologyIncomplete;
 
     const filtered = rawSupported.filter((action) => {
       if (NAT_ACTIONS.has(action)) return natReady;

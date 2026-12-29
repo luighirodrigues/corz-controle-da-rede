@@ -403,7 +403,7 @@ async function setupHttpFixture(
     port = 22,
     transport = "ssh",
     username = "panel",
-    firmware = "V600R025C10SPC200B833",
+    firmware = "V600R026C00SPC100B529",
     active = true,
     configVersion = 1,
     lanNetworks = ["192.168.112.0/24"],
