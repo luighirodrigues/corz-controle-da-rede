@@ -17,8 +17,11 @@ const CLEANUP_MS = 6000;
 const CONFIG_MAX_BYTES = 2 * 1024 * 1024;
 const SESSIONS_PER_CALL = 1000;
 const MAX_CLEAR_CALLS = 8;
-// Medido: 2055 conexões em 0,96 s.
-const CLEAR_REPLY_MS = 3000;
+// Ligar ou desligar a DMZ, e limpar conexões com ela ativa, pode matar a conexão do painel sem
+// aviso: nem resposta, nem queda. Medido: `commit` responde em 0,3 s, a limpeza de 2055 conexões
+// em 0,96 s e a gravação em 2,1 s. Passou disso, a conferência segue em sessão nova.
+const LOST_REPLY_MS = 3000;
+const SAVE_REPLY_MS = 3500;
 const SESSION_SAMPLE = 200;
 // SSH e página web dividem o mesmo limite de usuários conectados.
 const MAX_CONNECTED_USERS = 8;
@@ -488,7 +491,11 @@ export function createHuaweiOperations({ session: firstSession, openSession, obs
     plan = null;
     conntrack = null;
     await requireFreeSession(signal);
-    conntrack = { total: await countSessions(signal), sample: await sampleSessions(signal), done: false };
+    const counted = await countSessions(signal);
+    const sample = await sampleSessions(signal);
+    // Uma conexão pode nascer entre as duas leituras. Contada como 0, a limpeza não seria enviada
+    // e a comparação a acharia "ainda presente".
+    conntrack = { total: Math.max(counted, sample.length), sample, done: false };
     return { conntrackEntries: conntrack.total };
   }
 
@@ -522,19 +529,21 @@ export function createHuaweiOperations({ session: firstSession, openSession, obs
         await reconnect(signal);
         return await work?.();
       } catch (error) {
-        if (!RETRYABLE_CODES.has(error?.code) || attempt === RECONNECT_ATTEMPTS) throw error;
+        const retryable =
+          RETRYABLE_CODES.has(error?.code) || (error?.code === "TIMEOUT" && !signal?.aborted);
+        if (!retryable || attempt === RECONNECT_ATTEMPTS) throw error;
         await sleep(RECONNECT_WAIT_MS, signal);
       }
     }
   }
 
-  // Fim de uma mudança de DMZ, que derruba a conexão. `lostReply` é o erro de quando ela caiu
-  // antes de a resposta do `commit` chegar: aí só a leitura diz se valeu.
+  // Fim de uma mudança de DMZ, que derruba a conexão. `lostReply` é o erro de quando a resposta
+  // do `commit` não chegou: aí só a leitura diz se valeu.
   const finishAfterDrop = ({ signal, appliedIn, lostReply }) =>
     afterSend(async () => {
       const applied = await inNewSession(signal, async () => {
         if (lostReply && !appliedIn(await readMappings(signal))) return false;
-        await session.save({ signal, limitMs: SLOW_COMMAND_MS });
+        await session.save({ signal, limitMs: SAVE_REPLY_MS });
         return true;
       });
       if (applied) return;
@@ -565,10 +574,13 @@ export function createHuaweiOperations({ session: firstSession, openSession, obs
 
     // Daqui em diante, sem resposta do equipamento o resultado é desconhecido.
     try {
-      await session.run(["commit"], { signal, limitMs: SLOW_COMMAND_MS });
+      await session.run(["commit"], {
+        signal,
+        limitMs: appliedIn ? LOST_REPLY_MS : SLOW_COMMAND_MS,
+      });
     } catch (error) {
       if (error?.code !== "COMMAND_REJECTED") {
-        if (appliedIn && error?.code === "CONNECTION_ERROR") {
+        if (appliedIn && !signal?.aborted) {
           return finishAfterDrop({ signal, appliedIn, lostReply: error });
         }
         await afterSend(() => {
@@ -617,8 +629,15 @@ export function createHuaweiOperations({ session: firstSession, openSession, obs
       return { applied: true, tag: rule.name };
     }
     if (type === "dmz") {
-      const toCreate = missing([...exceptions, rule]);
-      if (toCreate.length > 0) {
+      const wanted = [...exceptions, rule];
+      const toCreate = missing(wanted);
+      if (toCreate.length === 0) {
+        // Já ativa. Falta gravar quando o servidor caiu entre o `commit` e o `save`.
+        const saved = mappingsOf(await readConfig("startup", signal));
+        if (!wanted.every((item) => findExact(saved, item))) {
+          await afterSend(() => session.save({ signal, limitMs: SLOW_COMMAND_MS }));
+        }
+      } else {
         await applyEdit(toCreate.flatMap(mappingCommands), {
           signal,
           appliedIn: (now) => toCreate.every((item) => findExact(now, item)),
@@ -653,7 +672,7 @@ export function createHuaweiOperations({ session: firstSession, openSession, obs
     try {
       await runInHome(["reset-ipv4-session", `session-number ${SESSIONS_PER_CALL}`, "emit"], {
         signal,
-        limitMs: CLEAR_REPLY_MS,
+        limitMs: LOST_REPLY_MS,
       });
     } catch (error) {
       if (signal?.aborted || !["TIMEOUT", "CONNECTION_ERROR"].includes(error?.code)) throw error;

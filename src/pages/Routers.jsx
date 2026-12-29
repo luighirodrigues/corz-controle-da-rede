@@ -653,7 +653,9 @@ function RouterWorkspace({
     `/companies/${company.id}/routers/${router.id}/managed-rules`,
     revision + rulesRevision,
   );
-  const rulesData = rulesResource.data;
+  // Ler o equipamento leva alguns segundos. Enquanto isso a lista anterior já não vale:
+  // mostrar o texto antigo faria um teste ou uma ação parecer sem efeito.
+  const rulesData = rulesResource.loading ? null : rulesResource.data;
   const activePortForwards = Array.isArray(rulesData?.portForwards) ? rulesData.portForwards : [];
   const activeDmz = Array.isArray(rulesData?.dmz) ? rulesData.dmz : [];
   const hasActiveRules = activePortForwards.length + activeDmz.length > 0;

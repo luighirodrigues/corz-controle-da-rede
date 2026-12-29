@@ -62,9 +62,9 @@ const sessions = (count, first = 1) =>
   }));
 
 // Mesma ordem do orquestrador: abre, lê, executa e confere, tudo no mesmo prazo.
-function bench(device, { sim = {}, port = 22, benchHost = HOST } = {}) {
+function bench(device, { sim = {}, port = 22, benchHost = HOST, approvedFirmwares } = {}) {
   const factory = createHuaweiSshFactory({ device, ...sim });
-  const adapter = createHuaweiAr280Adapter({ sshClientFactory: factory, benchHost });
+  const adapter = createHuaweiAr280Adapter({ sshClientFactory: factory, benchHost, approvedFirmwares });
   const open = () =>
     adapter.open({
       target: { host: HOST, port, model: "AR280" },
@@ -339,6 +339,53 @@ test("AR280: DMZ que derruba a conexão antes da resposta do commit é conferida
   }
 });
 
+test("AR280: DMZ cuja conexão morre em silêncio (sem resposta e sem cair) é conferida em sessão nova", async () => {
+  const run = async (type, before, setUp) => {
+    const device = createHuaweiDevice({ mappings: before });
+    setUp(device);
+    return { device, result: await bench(device).operate(type, DMZ, { limitMs: 12000 }).catch((error) => error) };
+  };
+  await Promise.all(
+    [
+      ["dmz", [MANUAL], [MANUAL, ...dmzRules()]],
+      ["dmz_remove", [MANUAL, ...dmzRules()], [MANUAL]],
+    ].map(async ([type, before, after]) => {
+      const [silent, saving, lost] = await Promise.all([
+        run(type, before, (device) => (device.silentCommits = 1)),
+        run(type, before, (device) => {
+          device.onCommit = () => {
+            device.faults = { save: "hang" };
+            setTimeout(() => (device.faults = {}), 500);
+          };
+        }),
+        run(type, before, (device) => (device.faults = { commit: "hang" })),
+      ]);
+      for (const { device, result } of [silent, saving]) {
+        assert.equal(result.verified, true, `${type} ${result.message}`);
+        assertClean(device, after);
+        assert.equal(device.commits, 1, "a mudança nunca é reenviada");
+      }
+      // Não valeu: continua desconhecido para o painel, mas a edição não fica para trás.
+      fails("TIMEOUT", false)(lost.result);
+      assertClean(lost.device, before);
+    }),
+  );
+});
+
+test("AR280: repetir a DMZ que ficou ativa sem ser gravada só grava, e a já gravada não envia nada", async () => {
+  // Servidor derrubado entre o `commit` e o `save`: a regra vale, mas some no próximo reinício.
+  const device = createHuaweiDevice({ mappings: [MANUAL, ...dmzRules()] });
+  device.startup = [structuredClone(MANUAL)];
+  const router = bench(device);
+  const first = await router.operate("dmz", DMZ);
+  assert.deepEqual([first.verified, first.executeResult.reused], [true, true]);
+  assert.deepEqual([device.commits, device.saves], [0, 1]);
+  assertClean(device, [MANUAL, ...dmzRules()]);
+
+  assert.equal((await router.operate("dmz", DMZ)).verified, true);
+  assert.deepEqual([device.commits, device.saves], [0, 1]);
+});
+
 test("AR280: reconexão da DMZ que cai no login ou no meio da gravação é tentada de novo", async () => {
   const during = (type, before, onCommit) => {
     const device = createHuaweiDevice({ mappings: before });
@@ -433,6 +480,14 @@ test("AR280: limpeza de conexões cobre mais de 1000, aceita conexões novas e n
     assert.deepEqual(await router.reconcile("conntrack_clear"), { verified: false });
   }
 
+  // Visto na bancada: a contagem responde 0 e uma conexão nasce antes da leitura da lista.
+  const late = createHuaweiDevice();
+  late.onCount = () => (late.sessions = sessions(1));
+  const lateRouter = bench(late);
+  const cleared = await lateRouter.operate("conntrack_clear");
+  assert.deepEqual([cleared.verified, cleared.clearedCount], [true, 1]);
+  assert.equal(lateRouter.sent("reset-ipv4-session"), 1);
+
   const stuck = createHuaweiDevice({ sessions: sessions(3) });
   stuck.onReset = () => (stuck.sessions = sessions(3));
   assert.equal((await bench(stuck).operate("conntrack_clear")).verified, false);
@@ -462,9 +517,13 @@ test("AR280: limpeza sem resposta (DMZ ativa) é conferida em sessão nova, sem 
   assert.equal(few.router.sent("reset-ipv4-session"), 1);
 });
 
-test("AR280: ações só no IP de bancada, com modelo e versão exatos e topologia completa", async () => {
-  assert.deepEqual(HUAWEI_APPROVED_FIRMWARES, [], "liberar em qualquer IP exige o aceite pelo painel");
-  const adapter = createHuaweiAr280Adapter({ benchHost: HOST });
+test("AR280: ações só na versão aprovada, com modelo exato e topologia completa", async () => {
+  assert.deepEqual(
+    HUAWEI_APPROVED_FIRMWARES,
+    ["V600R026C00SPC100B529"],
+    "versão nova só entra depois do aceite pelo painel",
+  );
+  const adapter = createHuaweiAr280Adapter();
   const context = {
     managementHost: HOST,
     model: "AR280",
@@ -473,8 +532,9 @@ test("AR280: ações só no IP de bancada, com modelo e versão exatos e topolog
   };
   const actions = (over) => adapter.supportedActions({ ...context, ...over });
   assert.deepEqual(actions({ observedState: TOPOLOGY }), ACTIONS);
+  assert.deepEqual(actions({ observedState: TOPOLOGY, managementHost: "10.20.30.1" }), ACTIONS);
   for (const closed of [
-    { managementHost: "192.168.99.40" },
+    { model: "AR651" },
     { observedModel: "AR651" },
     { observedModel: null },
     { firmware: "V600R026C00SPC200B101" },
@@ -489,17 +549,24 @@ test("AR280: ações só no IP de bancada, com modelo e versão exatos e topolog
     "dmz",
     "dmz_remove",
   ]);
-  const closedEverywhere = createHuaweiAr280Adapter();
-  assert.deepEqual(closedEverywhere.supportedActions({ ...context, observedState: TOPOLOGY }), []);
 
-  const resolve = (config) =>
-    createAdapterRegistry({ config }).resolve({ brand: "huawei", model: "AR280", transport: "ssh" });
+  // Versão ainda sem aprovação: só no IP de bancada configurado.
+  const candidate = createHuaweiAr280Adapter({ benchHost: HOST, approvedFirmwares: [] });
   const input = { ...context, observedState: TOPOLOGY };
-  assert.deepEqual(resolve({ routerHuaweiNatBenchHost: HOST }).supportedActions(input), ACTIONS);
-  assert.deepEqual(resolve({ routerMikrotikNatBenchHost: HOST }).supportedActions(input), []);
+  assert.deepEqual(candidate.supportedActions(input), ACTIONS);
+  assert.deepEqual(candidate.supportedActions({ ...input, managementHost: "192.168.99.40" }), []);
+
+  // Em produção, sem variável de bancada, vale a lista de aprovadas.
+  const production = createAdapterRegistry({ config: { nodeEnv: "production" } }).resolve({
+    brand: "huawei",
+    model: "AR280",
+    transport: "ssh",
+  });
+  assert.deepEqual(production.supportedActions(input), ACTIONS);
+  assert.deepEqual(production.supportedActions({ ...input, firmware: "V600R026C00SPC200B101" }), []);
 
   const device = createHuaweiDevice();
-  const router = bench(device, { benchHost: null });
+  const router = bench(device, { benchHost: null, approvedFirmwares: [] });
   for (const type of ACTIONS) {
     await assert.rejects(router.operate(type, PF), (error) => error.status === 501 && error.preSend === true);
   }

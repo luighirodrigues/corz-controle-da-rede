@@ -189,10 +189,16 @@ Instância de testes, com `ROUTER_HUAWEI_NAT_BENCH_HOST=192.168.99.177`.
 
 **Pronto quando** — todas as linhas passarem e a configuração final for igual ao backup, fora horários e contadores.
 
+**Resultado (29/12/2026)** — bateria concluída no AR280 real; números e pontos de queda em `docs/operacao-roteadores.md`, seção 3.5. O painel de testes publicado cobriu conexão, redirecionamento TCP, recusa da 443, DMZ, regras ativas, limpeza e desfazer. UDP, reinício, quedas do servidor, isolamento, 5 limpezas seguidas e 2.102 conexões rodaram em painel local, para não derrubar o de testes.
+
+- Regra manual na faixa 18070–18090: a 18080 foi recusada antes do envio, a 18095 foi aceita e removida, e a regra manual ficou intacta (painel local).
+- Firmware diferente: só em teste automatizado.
+- As correções desta fase ainda precisam ser publicadas no painel de testes.
+
 ## 7. Fase 5: liberar
 
-- [ ] Incluir `V600R026C00SPC100B529` em `HUAWEI_APPROVED_FIRMWARES` (`huawei-ar280.mjs`), hoje vazia. O modelo `AR280` já é exigido à parte.
-- [ ] Registrar a evidência em `docs/operacao-roteadores.md` e corrigir ali o firmware antigo e a dúvida entre `exec` e `shell`.
+- [x] Incluir `V600R026C00SPC100B529` em `HUAWEI_APPROVED_FIRMWARES` (`huawei-ar280.mjs`). Liberada pelo usuário em 29/12/2026. O modelo `AR280` já é exigido à parte.
+- [x] Registrar a evidência em `docs/operacao-roteadores.md` e corrigir ali o firmware antigo e a dúvida entre `exec` e `shell`.
 - [ ] Remover a variável de bancada, publicar e repetir **Testar conexão** e uma ida e volta de cada ação.
 
 ## 8. O que esta bancada não cobre

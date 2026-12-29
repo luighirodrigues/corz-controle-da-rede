@@ -241,13 +241,13 @@ test("AR280: o canal só aceita um comando de consulta por vez", async () => {
   await assert.rejects(session.read(HUAWEI_INTERFACES_CMD), /encerrada/);
 });
 
-test("AR280: open exige o perfil do último teste, detecta troca e continua sem escrita", async () => {
+test("AR280: open exige o perfil do último teste e detecta troca; sem aprovação, não escreve", async () => {
   const factory = createHuaweiSshFactory({
     responses: {
       [HUAWEI_IDENTITY_CMD]: (count) => (count < 3 ? huaweiIdentity() : huaweiIdentity({ name: undefined })),
     },
   });
-  const adapter = createHuaweiAr280Adapter({ sshClientFactory: factory });
+  const adapter = createHuaweiAr280Adapter({ sshClientFactory: factory, approvedFirmwares: [] });
   await assert.rejects(
     adapter.open(PARAMS),
     (err) => err.code === "PRECONDITION_FAILED" && err.preSend === true,
@@ -287,7 +287,7 @@ test("AR280: open exige o perfil do último teste, detecta troca e continua sem 
   }
 });
 
-test("AR280 pelo serviço: grava o diagnóstico, sem ações, e topologia incompleta não publica NAT", async () => {
+test("AR280 pelo serviço: o teste grava o diagnóstico e as ações; topologia incompleta não publica NAT", async () => {
   const config = {
     routerCredentialKey: Buffer.alloc(32, 7).toString("base64"),
     routerManagementCidrs: ["192.168.99.0/24"],
@@ -331,9 +331,16 @@ test("AR280 pelo serviço: grava o diagnóstico, sem ações, e topologia incomp
   assert.equal(saved.firmware, HUAWEI_AR280_SUPPORTED_FIRMWARE);
   assert.equal(saved.observedModel, "AR280");
   assert.equal(saved.observedIdentity, "HUAWEI");
-  assert.deepEqual(saved.availableActions, []);
+  for (const action of ["conntrack_clear", "port_forward", "dmz"]) {
+    assert.ok(saved.availableActions.includes(action), action);
+  }
+  const closed = await run(
+    createHuaweiAr280Adapter({ sshClientFactory: createHuaweiSshFactory(), approvedFirmwares: [] }),
+  );
+  assert.equal(closed.status, "valid");
+  assert.deepEqual(closed.availableActions, []);
 
-  // Um adaptador futuro com ações: só a leitura completa e coerente libera NAT.
+  // Só a leitura completa e coerente libera NAT.
   const published = async (observedState) =>
     (
       await run({

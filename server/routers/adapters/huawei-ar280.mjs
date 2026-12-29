@@ -19,8 +19,8 @@ export const HUAWEI_AR280_SUPPORTED_FIRMWARE = "V600R026C00SPC100B529";
 const DIAGNOSTIC_FIRMWARE_LINE = /^V600R026C00(?:SPC\d+)?(?:B\d+)?$/;
 
 // Versões exatas com as ações aprovadas em qualquer IP. Só entram depois do aceite completo
-// pelo painel no equipamento real. Vazia: ações apenas no IP de bancada configurado.
-export const HUAWEI_APPROVED_FIRMWARES = Object.freeze([]);
+// pelo painel no equipamento real: V600R026C00SPC100B529 foi aprovada em 29/12/2026.
+export const HUAWEI_APPROVED_FIRMWARES = Object.freeze(["V600R026C00SPC100B529"]);
 const PANEL_ACTIONS = Object.freeze([
   "conntrack_clear",
   "port_forward",
@@ -161,7 +161,7 @@ export function createHuaweiAr280Adapter({
     observedState: null,
   });
 
-  // Modelo e versão exatos, e o IP de bancada enquanto a versão não estiver aprovada.
+  // Modelo e versão exatos. O IP de bancada só faz diferença para versão ainda não aprovada.
   function supportedActions(context = {}) {
     const { managementHost, model, observedModel, firmware } = context ?? {};
     if (model !== HUAWEI_AR280_SUPPORTED_MODEL || observedModel !== HUAWEI_AR280_SUPPORTED_MODEL) {

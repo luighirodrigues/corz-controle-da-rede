@@ -989,6 +989,52 @@ test('Atualizar da página relê as regras no equipamento', async ({ page }) => 
   expect(consoleWatch.unexpected()).toEqual([]);
 });
 
+test('enquanto relê o equipamento, a tela não mostra a lista antiga como atual', async ({ page }) => {
+  const consoleWatch = watchConsole(page);
+  const mock = removalMock();
+  await mock.install(page);
+  // A leitura real leva alguns segundos: segura a resposta até o teste liberar.
+  let gate = Promise.resolve();
+  const holdNextReading = () => {
+    let release;
+    gate = new Promise((resolve) => { release = resolve; });
+    return release;
+  };
+  await page.route('**/managed-rules', async (route) => {
+    await gate;
+    await route.fallback();
+  });
+
+  // Equipamento recém-cadastrado: sem teste válido, o servidor responde "indisponível".
+  const afterTest = mock.state.managedRulesByRouter[12];
+  delete mock.state.managedRulesByRouter[12];
+  await openBenchRouter(page);
+  const reading = page.getByText('Lendo as regras do equipamento…');
+  const unavailable = page.getByText('A leitura das regras do painel não está disponível para este equipamento.');
+  await expect(unavailable).toBeVisible();
+
+  mock.state.managedRulesByRouter[12] = afterTest;
+  let release = holdNextReading();
+  await page.getByRole('button', { name: 'Testar conexão', exact: true }).click();
+  await expect(page.getByText('Resultado da verificação de conexão:')).toBeVisible();
+  await expect(reading).toBeVisible();
+  await expect(unavailable).toHaveCount(0);
+  release();
+  await expect(page.getByText(PF_TEXT)).toBeVisible();
+  await expect(reading).toHaveCount(0);
+
+  // Depois de desfazer, a regra removida não continua na lista com o botão ativo.
+  release = holdNextReading();
+  await page.getByRole('button', { name: /^Remover redirecionamento/ }).click();
+  await page.getByRole('button', { name: 'Sim, remover redirecionamento', exact: true }).click();
+  await expect(page.getByText('Remover redirecionamento — Alteração confirmada')).toBeVisible();
+  await expect(reading).toBeVisible();
+  await expect(page.getByRole('button', { name: /^Remover redirecionamento/ })).toHaveCount(0);
+  release();
+  await expect(page.getByRole('list', { name: 'Regras criadas pelo painel' }).getByRole('listitem')).toHaveCount(1);
+  expect(consoleWatch.unexpected()).toEqual([]);
+});
+
 test('leitor vê as regras ativas sem nenhum botão de desfazer', async ({ page }) => {
   const consoleWatch = watchConsole(page);
   const mock = removalMock({

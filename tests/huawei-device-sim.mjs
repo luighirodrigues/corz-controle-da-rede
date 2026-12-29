@@ -57,7 +57,11 @@ export function createHuaweiDevice({ mappings = [], sessions = [], upnp = null, 
     resetLogins: 0,
     // Quantas das próximas limpezas são feitas sem que a resposta volte (visto com DMZ ativa).
     silentResets: 0,
+    // Quantos dos próximos `commit` valem sem que a resposta volte nem a conexão caia.
+    silentCommits: 0,
     onReset: null,
+    // Chamado depois que a contagem de conexões é respondida.
+    onCount: null,
     onCommit: null,
     managementReachable() {
       const onWan = device.running.filter((rule) => rule.global?.["interface-name"] === wan);
@@ -129,13 +133,11 @@ export function createHuaweiCli(device) {
         );
       case "display upnp/port-mappings":
         return list("port-mapping", device.upnp);
-      case "display sec-session-mgmt/session-statistics":
-        return {
-          reply: pretty({
-            "ipv4-session": String(device.sessions.length),
-            "ipv4-max-session": "221",
-          }),
-        };
+      case "display sec-session-mgmt/session-statistics": {
+        const count = String(device.sessions.length);
+        device.onCount?.(device);
+        return { reply: pretty({ "ipv4-session": count, "ipv4-max-session": "221" }) };
+      }
       default:
         return UNRECOGNIZED;
     }
@@ -184,7 +186,8 @@ export function createHuaweiCli(device) {
     device.onCommit?.();
     dirty = false;
     const after = [takesAll(), device.managementReachable()];
-    return { ...OK, dropAll: before.join() !== after.join() };
+    const dropAll = before.join() !== after.join();
+    return device.silentCommits-- > 0 ? { ...OK, silent: true } : { ...OK, dropAll };
   }
 
   function edit(command) {
