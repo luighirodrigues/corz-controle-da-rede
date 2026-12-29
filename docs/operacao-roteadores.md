@@ -188,6 +188,8 @@ Por segurança operacional:
 
 Em toda pendência `inconclusive`: operação nova `409`, resolução por admin global `200`, histórico preservado, nova resolução `409`. Nada foi reenviado.
 
+**Conferência da liberação (29/12/2026)**: com a versão já na lista de aprovadas, uma ida e volta de cada ação no painel de testes publicado terminou `confirmed`: redirecionamento 9,4 s, DMZ 12,7 s, limpeza com DMZ ativa 8,1 s, desativar DMZ 10,4 s e remover redirecionamento 8,4 s (tempos vistos na tela). O painel de testes ainda tinha a variável de bancada; por isso a mesma sequência foi repetida em painel local com `NODE_ENV=production` e **sem** ela, também toda `confirmed`. Com outra versão gravada no último teste, nenhuma ação foi publicada e a operação foi recusada com `409`. Nas duas rodadas a configuração final ficou idêntica à original.
+
 **Defeitos encontrados e corrigidos nesta etapa**:
 - **DMZ desligada, mas `inconclusive` por tempo esgotado** (1 vez em bancada): o painel esperava 10 s por uma resposta do `commit` que não vinha. A causa é inferida: ao desligar a DMZ a conexão morre sem aviso, e os tempos batem (4 s de leitura + 10 s). Com a perda da resposta provocada no equipamento real, ligar e desligar agora confirmam em 12,9 s e 12,0 s.
 - **Repetir a DMZ ativa e não gravada** terminava `inconclusive`: nada era enviado nem gravado. Agora grava.

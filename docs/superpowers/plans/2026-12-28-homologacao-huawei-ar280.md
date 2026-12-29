@@ -193,13 +193,16 @@ Instância de testes, com `ROUTER_HUAWEI_NAT_BENCH_HOST=192.168.99.177`.
 
 - Regra manual na faixa 18070–18090: a 18080 foi recusada antes do envio, a 18095 foi aceita e removida, e a regra manual ficou intacta (painel local).
 - Firmware diferente: só em teste automatizado.
-- As correções desta fase ainda precisam ser publicadas no painel de testes.
+- As correções desta fase foram publicadas no painel de testes em 29/12/2026.
 
 ## 7. Fase 5: liberar
 
 - [x] Incluir `V600R026C00SPC100B529` em `HUAWEI_APPROVED_FIRMWARES` (`huawei-ar280.mjs`). Liberada pelo usuário em 29/12/2026. O modelo `AR280` já é exigido à parte.
 - [x] Registrar a evidência em `docs/operacao-roteadores.md` e corrigir ali o firmware antigo e a dúvida entre `exec` e `shell`.
-- [ ] Remover a variável de bancada, publicar e repetir **Testar conexão** e uma ida e volta de cada ação.
+- [x] Publicar no painel de testes e repetir **Testar conexão** e uma ida e volta de cada ação.
+- [x] Repetir o mesmo sem a variável de bancada, em painel local com `NODE_ENV=production`.
+- [ ] Remover `ROUTER_HUAWEI_NAT_BENCH_HOST` do painel de testes (não muda mais nada).
+- [ ] Levar para a `main` e publicar em produção. Depois, rodar **Testar conexão** em cada AR280 já cadastrado.
 
 ## 8. O que esta bancada não cobre
 
