@@ -49,7 +49,7 @@ test("AR280: diagnóstico pelo shell mostra modelo, versão, nome, LAN e WAN só
     model: "AR280",
     firmware: "V600R026C00SPC100B529",
     identity: "HUAWEI",
-    // MultiGE0/0/1 tem NAT mas está sem link; o IP de gerência não vira destino WAN.
+    // MultiGE0/0/1 tem NAT mas está sem link. A WAN é sempre o nome da interface.
     observedState: { lanNetworks: ["192.168.112.0/24"], wanTargets: ["GE0/0/4"] },
   });
   assert.equal(factory.log.execs, 0);
@@ -147,7 +147,7 @@ test("AR280: resposta recusada, vazia ou fora de formato nunca vira diagnóstico
 test("AR280: LAN e WAN saem só do que está ativo e sem ambiguidade", async () => {
   const up = { "ipv4-status": "up" };
   const secondWan = await probe({ responses: { [huaweiStateCmd("MultiGE0/0/1")]: up } });
-  assert.deepEqual(secondWan.observedState.wanTargets, ["192.168.150.2", "GE0/0/4", "MultiGE0/0/1"]);
+  assert.deepEqual(secondWan.observedState.wanTargets, ["GE0/0/4", "MultiGE0/0/1"]);
 
   const lanDown = await probe({ responses: { [huaweiStateCmd("Vlanif1")]: { "ipv4-status": "down" } } });
   assert.equal(lanDown.status, "valid");

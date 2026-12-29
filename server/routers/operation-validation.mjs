@@ -73,6 +73,21 @@ const ERROR_MESSAGES = Object.freeze({
     code: "precondition_failed",
     message: "Os requisitos do equipamento mudaram antes do envio.",
   },
+  MANAGEMENT_PORT: {
+    code: "management_port",
+    message:
+      "Esta porta é usada para gerenciar o próprio roteador e não pode ser redirecionada. Escolha outra porta externa.",
+  },
+  PENDING_CHANGES: {
+    code: "pending_changes",
+    message:
+      "Há uma alteração de outra sessão ainda não gravada no equipamento. Grave ou descarte essa alteração nele e tente de novo; nada foi enviado.",
+  },
+  DEVICE_BUSY: {
+    code: "device_busy",
+    message:
+      "O equipamento está com as sessões de acesso ocupadas (SSH e página web contam juntas). Saia das que não estiver usando ou aguarde uns 7 minutos e tente de novo.",
+  },
   RULE_NOT_FOUND: {
     code: "rule_not_found",
     message:

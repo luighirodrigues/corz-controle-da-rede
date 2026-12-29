@@ -7,15 +7,31 @@ import {
   parseIpLiteral,
   validateSshFingerprint,
 } from "../network.mjs";
+import { createHuaweiOperations } from "./huawei-ar280-operations.mjs";
 import { SshCommandError, openMdcliSession } from "./huawei-mdcli.mjs";
 
 export { SshCommandError };
 
 export const HUAWEI_AR280_SUPPORTED_MODEL = "AR280";
 // Versão medida na bancada (28/12/2026). O diagnóstico aceita a mesma linha com outro
-// SPC/B; ações de escrita, quando existirem, devem exigir a versão homologada exata.
+// SPC/B; as ações exigem a versão exata.
 export const HUAWEI_AR280_SUPPORTED_FIRMWARE = "V600R026C00SPC100B529";
 const DIAGNOSTIC_FIRMWARE_LINE = /^V600R026C00(?:SPC\d+)?(?:B\d+)?$/;
+
+// Versões exatas com as ações aprovadas em qualquer IP. Só entram depois do aceite completo
+// pelo painel no equipamento real. Vazia: ações apenas no IP de bancada configurado.
+export const HUAWEI_APPROVED_FIRMWARES = Object.freeze([]);
+const PANEL_ACTIONS = Object.freeze([
+  "conntrack_clear",
+  "port_forward",
+  "dmz",
+  "port_forward_remove",
+  "dmz_remove",
+]);
+const REMOVAL_COUNTERPART = Object.freeze({
+  port_forward_remove: "port_forward",
+  dmz_remove: "dmz",
+});
 
 const IDENTITY_CMD = "display devm/physical-entitys";
 const INTERFACES_CMD = "display ifm/interfaces/";
@@ -97,26 +113,35 @@ async function readIdentity(session, options) {
   };
 }
 
-async function readTopology(session, managementHost, options) {
-  const candidates = parseHuaweiInterfaces(await session.read(INTERFACES_CMD, options));
-  const lan = new Set();
-  const wan = new Set();
+// `lanAddresses` guarda o IP do próprio roteador em cada LAN, usado nas exceções da DMZ.
+// A WAN é sempre o nome da interface: é nela que as regras são gravadas, e o IP pode mudar.
+async function observeTopology({ session, signal }) {
+  const candidates = parseHuaweiInterfaces(await session.read(INTERFACES_CMD, { signal }));
+  const lanAddresses = [];
+  const wanTargets = [];
   for (const { name, role, addresses } of candidates.slice(0, MAX_INTERFACE_QUERIES)) {
-    const state = await session.read(interfaceStateCmd(name), options);
+    const state = await session.read(interfaceStateCmd(name), { signal });
     if (state?.["ipv4-status"] !== "up") continue;
-    if (role === "lan") {
-      for (const { network } of addresses) if (network.prefix < 32) lan.add(network.canonical);
-      continue;
-    }
-    wan.add(name);
-    for (const { ip } of addresses) if (ip !== managementHost) wan.add(ip);
+    if (role === "wan") wanTargets.push(name);
+    else lanAddresses.push(...addresses.filter(({ network }) => network.prefix < 32));
   }
   return {
-    lanNetworks: [...lan].sort(),
-    wanTargets: [...wan].sort(),
+    lanNetworks: [...new Set(lanAddresses.map(({ network }) => network.canonical))].sort(),
+    wanTargets: wanTargets.sort(),
+    lanAddresses,
     ...(candidates.length > MAX_INTERFACE_QUERIES ? { incomplete: true } : {}),
   };
 }
+
+async function readTopology(session, options = {}) {
+  const { lanAddresses: _internal, ...observed } = await observeTopology({ session, ...options });
+  return observed;
+}
+
+const isCompleteTopology = (state) =>
+  isPlainObject(state) &&
+  state.incomplete !== true &&
+  [state.lanNetworks, state.wanTargets].every((list) => Array.isArray(list) && list.length > 0);
 
 function preSendError(status, message, code, extra = {}) {
   return Object.assign(new HttpError(status, message), { code, preSend: true, ...extra });
@@ -125,6 +150,8 @@ function preSendError(status, message, code, extra = {}) {
 export function createHuaweiAr280Adapter({
   sshClientFactory = () => new SshClient(),
   connectTimeoutMs = 5000,
+  benchHost = null,
+  approvedFirmwares = HUAWEI_APPROVED_FIRMWARES,
 } = {}) {
   const failedProbe = (status) => ({
     status,
@@ -134,33 +161,60 @@ export function createHuaweiAr280Adapter({
     observedState: null,
   });
 
-  async function connectAndProbe({ target, credentials, trust, timeoutMs = connectTimeoutMs, signal }) {
-    const expectedFingerprint = validateSshFingerprint(trust?.sshHostFingerprint);
+  // Modelo e versão exatos, e o IP de bancada enquanto a versão não estiver aprovada.
+  function supportedActions(context = {}) {
+    const { managementHost, model, observedModel, firmware } = context ?? {};
+    if (model !== HUAWEI_AR280_SUPPORTED_MODEL || observedModel !== HUAWEI_AR280_SUPPORTED_MODEL) {
+      return [];
+    }
+    const onBench =
+      Boolean(benchHost) &&
+      managementHost === benchHost &&
+      firmware === HUAWEI_AR280_SUPPORTED_FIRMWARE;
+    if (!onBench && !approvedFirmwares.includes(firmware)) return [];
+    if (Object.hasOwn(context, "observedState")) {
+      return isCompleteTopology(context.observedState) ? [...PANEL_ACTIONS] : ["conntrack_clear"];
+    }
+    // Sem leitura nova valem só as ações gravadas no último teste de conexão.
+    if (!Array.isArray(context.availableActions)) return ["conntrack_clear"];
+    return PANEL_ACTIONS.filter((action) =>
+      context.availableActions.includes(REMOVAL_COUNTERPART[action] ?? action),
+    );
+  }
+
+  const sessionOptions = ({ target, credentials, trust, timeoutMs = connectTimeoutMs }) => ({
+    sshClientFactory,
+    host: target.host,
+    port: target.port,
+    username: credentials.username,
+    password: credentials.password,
+    expectedFingerprint: validateSshFingerprint(trust?.sshHostFingerprint),
+    timeoutMs,
+  });
+
+  async function connectAndProbe({ writable = false, ...params }) {
+    const { credentials, trust, signal } = params;
+    validateSshFingerprint(trust?.sshHostFingerprint);
     if (!credentials?.username || !credentials?.password) {
       return { session: null, probe: failedProbe("auth_failed") };
     }
     let session = null;
     try {
-      session = await openMdcliSession({
-        sshClientFactory,
-        host: target.host,
-        port: target.port,
-        username: credentials.username,
-        password: credentials.password,
-        expectedFingerprint,
-        timeoutMs,
-        signal,
-      });
+      session = await openMdcliSession({ ...sessionOptions(params), signal, writable });
       const observed = await readIdentity(session);
       let status = "valid";
       if (!observed.model && !observed.firmware) status = "error";
       else if (observed.model !== HUAWEI_AR280_SUPPORTED_MODEL) status = "identity_mismatch";
       else if (!DIAGNOSTIC_FIRMWARE_LINE.test(observed.firmware ?? "")) status = "unsupported_version";
-      const observedState = status === "valid" ? await readTopology(session, target.host) : null;
+      const observedState = status === "valid" ? await readTopology(session) : null;
       return { session, probe: { status, ...observed, observedState } };
     } catch (failure) {
       session?.close();
-      return { session: null, probe: failedProbe(failure?.probeStatus ?? "error") };
+      return {
+        session: null,
+        probe: failedProbe(failure?.probeStatus ?? "error"),
+        busy: failure?.code === "DEVICE_BUSY",
+      };
     }
   }
 
@@ -168,10 +222,7 @@ export function createHuaweiAr280Adapter({
     brand: "huawei",
     model: HUAWEI_AR280_SUPPORTED_MODEL,
     transport: "ssh",
-    supportedActions() {
-      // Somente diagnóstico: nenhuma ação é publicada antes da homologação de escrita.
-      return [];
-    },
+    supportedActions,
     async testConnection(params) {
       const { session, probe } = await connectAndProbe(params);
       session?.close();
@@ -186,7 +237,7 @@ export function createHuaweiAr280Adapter({
           "PRECONDITION_FAILED",
         );
       }
-      const { session, probe } = await connectAndProbe(params);
+      const { session, probe, busy } = await connectAndProbe({ ...params, writable: true });
       const drifted =
         probe.model &&
         probe.firmware &&
@@ -211,11 +262,42 @@ export function createHuaweiAr280Adapter({
         throw preSendError(
           probe.status === "timeout" ? 504 : probe.status === "unsupported_version" ? 422 : 502,
           `Falha ao abrir conexão segura com o roteador (${probe.status}).`,
-          probe.status.toUpperCase(),
+          busy ? "DEVICE_BUSY" : probe.status.toUpperCase(),
         );
       }
+      const allowed = supportedActions({
+        managementHost: params.target.host,
+        model: params.target.model,
+        observedModel: probe.model,
+        firmware: probe.firmware,
+        observedState: probe.observedState,
+      });
+      const ops = createHuaweiOperations({
+        session,
+        openSession: ({ signal }) =>
+          openMdcliSession({ ...sessionOptions(params), signal, writable: true }),
+        observeTopology,
+        managementPort: params.target.port,
+      });
+      let closed = false;
+      const requireAllowed = (type) => {
+        if (closed) {
+          throw preSendError(409, "Conexão com o roteador já encerrada.", "PRECONDITION_FAILED");
+        }
+        if (!allowed.includes(type)) {
+          throw preSendError(
+            501,
+            "Ação não homologada para este Huawei AR280.",
+            "UNSUPPORTED_VERSION",
+          );
+        }
+      };
       return {
-        async readState(_context, options) {
+        async readState(context, options) {
+          if (context?.type !== undefined) {
+            requireAllowed(context.type);
+            return ops.readState(context, options);
+          }
           const observed = await readIdentity(session, { signal: options?.signal });
           if (!observed.model || !observed.firmware) {
             throw new SshCommandError(
@@ -224,23 +306,23 @@ export function createHuaweiAr280Adapter({
               "CONNECTION_ERROR",
             );
           }
-          return {
-            ...observed,
-            ...(await readTopology(session, params.target.host, { signal: options?.signal })),
-          };
+          return { ...observed, ...(await readTopology(session, { signal: options?.signal })) };
         },
-        async execute() {
-          throw preSendError(
-            501,
-            "Escrita em produção no Huawei AR280 não habilitada sem homologação de bancada.",
-            "UNSUPPORTED_VERSION",
-          );
+        async execute(action, options) {
+          requireAllowed(action?.type);
+          return ops.execute(action, options);
         },
-        async verify() {
-          return { verified: false, readOnly: true };
+        async verify(context, options) {
+          if (closed || !allowed.includes(context?.type)) return { verified: false };
+          return ops.verify(context, options);
+        },
+        async listManagedRules(context, options) {
+          requireAllowed("port_forward_remove");
+          return ops.listManagedRules(context, options);
         },
         async close() {
-          session.close();
+          closed = true;
+          ops.close();
         },
       };
     },

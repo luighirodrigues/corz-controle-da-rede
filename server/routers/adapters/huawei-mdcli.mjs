@@ -1,14 +1,20 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 
-// Canal somente leitura com a MDCLI do Huawei AR280, medido no equipamento real
+// Canal com a MDCLI do Huawei AR280, medido no equipamento real
 // (V600R026C00SPC100B529, 28/12/2026):
 // - `exec` fecha com código 255 e sem saída; só o `shell` interativo responde;
 // - cada resposta começa com o eco do comando e termina em "[usuario@nome]" + "MDCLI> ";
 // - sem terminal livre (8 no total), o login passa e o shell fecha antes do prompt.
+//
+// O canal só envia linhas de uma lista fechada. Sem `writable`, apenas consultas `display`.
+// Com `writable`, só o necessário para as ações do painel, e só em regras "corz-panel:".
 const MAX_OUTPUT_BYTES = 256 * 1024;
 const TERMINAL = Object.freeze({ term: "vt100", cols: 512, rows: 1000 });
-const PROMPT = /(?:^|\n)\[([^\n]*)\]([^\n]*)\nMDCLI> $/;
+const PROMPT_END = "MDCLI> ";
+// Contexto ("usuario@nome", com "(gl)"/"(x)"/"*" nas vistas) e caminho da vista atual.
+const PROMPTS = /(?:^|\n)\[([^\]\n]*)\]([^\n]*)\nMDCLI> /g;
+const QUESTION = /\[Y\(yes\)[^\n]*\]:\s*$/;
 const PAGER = /[ \t]*---- More ----$/;
 // Um único comando de consulta, sem espaço extra, quebra de linha ou "?" (ajuda interativa).
 const READ_COMMAND = /^display [A-Za-z0-9/:._="[\]-]+$/;
@@ -22,7 +28,30 @@ export class SshCommandError extends Error {
   }
 }
 
+const RULE_NAME = "corz-panel:[A-Za-z0-9:;._-]{1,53}";
+const ACTION_COMMANDS = [
+  /^(?:edit-config|nat-server server-mappings|global|inside|global-port|inside-port|quit)$/,
+  /^(?:reverse-enable false|commit|discard|return|emit)$/,
+  /^(?:get-config|source|ipv4-session-verbose|query-condition|reset-ipv4-session)$/,
+  /^(?:candidate|running|startup) \[null\]$/,
+  new RegExp(`^server-mapping name ${RULE_NAME}$`),
+  new RegExp(`^remove server-mapping\\[name="${RULE_NAME}"\\]$`),
+  /^protocol (?:tcp|udp)$/,
+  /^interface-name [A-Za-z][A-Za-z0-9/.-]{0,62}$/,
+  /^start-ip \d{1,3}(?:\.\d{1,3}){3}$/,
+  /^(?:start-port|session-number) [1-9]\d{0,4}$/,
+];
 const TERMINAL_CLOSED = "O equipamento encerrou o terminal SSH; pode não haver sessão livre.";
+// O equipamento recusou a linha, mas o terminal continua utilizável (dá para descartar).
+export class MdcliRejectedError extends SshCommandError {
+  constructor(command, detail) {
+    super("error", "O equipamento recusou o comando.", "COMMAND_REJECTED");
+    this.name = "MdcliRejectedError";
+    this.command = command;
+    this.detail = String(detail ?? "").slice(0, 200);
+  }
+}
+
 const timeoutError = (message) => new SshCommandError("timeout", message, "TIMEOUT");
 const protocolError = (message) => new SshCommandError("error", message, "CONNECTION_ERROR");
 
@@ -148,12 +177,13 @@ function normalizeTerminal(text) {
 }
 
 export async function openMdcliSession(options) {
-  const { timeoutMs, signal } = options;
+  const { timeoutMs, signal, writable = false } = options;
   const client = await connectSsh(options);
   let stream;
   const decoder = new StringDecoder("utf8");
   let buffer = "";
   let bytes = 0;
+  let maxBytes = MAX_OUTPUT_BYTES;
   let pending = null;
   let closed = false;
 
@@ -178,18 +208,25 @@ export async function openMdcliSession(options) {
       stream.write(" ");
       return;
     }
-    if (!buffer.endsWith("MDCLI> ")) return;
+    const asked = pending.question && QUESTION.test(buffer);
+    if (!asked && !buffer.endsWith(PROMPT_END)) return;
     const text = normalizeTerminal(buffer);
-    const prompt = text.match(PROMPT);
-    if (!prompt) return;
-    settle(null, { body: text.slice(0, prompt.index), context: prompt[1], path: prompt[2] });
+    if (asked) return settle(null, { question: true, text });
+    const replies = [];
+    let start = 0;
+    for (const match of text.matchAll(PROMPTS)) {
+      replies.push({ body: text.slice(start, match.index), context: match[1], path: match[2] });
+      start = match.index + match[0].length;
+    }
+    if (replies.length < pending.prompts) return;
+    settle(null, { replies });
   };
 
   const attach = (channel) => {
     stream = channel;
     stream.on("data", (chunk) => {
       bytes += chunk.length;
-      if (bytes > MAX_OUTPUT_BYTES) {
+      if (bytes > maxBytes) {
         return settle(protocolError("Resposta do equipamento excedeu o limite permitido."));
       }
       buffer += decoder.write(chunk);
@@ -206,13 +243,16 @@ export async function openMdcliSession(options) {
     throw error;
   }
 
-  const waitPrompt = (callSignal, send = null) =>
+  const exchange = (lines, { signal: callSignal, limitMs = timeoutMs, question = false } = {}) =>
     new Promise((resolve, reject) => {
+      if (pending) return reject(new Error("Já existe um comando em andamento neste terminal."));
       const signals = [signal, callSignal].filter(Boolean);
       const onTimeout = () => settle(timeoutError("Tempo limite esgotado na leitura SSH."));
-      const timer = setTimeout(onTimeout, timeoutMs);
+      const timer = setTimeout(onTimeout, limitMs);
       timer.unref?.();
       pending = {
+        prompts: Math.max(1, lines.length),
+        question,
         resolve,
         reject,
         cleanup() {
@@ -220,57 +260,113 @@ export async function openMdcliSession(options) {
           for (const item of signals) item.removeEventListener("abort", onTimeout);
         },
       };
+      if (closed) return settle(protocolError(TERMINAL_CLOSED));
       if (signals.some((item) => item.aborted)) return onTimeout();
       for (const item of signals) item.addEventListener("abort", onTimeout, { once: true });
-      if (closed) {
-        return settle(protocolError(TERMINAL_CLOSED));
+      if (lines.length > 0) {
+        buffer = "";
+        bytes = 0;
+        stream.write(lines.map((line) => `${line}\n`).join(""));
       }
-      send?.();
       inspect();
     });
 
-  // O prompt inicial pode ter chegado junto com a abertura do terminal.
-  const greeting = await waitPrompt(null);
-  const at = greeting.context.lastIndexOf("@");
-  if (at <= 0 || greeting.context.startsWith("(") || greeting.path) {
+  const abandon = (error) => {
     closed = true;
     destroyQuietly(client);
-    throw protocolError("Prompt inesperado no terminal do equipamento.");
+    return error;
+  };
+
+  // O prompt inicial pode ter chegado junto com a abertura do terminal.
+  let greeting;
+  try {
+    [greeting] = (await exchange([])).replies;
+  } catch (error) {
+    // Login aceito e terminal fechado antes do prompt: as 8 vagas estão ocupadas.
+    if (error?.message === TERMINAL_CLOSED) error.code = "DEVICE_BUSY";
+    throw error;
+  }
+  const at = greeting.context.lastIndexOf("@");
+  if (at <= 0 || greeting.context.startsWith("(") || greeting.path) {
+    throw abandon(protocolError("Prompt inesperado no terminal do equipamento."));
   }
   const homeContext = greeting.context;
+  const isHome = (reply) => reply.context === homeContext && !reply.path;
+
+  // Retira o eco e devolve só a resposta. Eco diferente do que foi enviado significa que
+  // não dá mais para saber a que comando a saída pertence.
+  function takeBody(reply, command) {
+    if (!reply.body.startsWith(command)) {
+      throw abandon(protocolError("Resposta fora de sincronia no terminal do equipamento."));
+    }
+    return reply.body.slice(command.length).trim();
+  }
+
+  function rejection(body) {
+    if (/(?:^|\n)\s*Error:/.test(body)) return body.match(/Error:[^\n]*/)[0];
+    if (!body.includes("ietf-netconf:rpc-error")) return null;
+    return body.match(/"error-message":\s*"([^"]*)"/)?.[1] ?? "rpc-error";
+  }
 
   // Devolve o objeto JSON da consulta, ou `null` quando o nó existe e está vazio.
-  async function read(command, { signal: callSignal } = {}) {
+  async function read(command, options = {}) {
     if (!READ_COMMAND.test(command)) {
       throw new Error("Comando fora da lista de consultas permitidas.");
     }
     if (closed) throw protocolError("Conexão com o roteador já encerrada.");
-    if (pending) throw new Error("Já existe uma consulta em andamento neste terminal.");
-    buffer = "";
-    bytes = 0;
-    const reply = await waitPrompt(callSignal, () => stream.write(`${command}\n`));
-    if (reply.context !== homeContext || reply.path || !reply.body.startsWith(command)) {
-      closed = true;
-      destroyQuietly(client);
-      throw protocolError("Resposta fora de sincronia no terminal do equipamento.");
+    maxBytes = MAX_OUTPUT_BYTES;
+    const [reply] = (await exchange([command], options)).replies;
+    const body = takeBody(reply, command);
+    if (!isHome(reply)) {
+      throw abandon(protocolError("Resposta fora de sincronia no terminal do equipamento."));
     }
-    const body = reply.body.slice(command.length).trim();
     if (!body) return null;
-    let json;
+    if (rejection(body)) throw protocolError("O equipamento recusou a consulta.");
     try {
-      json = JSON.parse(body);
+      return JSON.parse(body);
     } catch {
-      throw protocolError("O equipamento recusou a consulta ou respondeu fora do formato esperado.");
+      throw protocolError("O equipamento respondeu fora do formato esperado.");
     }
-    if (json && typeof json === "object" && Object.hasOwn(json, "ietf-netconf:rpc-error")) {
-      throw protocolError("O equipamento devolveu erro na consulta.");
+  }
+
+  // Envia as linhas de uma vez e confere cada resposta. Uma linha recusada não desfaz as
+  // outras: quem chama decide entre descartar a edição e seguir.
+  async function run(lines, options = {}) {
+    if (!writable) throw new Error("Este terminal é somente leitura.");
+    for (const line of lines) {
+      if (!ACTION_COMMANDS.some((pattern) => pattern.test(line))) {
+        throw new Error("Comando fora da lista de ações permitidas.");
+      }
     }
-    return json;
+    if (closed) throw protocolError("Conexão com o roteador já encerrada.");
+    maxBytes = options.maxBytes ?? MAX_OUTPUT_BYTES;
+    const { replies } = await exchange(lines, options);
+    const bodies = replies.map((reply, index) => takeBody(reply, lines[index] ?? ""));
+    const refused = bodies.findIndex((body) => rejection(body));
+    if (refused >= 0) throw new MdcliRejectedError(lines[refused], rejection(bodies[refused]));
+    return { bodies, home: isHome(replies.at(-1)) };
+  }
+
+  // Grava a configuração ativa na de inicialização. É o único comando que faz pergunta.
+  async function save(options = {}) {
+    if (!writable) throw new Error("Este terminal é somente leitura.");
+    if (closed) throw protocolError("Conexão com o roteador já encerrada.");
+    maxBytes = MAX_OUTPUT_BYTES;
+    let answer = await exchange(["save"], { ...options, question: true });
+    if (answer.question) answer = await exchange(["y"], options);
+    if (!/successfully/i.test(answer.replies[0].body)) {
+      throw new MdcliRejectedError("save", rejection(answer.replies[0].body));
+    }
   }
 
   return {
     systemName: homeContext.slice(at + 1),
     read,
+    run,
+    save,
+    get closed() {
+      return closed;
+    },
     close() {
       if (closed) return;
       closed = true;

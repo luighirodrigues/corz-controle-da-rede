@@ -252,3 +252,25 @@ test('config allows a NAT bench host with production settings and rejects combin
     /Use apenas ROUTER_MIKROTIK_BENCH_HOST ou ROUTER_MIKROTIK_NAT_BENCH_HOST/,
   );
 });
+
+test('config aceita a bancada Huawei em produção, só com IP literal da rede de gerência', async () => {
+  const { loadConfig } = await import('../server/config.mjs');
+  const production = {
+    ...base,
+    NODE_ENV: 'production',
+    APP_ORIGIN: 'https://corz.interno.example',
+    COOKIE_SECURE: 'true',
+    RESOLVER_URL: 'https://resolver.interno.example',
+    SETUP_TOKEN: undefined,
+    ROUTER_MANAGEMENT_CIDRS: '192.168.99.0/24',
+  };
+  const load = (value) => loadConfig({ ...production, ROUTER_HUAWEI_NAT_BENCH_HOST: value });
+  assert.equal(loadConfig(production).routerHuaweiNatBenchHost, null);
+  assert.equal(load('').routerHuaweiNatBenchHost, null);
+  const enabled = load('192.168.99.177');
+  assert.equal(enabled.routerHuaweiNatBenchHost, '192.168.99.177');
+  assert.equal(enabled.routerMikrotikNatBenchHost, null);
+  for (const invalid of ['192.168.100.177', '192.168.99.0/24', 'ar280.local', '127.0.0.1']) {
+    assert.throws(() => load(invalid), /ROUTER_HUAWEI_NAT_BENCH_HOST/);
+  }
+});

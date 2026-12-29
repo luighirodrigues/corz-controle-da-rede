@@ -55,6 +55,7 @@ export function createAdapterRegistry({
       "huawei:AR280:ssh",
       createHuaweiAr280Adapter({
         connectTimeoutMs: config?.routerConnectTimeoutMs ?? 5000,
+        benchHost: config?.routerHuaweiNatBenchHost || null,
       }),
     ],
     ["mikrotik:https", mikrotikAdapterFactory(mikrotikOptions)],

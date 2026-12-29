@@ -29,7 +29,7 @@
 2. **`display version` não existe.** Modelo e firmware saem de `display devm/physical-entitys`, em JSON.
 3. **O firmware esperado está errado.** O código exige `V600R025C10SPC200B833`.
 4. **O redirecionamento tem lugar próprio:** `nat-server/server-mappings/server-mapping`, com nome, protocolo, WAN por interface ou IP, faixa de portas externa, IP interno e faixa de portas interna. Não há campo de comentário, então a marca do painel vai no **nome** da regra.
-5. **A limpeza de conexões é um comando só.** `reset-ipv4-session` aceita quantidade (padrão 100, até 65535) e índice inicial. Não deve sofrer do problema do MikroTik, que apaga uma a uma.
+5. **A limpeza de conexões é um comando só.** `reset-ipv4-session` aceita quantidade (padrão 100, máximo 1000 por chamada) e índice inicial. Não deve sofrer do problema do MikroTik, que apaga uma a uma.
 6. **A sessão do painel não aparece na tabela de conexões.** Com SSH aberto, `ipv4-session-verbose` listou só as duas conexões do PC da LAN. A limpeza não deve derrubar o painel; confirmar na fase 1.
 7. **Comandos de ação têm duas etapas.** O nome do comando abre uma vista e só `emit` executa. Confirmado em `ipv4-session-verbose`; falta confirmar em `reset-ipv4-session`.
 8. **`rollback` não desfaz configuração.** Ele pertence ao módulo de software e volta a **versão do sistema**. O painel nunca deve usá-lo.
@@ -88,7 +88,7 @@ Remoção, dentro de `nat-server server-mappings`: `remove server-mapping[name="
 | Mesmo nome de regra? | **Sobrescreve sem avisar** | Conferir o nome antes de gravar |
 | Remover regra que não existe? | Aceita sem erro | Só a leitura prova a remoção |
 | Nome da regra | 64 caracteres, `:` e `;` aceitos | Dá para usar a mesma marca `corz-panel:` do MikroTik |
-| Tráfego de fora | **TCP e UDP confirmados de ponta a ponta.** Com o serviço de teste no PC: 18080 → 8080 (TCP) e 19000 → 9000 (UDP), 5 de 5 em cada. Também com resposta da Área de Trabalho Remota do PC: redirecionamento 33389 → 3389, DMZ na 3389 e, com a DMZ ativa, redirecionamento 7070 → 3389 vencendo a DMZ. O PC vê o IP real de quem chama | Redirecionamento viável nos dois protocolos. DMZ em UDP não foi medida; fica para o aceite pelo painel |
+| Tráfego de fora | **TCP e UDP confirmados de ponta a ponta.** Com o serviço de teste no PC: 18080 → 8080 (TCP) e 19000 → 9000 (UDP), 5 de 5 em cada. Também com resposta da Área de Trabalho Remota do PC: redirecionamento 33389 → 3389, DMZ na 3389 e, com a DMZ ativa, redirecionamento 7070 → 3389 vencendo a DMZ. O PC vê o IP real de quem chama | Redirecionamento viável nos dois protocolos. DMZ em UDP confirmada em 29/12/2026 (portas 9000 e 19001) |
 | Faixa de portas | No máximo **256 portas** por regra | DMZ por faixas exigiria mais de 500 regras: descartada |
 | DMZ total (regra sem protocolo e sem portas) | Aceita, mas **derruba SSH e web pela WAN na hora**, inclusive sessões abertas | Nunca gravar sozinha |
 | DMZ total com exceções | **Funciona.** Três regras mandam TCP 22, 80 e 443 para o próprio roteador (`192.168.112.1`). SSH e web seguem pela WAN; o resto vai para o PC | É o desenho da DMZ. Exceções e DMZ entram no mesmo `commit` |
@@ -138,12 +138,35 @@ Pode ser publicada sozinha: o AR280 passa a aparecer com conexão válida e sem 
 
 ## 5. Fase 3: ações no adaptador
 
-- [ ] Criar `server/routers/adapters/huawei-ar280-operations.mjs` com `readState`, `execute`, `verify` e `listManagedRules`, no mesmo contrato do MikroTik. Orquestração, histórico e tela já servem para os dois.
-- [ ] Marcar as regras pelo nome (`corz-pf-...`, `corz-dmz-...`). Só remover quando nome e todos os campos coincidirem.
-- [ ] Antes de enviar, recusar conflito com regra manual, mapeamento UPnP, porta de gerência (22, 80, 443) e alteração pendente de outra sessão.
-- [ ] Gravar as exceções de gerência e a DMZ em um só `commit`, reconectar e conferir. Se a reconexão falhar, a operação termina inconclusiva. Na remoção, tirar DMZ e exceções também em um só `commit`.
-- [ ] Criar `ROUTER_HUAWEI_NAT_BENCH_HOST` com as regras da variável equivalente do MikroTik: IP exato, dentro de `ROUTER_MANAGEMENT_CIDRS`, perfil exato.
-- [ ] Cobrir com testes: conflito, queda após o `commit`, erro no `commit`, resposta cortada, regra alterada por fora e tempo esgotado.
+- [x] Criar `server/routers/adapters/huawei-ar280-operations.mjs` com `readState`, `execute`, `verify` e `listManagedRules`, no mesmo contrato do MikroTik. Orquestração, histórico e tela já servem para os dois.
+- [x] Marcar as regras pelo nome (`corz-panel:pf:v1;GE0_0_4;tcp;18080`, `corz-panel:dmz:v1;GE0_0_4`, `corz-panel:dmz-mgmt:v1;GE0_0_4;22`). Só remover quando nome e todos os campos coincidirem.
+- [x] Antes de enviar, recusar conflito com regra manual, mapeamento UPnP, porta de gerência (22, 80, 443) e alteração pendente de outra sessão.
+- [x] Gravar as exceções de gerência e a DMZ em um só `commit`, reconectar e conferir. Se a reconexão falhar, a operação termina inconclusiva. Na remoção, tirar DMZ e exceções também em um só `commit`.
+- [x] Criar `ROUTER_HUAWEI_NAT_BENCH_HOST` com as regras da variável equivalente do MikroTik: IP exato, dentro de `ROUTER_MANAGEMENT_CIDRS`, perfil exato.
+- [x] Cobrir com testes: conflito, queda após o `commit`, erro no `commit`, resposta cortada, regra alterada por fora e tempo esgotado.
+
+**Resultado (29/12/2026)** — o adaptador real executou no AR280, ainda fora do painel:
+
+| Ação | Resultado | Tempo total |
+|---|---|---|
+| Redirecionamento TCP 18080 → 8080 | Confirmado, com tráfego chegando ao PC | 7 s |
+| DMZ para o PC | Confirmada. SSH e web seguiram pela WAN; TCP 8081 e 18081 e UDP 9000 e 19001 chegaram ao PC | 10 s |
+| Repetir a mesma DMZ | Confirmada sem enviar nada | 4 s |
+| DMZ para outro IP, com uma já ativa | Recusada antes do envio | 3,5 s |
+| Redirecionar a porta 22 | Recusado antes do envio | 3,6 s |
+| Redirecionamento com DMZ ativa | A 18080 seguiu o redirecionamento; o resto, a DMZ | 7 s |
+| Desfazer DMZ e redirecionamento | Confirmados; o tráfego parou | 8,4 s e 6,8 s |
+| Limpar conexões | Confirmado | 3 s |
+
+Ao final, as configurações ativa e de inicialização ficaram idênticas às originais, sem edição pendente.
+
+**Pelo painel, em instância local contra o AR280 real (29/12/2026)** — as três últimas rodadas completas passaram: redirecionamento, recusa da porta 443, DMZ, lista de regras, limpeza com DMZ ativa e o desfazer dos dois. Ao final, configuração idêntica à original. As rodadas anteriores mostraram o que o simulador não previa:
+
+- **DMZ inconclusiva em 2 das 9 vezes, as duas primeiras.** A regra entrou e funcionou, mas a confirmação falhou em cerca de 0,5 s. **Causa não provada**: não se repetiu depois que passei a registrar as conexões. Os três pontos em que a conexão pode cair (resposta do `commit`, novo login e gravação) agora são conferidos em sessão nova, até 3 vezes, sem reenviar a mudança.
+- **Limpar conexões com DMZ ativa: em 4 de 8 vezes a resposta não voltou**, embora a limpeza tenha sido feita. A conexão do painel também é limpa e, com DMZ, passa por uma regra NAT. O painel espera 3 s, abre sessão nova e compara as conexões, sem repetir o comando. As 2 vezes depois da correção foram confirmadas.
+- **Limite de 8 usuários conectados, somando SSH e página web.** Cada mudança de DMZ (e cada limpeza sem resposta) prende uma vaga por 5 a 7 minutos. Mandar `quit` ou `exit` junto do `commit` foi testado e **não** evita. `cut-user-by-user-name` libera, mas derruba todas as sessões do mesmo login: não serve para o painel. Login pela página web sem sair prende por cerca de 30 minutos. O painel conta os usuários em `display aaa/alive-user-qrys` e recusa antes do envio se não sobrar vaga para reconectar.
+
+**Incidente na bancada (29/12/2026)** — um script de teste chamou o adaptador direto, sem o orquestrador, e criou um redirecionamento da porta 22 da WAN para o PC. O SSH do roteador ficou inacessível. A regra foi apagada pela página web do roteador (Configuration → Device List → NAT → Port Mapping) e o SSH voltou. O próprio adaptador passou a recusar as portas de gerência e os conflitos, com teste.
 
 ## 6. Fase 4: aceite pelo painel
 
@@ -168,7 +191,7 @@ Instância de testes, com `ROUTER_HUAWEI_NAT_BENCH_HOST=192.168.99.177`.
 
 ## 7. Fase 5: liberar
 
-- [ ] Criar `HUAWEI_APPROVED_PROFILES` com `AR280` + `V600R026C00SPC100B529` e só as ações aprovadas.
+- [ ] Incluir `V600R026C00SPC100B529` em `HUAWEI_APPROVED_FIRMWARES` (`huawei-ar280.mjs`), hoje vazia. O modelo `AR280` já é exigido à parte.
 - [ ] Registrar a evidência em `docs/operacao-roteadores.md` e corrigir ali o firmware antigo e a dúvida entre `exec` e `shell`.
 - [ ] Remover a variável de bancada, publicar e repetir **Testar conexão** e uma ida e volta de cada ação.
 
